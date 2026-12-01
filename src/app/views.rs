@@ -2466,7 +2466,7 @@ impl PageTabViewer<'_> {
             ui.vertical_centered(|ui| {
                 ui.add_space(130.0);
                 ui.spinner();
-                ui.label("Opening pageâ€¦");
+                ui.label("Opening page…");
             });
         } else {
             self.intents.push(Intent::Open(page_id, None));

@@ -8,6 +8,17 @@ def rustTargets = ['arm64-v8a': 'aarch64-linux-android', 'x86_64': 'x86_64-linux
 def androidApi = 24
 def jniOutput = layout.buildDirectory.dir('generated/noteon/jniLibs')
 def windows = System.getProperty('os.name').toLowerCase(Locale.ROOT).contains('windows')
+def keystoreProps = new Properties()
+def keystorePropsFile = rootProject.file('keystore.properties')
+if (keystorePropsFile.isFile()) {
+    keystorePropsFile.withInputStream { keystoreProps.load(it) }
+}
+def releaseStoreFilePath = keystoreProps.getProperty('storeFile') ?: System.getenv('NOTEON_KEYSTORE_FILE')
+def releaseStorePassword = keystoreProps.getProperty('storePassword') ?: System.getenv('NOTEON_KEYSTORE_PASSWORD')
+def releaseKeyAlias = keystoreProps.getProperty('keyAlias') ?: System.getenv('NOTEON_KEY_ALIAS')
+def releaseKeyPassword = keystoreProps.getProperty('keyPassword') ?: System.getenv('NOTEON_KEY_PASSWORD')
+def releaseStoreFile = releaseStoreFilePath ? rootProject.file(releaseStoreFilePath) : null
+def hasReleaseSigning = releaseStoreFile != null && releaseStoreFile.isFile() && releaseStorePassword && releaseKeyAlias && releaseKeyPassword
 
 android {
     namespace 'com.kargalar.noteon'
@@ -21,6 +32,23 @@ android {
         versionCode 1
         versionName '0.1.0'
         ndk.abiFilters.addAll(abis)
+    }
+    signingConfigs {
+        release {
+            if (hasReleaseSigning) {
+                storeFile releaseStoreFile
+                storePassword releaseStorePassword
+                keyAlias releaseKeyAlias
+                keyPassword releaseKeyPassword
+            }
+        }
+    }
+    buildTypes {
+        release {
+            if (hasReleaseSigning) {
+                signingConfig signingConfigs.release
+            }
+        }
     }
     sourceSets.main.jniLibs.srcDir(jniOutput)
     packaging.jniLibs.useLegacyPackaging = true

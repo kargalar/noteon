@@ -133,6 +133,21 @@ fn referenced_attachment_files(
     Ok(referenced)
 }
 
+fn read_internal_setting(connection: &Connection, key: &str) -> Option<String> {
+    connection
+        .query_row("SELECT value FROM settings WHERE key=?1", [key], |row| {
+            row.get(0)
+        })
+        .ok()
+}
+
+fn write_internal_setting(connection: &Connection, key: &str, value: &str) {
+    let _ = connection.execute(
+        "INSERT OR REPLACE INTO settings(key,value) VALUES(?1,?2)",
+        rusqlite::params![key, value],
+    );
+}
+
 // Attachment paths in older workspaces are absolute. Refresh them whenever the
 // workspace moves, but leave unrelated external paths untouched.
 fn rebase_attachments(connection: &Connection, database: &Path) -> Result<()> {
@@ -163,13 +178,15 @@ fn rebase_attachments(connection: &Connection, database: &Path) -> Result<()> {
             let relative = attachment_relative_path(old);
             if let Some(relative) = relative {
                 let new = attachments.join(relative);
-                if new.is_file() && new != old {
+                if new != old && new.is_file() {
                     connection.execute(update, rusqlite::params![new.to_string_lossy(), id])?;
                 }
             }
         }
     }
-    let mut statement = connection.prepare("SELECT id,content FROM blocks WHERE kind='text'")?;
+    let mut statement = connection.prepare(
+        "SELECT id,content FROM blocks WHERE kind='text' AND content LIKE '% — %attachments%'",
+    )?;
     let rows = statement.query_map([], |row| {
         Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
     })?;
@@ -179,7 +196,7 @@ fn rebase_attachments(connection: &Connection, database: &Path) -> Result<()> {
             continue;
         };
         let new = attachments.join(relative);
-        if new.is_file() && new.to_string_lossy() != old_value {
+        if new.to_string_lossy() != old_value && new.is_file() {
             connection.execute(
                 "UPDATE blocks SET content=?1 WHERE id=?2",
                 rusqlite::params![format!("{prefix} — {}", new.to_string_lossy()), id],
@@ -195,20 +212,72 @@ pub struct Repository {
 
 impl Repository {
     pub fn open(path: &Path) -> Result<Self> {
+        let repository = Self::open_fast(path)?;
+        repository.run_startup_maintenance(path)?;
+        Ok(repository)
+    }
+
+    pub fn open_fast(path: &Path) -> Result<Self> {
+        #[cfg(target_os = "android")]
+        let t0 = std::time::Instant::now();
         if let Some(parent) = path.parent().filter(|path| !path.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent)?;
         }
         let connection = Connection::open(path)?;
         connection.busy_timeout(Duration::from_secs(5))?;
         connection.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA cache_size=-8192;")?;
+        #[cfg(target_os = "android")]
+        let t_conn = t0.elapsed().as_millis();
+        #[cfg(target_os = "android")]
+        let t1 = std::time::Instant::now();
         schema::migrate(&connection)?;
+        #[cfg(target_os = "android")]
+        let t_schema = t1.elapsed().as_millis();
+        #[cfg(target_os = "android")]
+        let t2 = std::time::Instant::now();
         sync_data::initialize(&connection)?;
-        rebase_attachments(&connection, path)?;
+        #[cfg(target_os = "android")]
+        log::info!(
+            "[noteon-perf] open_fast conn={t_conn}ms schema={t_schema}ms sync_init={}ms",
+            t2.elapsed().as_millis()
+        );
+        Ok(Self { connection })
+    }
+
+    pub fn run_startup_maintenance(&self, path: &Path) -> Result<()> {
         let data_directory = path.parent().unwrap_or_else(|| Path::new("."));
-        migrate_legacy_sync_attachments(&connection, data_directory)?;
-        let repository = Self { connection };
-        repository.organize_database_attachments(data_directory)?;
-        Ok(repository)
+        let attachments = data_directory.join("attachments");
+        let attachments_key = attachments.to_string_lossy();
+        #[cfg(target_os = "android")]
+        let t0 = std::time::Instant::now();
+        if read_internal_setting(&self.connection, "last_attachments_dir").as_deref()
+            != Some(attachments_key.as_ref())
+        {
+            rebase_attachments(&self.connection, path)?;
+            if attachments.is_dir() {
+                write_internal_setting(
+                    &self.connection,
+                    "last_attachments_dir",
+                    attachments_key.as_ref(),
+                );
+            }
+        }
+        #[cfg(target_os = "android")]
+        let t_rebase = t0.elapsed().as_millis();
+        #[cfg(target_os = "android")]
+        let t1 = std::time::Instant::now();
+        migrate_legacy_sync_attachments(&self.connection, data_directory)?;
+        #[cfg(target_os = "android")]
+        let t_legacy = t1.elapsed().as_millis();
+        #[cfg(target_os = "android")]
+        let t2 = std::time::Instant::now();
+        self.organize_database_attachments(data_directory)?;
+        #[cfg(target_os = "android")]
+        log::info!(
+            "[noteon-perf] startup_maintenance rebase={t_rebase}ms legacy={t_legacy}ms org_db={}ms",
+            t2.elapsed().as_millis()
+        );
+        Ok(())
     }
 
     pub(crate) fn attachment_directory(&self, page: i64, data_directory: &Path) -> Result<PathBuf> {
@@ -218,6 +287,10 @@ impl Repository {
     fn organize_database_attachments(&self, data_directory: &Path) -> Result<()> {
         let tx = self.connection.unchecked_transaction()?;
         let moved = organize_database_attachments_in_tx(&tx, data_directory)?;
+        if moved.is_empty() {
+            drop(tx);
+            return Ok(());
+        }
         tx.commit()?;
         cleanup_moved_attachments(&self.connection, data_directory, &moved)?;
         Ok(())
@@ -441,17 +514,24 @@ fn plan_attachment_move_for(
     attachments: &Path,
     page: i64,
     path: &str,
+    dir_cache: &mut std::collections::HashMap<i64, PathBuf>,
     mut plan: impl FnMut(String),
 ) -> Result<()> {
     let source = Path::new(path);
     if !source.starts_with(attachments) || !source.is_file() {
         return Ok(());
     }
-    let destination_directory = attachment_directory_for(
-        connection,
-        page,
-        attachments.parent().unwrap_or(attachments),
-    )?;
+    let destination_directory = if let Some(cached) = dir_cache.get(&page) {
+        cached.clone()
+    } else {
+        let dir = attachment_directory_for(
+            connection,
+            page,
+            attachments.parent().unwrap_or(attachments),
+        )?;
+        dir_cache.insert(page, dir.clone());
+        dir
+    };
     if destination_directory == attachments {
         return Ok(());
     }
@@ -472,6 +552,7 @@ pub(crate) fn organize_database_attachments_in_tx(
         return Ok(Vec::new());
     }
     let mut moves = Vec::new();
+    let mut dir_cache = std::collections::HashMap::new();
     {
         let mut statement =
             connection.prepare("SELECT id,cover_image FROM pages WHERE cover_image IS NOT NULL")?;
@@ -479,9 +560,16 @@ pub(crate) fn organize_database_attachments_in_tx(
             Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
         })? {
             let (page, path) = row?;
-            plan_attachment_move_for(connection, &attachments, page, &path, |new_path| {
-                moves.push(("pages", page, page, path.clone(), new_path, None));
-            })?;
+            plan_attachment_move_for(
+                connection,
+                &attachments,
+                page,
+                &path,
+                &mut dir_cache,
+                |new_path| {
+                    moves.push(("pages", page, page, path.clone(), new_path, None));
+                },
+            )?;
         }
     }
     {
@@ -495,14 +583,22 @@ pub(crate) fn organize_database_attachments_in_tx(
             ))
         })? {
             let (block, page, path) = row?;
-            plan_attachment_move_for(connection, &attachments, page, &path, |new_path| {
-                moves.push(("media", block, page, path.clone(), new_path, None));
-            })?;
+            plan_attachment_move_for(
+                connection,
+                &attachments,
+                page,
+                &path,
+                &mut dir_cache,
+                |new_path| {
+                    moves.push(("media", block, page, path.clone(), new_path, None));
+                },
+            )?;
         }
     }
     {
-        let mut statement =
-            connection.prepare("SELECT id,page_id,content FROM blocks WHERE kind='text'")?;
+        let mut statement = connection.prepare(
+            "SELECT id,page_id,content FROM blocks WHERE kind='text' AND content LIKE '% — %attachments%'",
+        )?;
         for row in statement.query_map([], |row| {
             Ok((
                 row.get::<_, i64>(0)?,
@@ -514,16 +610,23 @@ pub(crate) fn organize_database_attachments_in_tx(
             let Some((prefix, path, _)) = linked_attachment(&content) else {
                 continue;
             };
-            plan_attachment_move_for(connection, &attachments, page, path, |new_path| {
-                moves.push((
-                    "text",
-                    block,
-                    page,
-                    path.to_owned(),
-                    new_path,
-                    Some(prefix.to_owned()),
-                ));
-            })?;
+            plan_attachment_move_for(
+                connection,
+                &attachments,
+                page,
+                path,
+                &mut dir_cache,
+                |new_path| {
+                    moves.push((
+                        "text",
+                        block,
+                        page,
+                        path.to_owned(),
+                        new_path,
+                        Some(prefix.to_owned()),
+                    ));
+                },
+            )?;
         }
     }
     if moves.is_empty() {
@@ -736,6 +839,11 @@ fn migrate_legacy_sync_attachments(connection: &Connection, data_directory: &Pat
         return Ok(());
     }
     let legacy_dir = attachments.join(".noteon-sync");
+    if !legacy_dir.is_dir()
+        && read_internal_setting(connection, "legacy_sync_migrated").as_deref() == Some("1")
+    {
+        return Ok(());
+    }
     let has_legacy_refs: bool = connection.query_row(
         "SELECT EXISTS(SELECT 1 FROM pages WHERE cover_image LIKE '%.noteon-sync%')
          OR EXISTS(SELECT 1 FROM blocks WHERE kind IN ('image','video','text') AND content LIKE '%.noteon-sync%')",
@@ -743,6 +851,7 @@ fn migrate_legacy_sync_attachments(connection: &Connection, data_directory: &Pat
         |row| row.get(0),
     )?;
     if !legacy_dir.is_dir() && !has_legacy_refs {
+        write_internal_setting(connection, "legacy_sync_migrated", "1");
         return Ok(());
     }
 
@@ -776,8 +885,9 @@ fn migrate_legacy_sync_attachments(connection: &Connection, data_directory: &Pat
         }
     }
     {
-        let mut statement =
-            connection.prepare("SELECT id,content FROM blocks WHERE kind='text'")?;
+        let mut statement = connection.prepare(
+            "SELECT id,content FROM blocks WHERE kind='text' AND content LIKE '%.noteon-sync%'",
+        )?;
         for row in statement.query_map([], |row| {
             Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
         })? {
@@ -962,6 +1072,17 @@ fn migrate_legacy_sync_attachments(connection: &Connection, data_directory: &Pat
     if legacy_dir.is_dir() {
         let referenced = referenced_attachment_files(connection, &attachments)?;
         remove_unreferenced_legacy_dir(&legacy_dir, &referenced);
+    }
+    if !legacy_dir.is_dir() {
+        let still_has_legacy_refs: bool = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pages WHERE cover_image LIKE '%.noteon-sync%')
+             OR EXISTS(SELECT 1 FROM blocks WHERE kind IN ('image','video','text') AND content LIKE '%.noteon-sync%')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !still_has_legacy_refs {
+            write_internal_setting(connection, "legacy_sync_migrated", "1");
+        }
     }
     Ok(())
 }

@@ -98,8 +98,17 @@ pub struct NoteonApp {
 
 impl NoteonApp {
     pub fn new(creation: &eframe::CreationContext<'_>) -> Self {
+        #[cfg(target_os = "android")]
+        let startup_t0 = std::time::Instant::now();
         egui_extras::install_image_loaders(&creation.egui_ctx);
+        #[cfg(target_os = "android")]
+        let theme_t0 = std::time::Instant::now();
         theme::configure(&creation.egui_ctx);
+        #[cfg(target_os = "android")]
+        log::info!(
+            "[noteon-perf] theme::configure took {} ms",
+            theme_t0.elapsed().as_millis()
+        );
         let directory = config::data_directory();
         let data_directory = directory.as_ref().cloned().unwrap_or_default();
         let assistant = crate::assistant::Assistant::load(&data_directory);
@@ -107,6 +116,11 @@ impl NoteonApp {
             Worker::start(path.join(config::DATABASE_FILE), creation.egui_ctx.clone())
         });
         let error = worker.as_ref().err().map(ToString::to_string);
+        #[cfg(target_os = "android")]
+        log::info!(
+            "[noteon-perf] NoteonApp::new total {} ms",
+            startup_t0.elapsed().as_millis()
+        );
         Self {
             worker: worker.ok(),
             data_directory,
@@ -385,6 +399,20 @@ impl eframe::App for NoteonApp {
             self.notice = None;
         }
         // Low-frequency wakeups drive debounce timers; idle frames do no database work.
+        #[cfg(target_os = "android")]
+        if crate::platform::android::is_active() {
+            let delay = if !self.saves.is_idle()
+                || self.notice.is_some()
+                || self.assistant_pending
+                || self.closing
+            {
+                Duration::from_millis(100)
+            } else {
+                Duration::from_millis(500)
+            };
+            context.request_repaint_after(delay);
+        }
+        #[cfg(not(target_os = "android"))]
         context.request_repaint_after(Duration::from_millis(100));
     }
 }

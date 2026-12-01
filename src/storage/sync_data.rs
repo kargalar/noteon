@@ -681,6 +681,17 @@ fn allowed(connection: &Connection, key: &Key) -> Result<bool> {
 }
 
 pub(super) fn initialize(connection: &Connection) -> Result<()> {
+    let initialized = connection
+        .query_row(
+            "SELECT value FROM settings WHERE key='sync_init_version'",
+            [],
+            |row| row.get::<_, String>(0),
+        )
+        .ok()
+        .is_some_and(|value| value == "1");
+    if initialized {
+        return Ok(());
+    }
     // Triggers live alongside the app schema so all editing paths, including undo and imports,
     // invalidate the same per-page revision within the editing transaction.
     let tx = connection.unchecked_transaction()?;
@@ -730,6 +741,10 @@ pub(super) fn initialize(connection: &Connection) -> Result<()> {
             ))?;
         }
     }
+    let _ = tx.execute(
+        "INSERT OR REPLACE INTO settings(key,value) VALUES('sync_init_version','1')",
+        [],
+    );
     tx.commit()?;
     Ok(())
 }

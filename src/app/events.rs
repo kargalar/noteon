@@ -72,6 +72,11 @@ impl NoteonApp {
                         }
                     }
                     self.ready = true;
+                    #[cfg(target_os = "android")]
+                    log::info!(
+                        "[noteon-perf] Event::Ready processed ({} pages)",
+                        self.sidebar.pages.len()
+                    );
                     self.start_sync(context);
                     if let Some(id) = last_page.or_else(|| {
                         self.sidebar

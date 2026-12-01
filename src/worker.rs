@@ -36,23 +36,40 @@ impl Worker {
                     let _ = events.send(event);
                     context.request_repaint();
                 };
-                let mut repository = match Repository::open(&path).and_then(|mut repository| {
-                    if !cfg!(target_os = "android") {
-                        repository.seed_welcome()?;
-                    }
-                    Ok(repository)
-                }) {
-                    Ok(repository) => repository,
-                    Err(error) => {
-                        publish(Event::Failed {
-                            operation: FailedOperation::Startup,
-                            message: error.to_string(),
-                        });
-                        return;
-                    }
-                };
+                #[cfg(target_os = "android")]
+                let open_t0 = std::time::Instant::now();
+                let mut repository =
+                    match Repository::open_fast(&path).and_then(|mut repository| {
+                        if !cfg!(target_os = "android") {
+                            repository.seed_welcome()?;
+                        }
+                        Ok(repository)
+                    }) {
+                        Ok(repository) => repository,
+                        Err(error) => {
+                            publish(Event::Failed {
+                                operation: FailedOperation::Startup,
+                                message: error.to_string(),
+                            });
+                            return;
+                        }
+                    };
+                #[cfg(target_os = "android")]
+                log::info!(
+                    "[noteon-perf] Repository::open_fast took {} ms",
+                    open_t0.elapsed().as_millis()
+                );
+                #[cfg(target_os = "android")]
+                let ready_t0 = std::time::Instant::now();
                 match workspace_ready(&repository) {
-                    Ok(event) => publish(event),
+                    Ok(event) => {
+                        #[cfg(target_os = "android")]
+                        log::info!(
+                            "[noteon-perf] workspace_ready took {} ms",
+                            ready_t0.elapsed().as_millis()
+                        );
+                        publish(event);
+                    }
                     Err(_) => {
                         publish(Event::Failed {
                             operation: FailedOperation::Startup,
@@ -61,6 +78,7 @@ impl Worker {
                         return;
                     }
                 }
+                let _ = repository.run_startup_maintenance(&path);
                 let mut saves = PendingSaves::default();
                 let mut page_histories: HashMap<_, PageHistory> = HashMap::new();
                 let mut global_history = GlobalHistory::default();

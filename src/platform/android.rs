@@ -99,7 +99,9 @@ fn call<T>(f: impl FnOnce(&mut JNIEnv<'_>, &JObject<'_>) -> jni::errors::Result<
 }
 
 fn wake() {
-    if let Some(context) = CONTEXT.lock().unwrap().as_ref() {
+    if is_active()
+        && let Some(context) = CONTEXT.lock().unwrap().as_ref()
+    {
         context.request_repaint();
     }
 }

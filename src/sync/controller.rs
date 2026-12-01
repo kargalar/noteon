@@ -247,6 +247,10 @@ impl Runtime {
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner()),
         );
+        #[cfg(target_os = "android")]
+        if !crate::platform::android::is_active() {
+            return;
+        }
         self.context.request_repaint();
     }
 
@@ -267,7 +271,13 @@ impl Runtime {
                 expires: Instant::now() + timeout,
             })
             .map_err(|_| invalid("The workspace closed."))?;
-        self.context.request_repaint();
+        #[cfg(target_os = "android")]
+        let should_repaint = crate::platform::android::is_active();
+        #[cfg(not(target_os = "android"))]
+        let should_repaint = true;
+        if should_repaint {
+            self.context.request_repaint();
+        }
         receiver
             .recv_timeout(timeout)
             .map_err(|_| invalid("The workspace is busy. Sync will retry."))?

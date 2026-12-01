@@ -662,11 +662,9 @@ pub(super) fn show_table(
 
                                 navigation.register(ui, row.page.id, None, &response);
 
-                                if response.lost_focus() && title != &row.page.title {
-                                    intents.push(Intent::Action(Action::RenameDatabaseRecord {
-                                        page: row.page.id,
-                                        title: title.clone(),
-                                    }));
+                                if response.changed() {
+                                    intents
+                                        .push(Intent::PageTitleChanged(row.page.id, title.clone()));
                                 }
 
                                 response.persistent_context_menu(|ui| {

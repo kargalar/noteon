@@ -79,6 +79,14 @@ pub enum Action {
         source: MediaSource,
     },
     ChooseCoverImage(PageId),
+    ChooseBlockMedia {
+        page: PageId,
+        block: BlockId,
+    },
+    AttachFile {
+        page: PageId,
+        block: BlockId,
+    },
     DeleteBlock {
         page: PageId,
         block: BlockId,
@@ -283,6 +291,7 @@ pub enum Action {
     Import,
     Export(PageId),
     Backup,
+    RestoreBackup,
     Reload,
     RestoreSnapshot(PathBuf),
 }
@@ -313,6 +322,7 @@ pub enum Request {
         batch: SaveBatch,
     },
     Action(Action),
+    Sync(Box<crate::sync::ApplyJob>),
     Setting {
         key: SettingKey,
         value: String,
@@ -373,6 +383,15 @@ pub enum Event {
     Saved {
         id: u64,
         histories: HashMap<PageId, Vec<crate::domain::model::PageHistorySummary>>,
+    },
+    SyncApplied {
+        changed: Option<PageId>,
+        pages: Option<Vec<Page>>,
+    },
+    WorkspaceRestored {
+        pages: Vec<Page>,
+        last_page: Option<PageId>,
+        notice: String,
     },
     ActionDone {
         pages: Vec<Page>,

@@ -72,6 +72,7 @@ impl NoteonApp {
                         }
                     }
                     self.ready = true;
+                    self.start_sync(context);
                     if let Some(id) = last_page.or_else(|| {
                         self.sidebar
                             .pages
@@ -101,7 +102,9 @@ impl NoteonApp {
                         let editor = self.editors.entry(page_id).or_default();
                         editor.bind(document, generation, jump);
                         editor.history = history;
-                        if is_pending_dialog || is_selected_without_jump {
+                        if is_pending_dialog
+                            || (is_selected_without_jump && !cfg!(target_os = "android"))
+                        {
                             editor.title_focus = true;
                         }
                         self.touch_editor(page_id);
@@ -168,6 +171,51 @@ impl NoteonApp {
                         }
                     }
                 }
+                Event::SyncApplied { changed, pages } => {
+                    self.busy = false;
+                    if let (Some(page), Some(pages)) = (changed, pages) {
+                        self.refresh_synced_page(page, pages);
+                    }
+                }
+                Event::WorkspaceRestored {
+                    pages,
+                    last_page,
+                    notice,
+                } => {
+                    self.busy = false;
+                    self.clear_loaded_views();
+                    self.sidebar.set_pages(pages);
+                    self.sidebar.selected_pages.clear();
+                    self.dock = egui_dock::DockState::new(Vec::new());
+                    self.selected = None;
+                    self.loading = false;
+                    self.page_dialog = None;
+                    self.pending_dialog = None;
+                    self.history.clear();
+                    self.history_index = 0;
+                    self.trashed_pages_history.clear();
+                    self.trashed_pages_redo.clear();
+                    self.assistant = crate::assistant::Assistant::load(&self.data_directory);
+                    self.assistant_pending = false;
+                    let active = |id| {
+                        self.sidebar
+                            .page(id)
+                            .is_some_and(|page| page.trashed_by.is_none())
+                    };
+                    if let Some(page) = last_page.filter(|&id| active(id)).or_else(|| {
+                        self.sidebar
+                            .pages
+                            .iter()
+                            .find(|page| page.trashed_by.is_none())
+                            .map(|page| page.id)
+                    }) {
+                        self.open_page(page, None, true);
+                    }
+                    self.notice = Some((notice, std::time::Instant::now()));
+                    if let Some(sync) = &self.sync {
+                        sync.sync_now();
+                    }
+                }
                 Event::ActionDone {
                     mut pages,
                     document,
@@ -222,6 +270,7 @@ impl NoteonApp {
                         let in_dialog = self.page_dialog == Some(id);
                         if !in_dialog && !preserve_view {
                             if self.selected != Some(id) {
+                                self.mobile_sidebar = false;
                                 self.history.truncate(self.history_index + 1);
                                 self.history.push(id);
                                 self.history_index = self.history.len() - 1;

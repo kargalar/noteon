@@ -4,6 +4,7 @@ mod events;
 mod intents;
 mod navigation;
 mod saves;
+mod sync;
 mod tabs;
 mod views;
 
@@ -34,6 +35,7 @@ pub struct NoteonApp {
     saved_dock_layout: Option<String>,
     search: Search,
     assistant: crate::assistant::Assistant,
+    assistant_pending: bool,
     saves: Saves,
     generation: u64,
     selected: Option<PageId>,
@@ -49,6 +51,13 @@ pub struct NoteonApp {
     ready: bool,
     loading: bool,
     busy: bool,
+    sync: Option<crate::sync::Controller>,
+    sync_open: bool,
+    sync_query: String,
+    sync_code: String,
+    mobile_sidebar: bool,
+    #[cfg(target_os = "android")]
+    mobile_text_focus: bool,
     dark: bool,
     light_background: Color32,
     dark_background: Color32,
@@ -59,6 +68,7 @@ pub struct NoteonApp {
     trashed_pages_history: Vec<Vec<PageId>>,
     trashed_pages_redo: Vec<Vec<PageId>>,
     settings_open: bool,
+    restore_confirm: bool,
     settings_theme_tab: bool,
     settings_theme_highlight: Option<(crate::ui::ThemeSection, Instant)>,
     custom_theme: crate::ui::palette::ThemeConfig,
@@ -93,6 +103,7 @@ impl NoteonApp {
             saved_dock_layout: None,
             search: Search::default(),
             assistant,
+            assistant_pending: false,
             saves: Saves::default(),
             generation: 0,
             selected: None,
@@ -108,6 +119,13 @@ impl NoteonApp {
             ready: false,
             loading: false,
             busy: false,
+            sync: None,
+            sync_open: false,
+            sync_query: String::new(),
+            sync_code: String::new(),
+            mobile_sidebar: true,
+            #[cfg(target_os = "android")]
+            mobile_text_focus: false,
             dark: true,
             light_background: Palette::new(false).background,
             dark_background: Palette::new(true).background,
@@ -118,6 +136,7 @@ impl NoteonApp {
             trashed_pages_history: Vec::new(),
             trashed_pages_redo: Vec::new(),
             settings_open: false,
+            restore_confirm: false,
             settings_theme_tab: false,
             settings_theme_highlight: None,
             custom_theme: crate::ui::palette::ThemeConfig::default(),
@@ -216,6 +235,10 @@ impl NoteonApp {
                 self.closing = false;
             } else if self.saves.is_idle() && !self.busy {
                 self.allow_close = true;
+                self.closing = false;
+                #[cfg(target_os = "android")]
+                crate::platform::android::finish();
+                #[cfg(not(target_os = "android"))]
                 context.send_viewport_cmd(egui::ViewportCommand::Close);
             }
         }
@@ -256,6 +279,11 @@ impl NoteonApp {
 }
 
 impl eframe::App for NoteonApp {
+    #[cfg(target_os = "android")]
+    fn raw_input_hook(&mut self, context: &egui::Context, input: &mut egui::RawInput) {
+        crate::platform::android::raw_input(context, input);
+    }
+
     #[cfg(windows)]
     fn raw_input_hook(&mut self, context: &egui::Context, input: &mut egui::RawInput) {
         use mouse_position::mouse_position::Mouse;
@@ -286,12 +314,20 @@ impl eframe::App for NoteonApp {
     fn update(&mut self, context: &egui::Context, _frame: &mut eframe::Frame) {
         theme::refresh_motion(context);
         self.receive_events(context);
-        self.poll_assistant();
+        #[cfg(target_os = "android")]
+        self.mobile_back(context);
+        self.poll_sync();
+        self.poll_assistant(context);
         self.shortcuts(context);
         self.request_searches();
         self.flush(false);
         self.close_safely(context);
         self.show(context);
+        #[cfg(target_os = "android")]
+        {
+            self.mobile_text_focus =
+                crate::platform::android::update_keyboard(context, self.mobile_text_focus);
+        }
         if self
             .notice
             .as_ref()

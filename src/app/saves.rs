@@ -49,6 +49,14 @@ impl Saves {
         self.blocks.is_empty() && self.pages.is_empty() && self.in_flight.is_empty()
     }
 
+    pub fn has_edit_for(&self, page: PageId) -> bool {
+        self.pages.contains_key(&page)
+            || self
+                .blocks
+                .values()
+                .any(|block| block.value.page_id == page)
+    }
+
     pub fn next_batch(&mut self, force: bool) -> Option<(u64, SaveBatch)> {
         if self.failed
             || (!force

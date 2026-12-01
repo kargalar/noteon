@@ -12,6 +12,18 @@ The interface uses `eframe/egui`, and persistent data is stored with `rusqlite`.
 
 `app` handles events, navigation, and side effects. If text editing and Enter occur in the same frame, text changes are processed before structural commands.
 
+Android runs the same Rust editor and repository inside a native activity. The Android bridge handles the keyboard, document picker, clipboard, video player, and QR scanner.
+
+## Local network sync
+
+Windows hosts the workspace's selected page trees. Android keeps a working SQLite copy, discovers the paired computer again after its address changes, and compares page versions on a timer while Noteon is active.
+
+Portable identifiers map pages, blocks, and properties to each device's SQLite IDs. SQLite triggers increment revisions in the same transaction as edits. A session compares page digests and transfers the changed snapshots. Unavailable parent and property references are retained until their definitions are shared. Attachments imported into Noteon are addressed by their SHA-256 digest and fetched only when missing.
+
+Pairing establishes an independent key for each phone. The Noise connection authenticates both endpoints and encrypts subsequent traffic. Network I/O runs outside the storage worker. Incoming page updates run through the storage worker after pending edits are saved and are applied only if the expected local version still matches. Concurrent edits stay on their respective devices until a version is selected.
+
+The Android Assistant opens a separate authenticated session after the computer authorizes that phone to use Codex. Windows runs Codex with a short-lived loopback MCP proxy. The phone handles every note tool call against its own SQLite workspace and keeps the backup for Undo AI. A device's authorization can be revoked from Windows while the session is active.
+
 ## Save consistency
 
 Each edit receives an increasing revision. Sending a save does not clear dirty data. A successful SQLite response clears only the revisions included in that request; newer edits remain intact. If a block leaves the cache before it is saved, its pending copy is retained and reapplied when the block is loaded again.

@@ -60,22 +60,24 @@ pub fn take_paste(
 }
 
 /// Turns media on the OS clipboard (copied files or raw image data) into import actions.
+#[cfg(not(target_os = "android"))]
 pub fn take_media_paste(
     ui: &Ui,
     page: PageId,
     position: usize,
     column_anchor: Option<BlockId>,
 ) -> Vec<Action> {
-    let (paste, release) = ui.input(|input| {
+    let (text, pressed, release) = ui.input(|input| {
         (
-            input
-                .events
-                .iter()
-                .any(|event| matches!(event, egui::Event::Paste(_)) || paste_key(event, true)),
+            input.events.iter().find_map(|event| match event {
+                egui::Event::Paste(text) => Some(text.clone()),
+                _ => None,
+            }),
+            input.events.iter().any(|event| paste_key(event, true)),
             input.events.iter().any(|event| paste_key(event, false)),
         )
     });
-    if !ui.is_enabled() || (!paste && !release) {
+    if !ui.is_enabled() || (text.is_none() && !pressed && !release) {
         return Vec::new();
     }
     let Ok(mut clipboard) = arboard::Clipboard::new() else {
@@ -83,7 +85,12 @@ pub fn take_media_paste(
     };
     // egui-winit swallows the key press and emits Paste only for nonempty text.
     // A release-only event can therefore recover media-only pastes without duplicating text pastes.
-    if !paste && clipboard.get_text().is_ok_and(|text| !text.is_empty()) {
+    let clipboard_text = clipboard.get_text().ok().filter(|text| !text.is_empty());
+    if text
+        .as_ref()
+        .is_some_and(|text| clipboard_text.as_ref() != Some(text))
+        || (text.is_none() && !pressed && clipboard_text.is_some())
+    {
         return Vec::new();
     }
     let mut sources: Vec<MediaSource> = clipboard
@@ -127,6 +134,29 @@ pub fn take_media_paste(
         .collect()
 }
 
+#[cfg(target_os = "android")]
+pub fn take_media_paste(
+    ui: &Ui,
+    page: PageId,
+    position: usize,
+    column_anchor: Option<BlockId>,
+) -> Vec<Action> {
+    if !ui.is_enabled() {
+        return Vec::new();
+    }
+    crate::platform::android::take_clipboard_media(ui.ctx())
+        .into_iter()
+        .enumerate()
+        .map(|(offset, path)| Action::ImportMedia {
+            page,
+            position: position + offset,
+            column_anchor,
+            source: MediaSource::File(path),
+        })
+        .collect()
+}
+
+#[cfg(not(target_os = "android"))]
 fn paste_key(event: &egui::Event, pressed: bool) -> bool {
     matches!(
         event,

@@ -383,7 +383,13 @@ fn show_input(
             actions.push(AssistantAction::Send);
         }
         let status = assistant.quota.as_ref().map_or_else(
-            || "Uses your Codex plan".to_string(),
+            || {
+                if cfg!(target_os = "android") {
+                    "Uses the paired computer’s Codex plan".to_owned()
+                } else {
+                    "Uses your Codex plan".to_owned()
+                }
+            },
             |quota| quota.compact_label(),
         );
         let color = if assistant

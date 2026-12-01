@@ -223,7 +223,10 @@ impl PersistentContextMenu for Response {
             .data(|data| data.get_temp::<Option<OpenMenu>>(slot).flatten());
         let marker = self.id.with("__context_menu");
         let requested = self.ctx.memory(|memory| memory.is_popup_open(marker));
-        if self.interact(egui::Sense::click()).secondary_clicked() || requested {
+        if self.interact(egui::Sense::click()).secondary_clicked()
+            || self.long_touched()
+            || requested
+        {
             let position = self
                 .interact_pointer_pos()
                 .unwrap_or_else(|| self.rect.left_bottom());

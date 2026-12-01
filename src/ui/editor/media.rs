@@ -1,18 +1,28 @@
 use eframe::egui::{self, ColorImage, Context, TextureHandle, TextureOptions, Ui, Vec2, vec2};
 use std::cell::RefCell;
 use std::collections::HashMap;
+#[cfg(not(target_os = "android"))]
 use std::io::Read;
 use std::path::{Path, PathBuf};
+#[cfg(not(target_os = "android"))]
 use std::process::{Child, Command, Stdio};
+#[cfg(not(target_os = "android"))]
 use std::sync::Arc;
+#[cfg(not(target_os = "android"))]
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TrySendError};
+use std::sync::mpsc::{self, Receiver, Sender};
+#[cfg(not(target_os = "android"))]
+use std::sync::mpsc::{SyncSender, TrySendError};
 use std::thread;
 
+#[cfg(not(target_os = "android"))]
 const VIDEO_WIDTH: usize = 640;
+#[cfg(not(target_os = "android"))]
 const VIDEO_HEIGHT: usize = 360;
+#[cfg(not(target_os = "android"))]
 const VIDEO_FRAME_BYTES: usize = VIDEO_WIDTH * VIDEO_HEIGHT * 4;
 const IMAGE_CACHE_LIMIT: usize = 128;
+#[cfg(not(target_os = "android"))]
 const VIDEO_CACHE_LIMIT: usize = 4;
 
 enum CachedImageState {
@@ -72,10 +82,12 @@ impl ImageLoader {
 
 thread_local! {
     static IMAGE_LOADER: RefCell<ImageLoader> = RefCell::new(ImageLoader::new());
+    #[cfg(not(target_os = "android"))]
     static VIDEOS: RefCell<HashMap<String, VideoState>> = RefCell::default();
     static FULLSCREEN: RefCell<Option<(String, TextureHandle)>> = const { RefCell::new(None) };
 }
 
+#[cfg(not(target_os = "android"))]
 struct VideoState {
     receiver: Receiver<Result<Vec<u8>, ()>>,
     running: Arc<AtomicBool>,
@@ -107,6 +119,20 @@ pub fn show_image(ui: &mut Ui, path: &Path, available: Vec2, fullscreen_id: &str
     }
 }
 
+#[cfg(target_os = "android")]
+pub fn show_video(ui: &mut Ui, path: &Path, size: Vec2, _: &str) {
+    ui.allocate_ui_with_layout(
+        size,
+        egui::Layout::centered_and_justified(egui::Direction::TopDown),
+        |ui| {
+            if ui.button("▶ Play video").clicked() {
+                crate::platform::android::show_video(path);
+            }
+        },
+    );
+}
+
+#[cfg(not(target_os = "android"))]
 pub fn show_video(ui: &mut Ui, path: &Path, size: Vec2, fullscreen_id: &str) {
     let key = path.to_string_lossy().into_owned();
     let texture = VIDEOS.with(|videos| {
@@ -297,6 +323,7 @@ fn fullscreen_active(id: &str) -> bool {
     })
 }
 
+#[cfg(not(target_os = "android"))]
 fn start_video(context: Context, key: String) {
     let (sender, receiver) = mpsc::sync_channel(2);
     let running = Arc::new(AtomicBool::new(true));
@@ -333,6 +360,7 @@ fn start_video(context: Context, key: String) {
     });
 }
 
+#[cfg(not(target_os = "android"))]
 fn decode_video(
     path: &str,
     sender: SyncSender<Result<Vec<u8>, ()>>,
@@ -380,6 +408,7 @@ fn decode_video(
     context.request_repaint();
 }
 
+#[cfg(not(target_os = "android"))]
 fn pause_video(key: &str) {
     VIDEOS.with(|videos| {
         if let Some(state) = videos.borrow_mut().get_mut(key) {
@@ -392,6 +421,7 @@ fn pause_video(key: &str) {
     });
 }
 
+#[cfg(not(target_os = "android"))]
 fn spawn_audio_player(path: &str) -> Option<Child> {
     #[cfg(windows)]
     use std::os::windows::process::CommandExt;
@@ -409,6 +439,7 @@ fn spawn_audio_player(path: &str) -> Option<Child> {
     command.spawn().ok()
 }
 
+#[cfg(not(target_os = "android"))]
 fn videos_playing(key: &str) -> bool {
     VIDEOS.with(|videos| {
         videos
@@ -418,10 +449,12 @@ fn videos_playing(key: &str) -> bool {
     })
 }
 
+#[cfg(not(target_os = "android"))]
 fn videos_failed(key: &str) -> bool {
     VIDEOS.with(|videos| videos.borrow().get(key).is_some_and(|state| state.failed))
 }
 
+#[cfg(not(target_os = "android"))]
 fn video_texture(key: &str) -> Option<TextureHandle> {
     VIDEOS.with(|videos| {
         videos

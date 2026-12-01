@@ -35,7 +35,7 @@ pub(super) fn show_menu(
         palette.accent
     } else if handle_hovered {
         palette.text
-    } else if row_hovered || popup_open {
+    } else if row_hovered || popup_open || cfg!(target_os = "android") {
         palette.muted
     } else {
         egui::Color32::TRANSPARENT

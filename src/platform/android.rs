@@ -1,0 +1,466 @@
+// JNI pointers are borrowed from AndroidActivity. Global references held by Bridge keep
+// the Java activity alive until the native event loop returns.
+#![allow(unsafe_code)]
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, mpsc};
+use std::time::{Duration, Instant};
+
+use eframe::egui;
+use jni::objects::{GlobalRef, JObject, JString, JValue};
+use jni::sys::{jboolean, jint, jlong, jobject};
+use jni::{JNIEnv, JavaVM};
+use winit::platform::android::activity::AndroidApp;
+
+use crate::error::{Error, Result};
+
+struct Bridge {
+    vm: JavaVM,
+    activity: GlobalRef,
+    directory: PathBuf,
+}
+
+static BRIDGE: Mutex<Option<Bridge>> = Mutex::new(None);
+static CONTEXT: Mutex<Option<egui::Context>> = Mutex::new(None);
+static EVENTS: Mutex<Vec<egui::Event>> = Mutex::new(Vec::new());
+static SCAN: Mutex<Option<String>> = Mutex::new(None);
+static CLIPBOARD_MEDIA: Mutex<Vec<(u64, PathBuf, Instant)>> = Mutex::new(Vec::new());
+static PICKER: Mutex<Option<mpsc::SyncSender<Option<PathBuf>>>> = Mutex::new(None);
+static ACTIVE: AtomicBool = AtomicBool::new(false);
+static KEYBOARD: AtomicBool = AtomicBool::new(false);
+static KEYBOARD_HIDDEN: AtomicBool = AtomicBool::new(false);
+static WINDOW_INSETS: Mutex<[i32; 4]> = Mutex::new([0; 4]);
+
+#[unsafe(no_mangle)]
+pub fn android_main(app: AndroidApp) {
+    android_logger::init_once(
+        android_logger::Config::default().with_max_level(log::LevelFilter::Info),
+    );
+    if let Err(error) = run(app) {
+        log::error!("Noteon could not start: {error}");
+    }
+    *CONTEXT.lock().unwrap() = None;
+    *BRIDGE.lock().unwrap() = None;
+}
+
+fn run(app: AndroidApp) -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let vm = unsafe { JavaVM::from_raw(app.vm_as_ptr().cast()) }?;
+    let environment = vm.attach_current_thread()?;
+    let activity = unsafe { JObject::from_raw(app.activity_as_ptr() as jobject) };
+    let activity = environment.new_global_ref(activity)?;
+    drop(environment);
+    let directory = app
+        .internal_data_path()
+        .ok_or(Error::DataDirectory)?
+        .join("workspace");
+    *BRIDGE.lock().unwrap() = Some(Bridge {
+        vm,
+        activity,
+        directory,
+    });
+    KEYBOARD.store(false, Ordering::Relaxed);
+    let options = eframe::NativeOptions {
+        android_app: Some(app),
+        renderer: eframe::Renderer::Glow,
+        ..Default::default()
+    };
+    eframe::run_native(
+        crate::config::APP_NAME,
+        options,
+        Box::new(|creation| {
+            *CONTEXT.lock().unwrap() = Some(creation.egui_ctx.clone());
+            Ok(Box::new(crate::app::NoteonApp::new(creation)))
+        }),
+    )?;
+    Ok(())
+}
+
+pub fn data_directory() -> Option<PathBuf> {
+    BRIDGE
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|bridge| bridge.directory.clone())
+}
+
+fn call<T>(f: impl FnOnce(&mut JNIEnv<'_>, &JObject<'_>) -> jni::errors::Result<T>) -> Option<T> {
+    let bridge = BRIDGE.lock().unwrap();
+    let bridge = bridge.as_ref()?;
+    let mut env = bridge.vm.attach_current_thread().ok()?;
+    match f(&mut env, bridge.activity.as_obj()) {
+        Ok(value) => Some(value),
+        Err(error) => {
+            let _ = env.exception_clear();
+            log::warn!("Android integration: {error}");
+            None
+        }
+    }
+}
+
+fn wake() {
+    if let Some(context) = CONTEXT.lock().unwrap().as_ref() {
+        context.request_repaint();
+    }
+}
+
+pub fn is_active() -> bool {
+    ACTIVE.load(Ordering::Relaxed)
+}
+
+pub fn finish() {
+    call(|env, activity| {
+        env.call_method(activity, "finishNoteon", "()V", &[])
+            .map(|_| ())
+    });
+}
+
+pub fn device_name() -> Option<String> {
+    call(|env, _| {
+        let model = JString::from(
+            env.get_static_field("android/os/Build", "MODEL", "Ljava/lang/String;")?
+                .l()?,
+        );
+        Ok(env.get_string(&model)?.into())
+    })
+}
+
+pub fn scan() {
+    call(|env, activity| env.call_method(activity, "scanQr", "()V", &[]).map(|_| ()));
+}
+
+pub fn scan_result() -> Option<String> {
+    SCAN.lock().unwrap().take()
+}
+
+pub fn show_video(path: &Path) {
+    activity_text("playVideo", &path.to_string_lossy());
+}
+
+pub fn open_file(path: &str) {
+    activity_text("openFile", path);
+}
+
+fn activity_text(method: &str, text: &str) {
+    call(|env, activity| {
+        let value = env.new_string(text)?;
+        env.call_method(
+            activity,
+            method,
+            "(Ljava/lang/String;)V",
+            &[JValue::Object(&value)],
+        )?;
+        Ok(())
+    });
+}
+
+pub fn update_keyboard(context: &egui::Context, had_text_focus: bool) -> bool {
+    let allow = context.output(|out| out.ime.is_some());
+    if !allow || !had_text_focus {
+        KEYBOARD_HIDDEN.store(false, Ordering::Relaxed);
+    }
+    let requested = allow && !KEYBOARD_HIDDEN.load(Ordering::Relaxed);
+    if KEYBOARD.swap(requested, Ordering::Relaxed) != requested {
+        call(|env, activity| {
+            env.call_method(
+                activity,
+                "setKeyboard",
+                "(Z)V",
+                &[JValue::Bool(requested as jboolean)],
+            )
+            .map(|_| ())
+        });
+    }
+    context.output_mut(|out| {
+        out.commands.retain(|command| match command {
+            egui::OutputCommand::CopyText(text) => {
+                activity_text("copyText", text);
+                false
+            }
+            egui::OutputCommand::OpenUrl(url) => {
+                activity_text("openUrl", &url.url);
+                false
+            }
+            egui::OutputCommand::CopyImage(_) => true,
+        });
+    });
+    allow
+}
+
+pub fn raw_input(context: &egui::Context, input: &mut egui::RawInput) {
+    let mut events = EVENTS.lock().unwrap();
+    if KEYBOARD_HIDDEN.load(Ordering::Relaxed)
+        && input
+            .events
+            .iter()
+            .any(|event| matches!(event, egui::Event::PointerButton { pressed: true, .. }))
+    {
+        KEYBOARD_HIDDEN.store(false, Ordering::Relaxed);
+    }
+    input.events.append(&mut events);
+    drop(events);
+    let focused = clipboard_target(context);
+    let mut stale = Vec::new();
+    CLIPBOARD_MEDIA
+        .lock()
+        .unwrap()
+        .retain(|(target, path, added)| {
+            let keep = *target == focused && added.elapsed() < Duration::from_secs(5);
+            if !keep {
+                stale.push(path.clone());
+            }
+            keep
+        });
+    for path in stale {
+        finish_import(&path);
+    }
+    let [left, top, right, bottom] = *WINDOW_INSETS.lock().unwrap();
+    if let Some(screen) = input.screen_rect.as_mut() {
+        let density = context.pixels_per_point();
+        screen.min += egui::vec2(left as f32, top as f32) / density;
+        screen.max -= egui::vec2(right as f32, bottom as f32) / density;
+        screen.max.x = screen.max.x.max(screen.min.x + 120.0);
+        screen.max.y = screen.max.y.max(screen.min.y + 120.0);
+    }
+}
+
+fn clipboard_target(context: &egui::Context) -> u64 {
+    context.memory(|memory| memory.focused().map_or(0, |id| id.value()))
+}
+
+pub fn take_clipboard_media(context: &egui::Context) -> Vec<PathBuf> {
+    let focused = clipboard_target(context);
+    if focused == 0 {
+        return Vec::new();
+    }
+    let mut paths = Vec::new();
+    CLIPBOARD_MEDIA.lock().unwrap().retain(|(target, path, _)| {
+        if *target == focused {
+            paths.push(path.clone());
+            false
+        } else {
+            true
+        }
+    });
+    paths
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_com_kargalar_noteon_NoteonActivity_nativeMediaTarget(
+    _: JNIEnv,
+    _: JObject,
+) -> jlong {
+    let context = CONTEXT.lock().unwrap().clone();
+    context.as_ref().map_or(0, clipboard_target) as jlong
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_com_kargalar_noteon_NoteonActivity_nativeMedia(
+    mut env: JNIEnv,
+    _: JObject,
+    target: jlong,
+    path: JString,
+) {
+    if let Ok(value) = env.get_string(&path) {
+        let path = PathBuf::from(String::from(value));
+        if crate::domain::model::BlockKind::from_media_path(&path).is_none() {
+            finish_import(&path);
+            return;
+        }
+        CLIPBOARD_MEDIA
+            .lock()
+            .unwrap()
+            .push((target as u64, path, Instant::now()));
+        wake();
+    }
+}
+
+pub struct FileDialog {
+    extensions: String,
+    file_name: String,
+}
+
+impl FileDialog {
+    pub fn new() -> Self {
+        Self {
+            extensions: String::new(),
+            file_name: String::new(),
+        }
+    }
+
+    pub fn add_filter(mut self, _: &str, extensions: &[&str]) -> Self {
+        self.extensions = extensions.join(",");
+        self
+    }
+
+    pub fn set_file_name(mut self, name: impl Into<String>) -> Self {
+        self.file_name = name.into();
+        self
+    }
+
+    pub fn pick_file(self) -> Option<PathBuf> {
+        self.select(false)
+    }
+    pub fn save_file(self) -> Option<PathBuf> {
+        self.select(true)
+    }
+
+    fn select(self, save: bool) -> Option<PathBuf> {
+        let (sender, receiver) = mpsc::sync_channel(1);
+        {
+            let mut slot = PICKER.lock().unwrap();
+            if slot.is_some() {
+                return None;
+            }
+            *slot = Some(sender);
+        }
+        let started = call(|env, activity| {
+            let extensions = env.new_string(self.extensions)?;
+            let file_name = env.new_string(self.file_name)?;
+            env.call_method(
+                activity,
+                "chooseFile",
+                "(ZLjava/lang/String;Ljava/lang/String;)V",
+                &[
+                    JValue::Bool(save as jboolean),
+                    JValue::Object(&extensions),
+                    JValue::Object(&file_name),
+                ],
+            )?;
+            Ok(())
+        })
+        .is_some();
+        let path = started
+            .then(|| receiver.recv_timeout(Duration::from_secs(300)).ok())
+            .flatten()
+            .flatten();
+        *PICKER.lock().unwrap() = None;
+        path
+    }
+}
+
+pub fn finish_import(path: &Path) {
+    activity_text("clearImport", &path.to_string_lossy());
+}
+
+pub fn finish_export(path: &Path) -> Result<()> {
+    let saved = call(|env, activity| {
+        let path = env.new_string(path.to_string_lossy())?;
+        env.call_method(
+            activity,
+            "finishExport",
+            "(Ljava/lang/String;)Z",
+            &[JValue::Object(&path)],
+        )?
+        .z()
+    })
+    .unwrap_or(false);
+    if saved {
+        Ok(())
+    } else {
+        Err(Error::Invalid(
+            "Could not write to the selected Android document.".into(),
+        ))
+    }
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_com_kargalar_noteon_NoteonActivity_nativeState(
+    _: JNIEnv,
+    _: JObject,
+    active: jboolean,
+) {
+    ACTIVE.store(active != 0, Ordering::Relaxed);
+    wake();
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_com_kargalar_noteon_NoteonActivity_nativeInsets(
+    _: JNIEnv,
+    _: JObject,
+    left: jint,
+    top: jint,
+    right: jint,
+    bottom: jint,
+    hidden: jboolean,
+) {
+    *WINDOW_INSETS.lock().unwrap() = [left, top, right, bottom].map(|value| value.max(0));
+    if hidden != 0 {
+        KEYBOARD_HIDDEN.store(true, Ordering::Relaxed);
+        KEYBOARD.store(false, Ordering::Relaxed);
+    }
+    wake();
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_com_kargalar_noteon_NoteonActivity_nativeQr(
+    mut env: JNIEnv,
+    _: JObject,
+    code: JString,
+) {
+    if let Ok(value) = env.get_string(&code) {
+        *SCAN.lock().unwrap() = Some(value.into());
+        wake();
+    }
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_com_kargalar_noteon_NoteonActivity_nativeFile(
+    mut env: JNIEnv,
+    _: JObject,
+    path: JString,
+) {
+    let value = if path.is_null() {
+        None
+    } else {
+        env.get_string(&path)
+            .ok()
+            .map(|value| PathBuf::from(String::from(value)))
+    };
+    if let Some(sender) = PICKER.lock().unwrap().take() {
+        let _ = sender.send(value);
+    }
+    wake();
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_com_kargalar_noteon_NoteonActivity_nativeInput(
+    mut env: JNIEnv,
+    _: JObject,
+    kind: jint,
+    value: JString,
+) {
+    let text = (!value.is_null())
+        .then(|| env.get_string(&value).ok().map(String::from))
+        .flatten()
+        .unwrap_or_default();
+    let mut events = EVENTS.lock().unwrap();
+    let key = |events: &mut Vec<_>, key| {
+        for pressed in [true, false] {
+            events.push(egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            });
+        }
+    };
+    match kind {
+        0 => events.push(egui::Event::Text(text)),
+        1 => events.push(egui::Event::Ime(egui::ImeEvent::Preedit(text))),
+        2 => events.push(egui::Event::Ime(egui::ImeEvent::Commit(text))),
+        3 => key(&mut events, egui::Key::Backspace),
+        4 => key(&mut events, egui::Key::Enter),
+        5 => key(&mut events, egui::Key::Escape),
+        6 => events.push(egui::Event::Paste(text)),
+        7 => events.push(egui::Event::Copy),
+        8 => events.push(egui::Event::Cut),
+        9 => events.push(egui::Event::Ime(egui::ImeEvent::Enabled)),
+        10 => events.push(egui::Event::Ime(egui::ImeEvent::Disabled)),
+        11 => key(&mut events, egui::Key::Delete),
+        _ => {}
+    }
+    drop(events);
+    wake();
+}

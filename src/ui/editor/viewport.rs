@@ -183,7 +183,7 @@ impl Editor {
     fn scroll_area(&mut self, page_id: PageId) -> egui::ScrollArea {
         let mut scroll = egui::ScrollArea::vertical()
             .id_salt(("document", page_id))
-            .drag_to_scroll(false)
+            .drag_to_scroll(cfg!(target_os = "android"))
             .auto_shrink([false, false]);
         if let Some(position) = self.jump_to {
             let row = self
@@ -234,7 +234,8 @@ impl Editor {
         } else {
             (self.layout.row_at(viewport.max.y + 90.0) + 1).min(self.layout.len())
         };
-        let bulk_selection_active = !self.selected_blocks.is_empty() || self.marquee_active;
+        let bulk_selection_active =
+            !self.selected_blocks.is_empty() || self.marquee_active || self.touch_selecting;
         let ordered_selected_blocks: Vec<BlockId> = if self.selected_blocks.is_empty() {
             Vec::new()
         } else {
@@ -747,6 +748,7 @@ impl Editor {
         if primary_pressed
             && let Some(pos) = pointer_pos
             && !pointer_inside_bulk_menu
+            && (!self.touch_selecting || screen_viewport.contains(pos))
         {
             self.bulk_menu_pos = None;
             let clicked_handle = visible_handles
@@ -768,7 +770,17 @@ impl Editor {
                     .map(|(id, _)| id)
             });
 
-            if is_ctrl {
+            if self.touch_selecting {
+                if let Some(target) = clicked_handle {
+                    if !self.selected_blocks.remove(&target) {
+                        self.selected_blocks.insert(target);
+                    }
+                    if let Some(focused) = ui.ctx().memory(|memory| memory.focused()) {
+                        ui.ctx()
+                            .memory_mut(|memory| memory.surrender_focus(focused));
+                    }
+                }
+            } else if is_ctrl {
                 if let Some(target_id) = selection_target {
                     if self.selected_blocks.contains(&target_id) {
                         self.selected_blocks.remove(&target_id);

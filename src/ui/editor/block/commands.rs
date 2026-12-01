@@ -14,9 +14,10 @@ pub(super) enum SlashCommandTarget {
     Block(BlockKind),
     Page,
     File,
+    Media,
 }
 
-const SLASH_COMMANDS: [(&str, SlashCommandTarget); 14] = [
+const SLASH_COMMANDS: [(&str, SlashCommandTarget); 17] = [
     ("/h1", SlashCommandTarget::Block(BlockKind::Heading1)),
     ("/h2", SlashCommandTarget::Block(BlockKind::Heading2)),
     ("/h3", SlashCommandTarget::Block(BlockKind::Heading3)),
@@ -31,6 +32,9 @@ const SLASH_COMMANDS: [(&str, SlashCommandTarget); 14] = [
     ("/table", SlashCommandTarget::Block(BlockKind::Database)),
     ("/page", SlashCommandTarget::Page),
     ("/file", SlashCommandTarget::File),
+    ("/media", SlashCommandTarget::Media),
+    ("/image", SlashCommandTarget::Media),
+    ("/video", SlashCommandTarget::Media),
 ];
 
 pub(super) fn show_command_suggestions(
@@ -89,6 +93,7 @@ pub(super) fn show_command_suggestions(
                         SlashCommandTarget::Block(kind) => kind.label(),
                         SlashCommandTarget::Page => "Page",
                         SlashCommandTarget::File => "File or Folder",
+                        SlashCommandTarget::Media => "Choose an image or video",
                     };
                     if ui
                         .selectable_label(index == selected, format!("{command}   {label}"))
@@ -236,6 +241,10 @@ mod tests {
         assert_eq!(
             matching_commands("/file"),
             [("/file", SlashCommandTarget::File)]
+        );
+        assert_eq!(
+            matching_commands("/im"),
+            [("/image", SlashCommandTarget::Media)]
         );
         assert!(matching_commands("/unknown").is_empty());
     }

@@ -48,13 +48,21 @@ impl Search {
             return intents;
         }
         let mut open = true;
+        let screen = context.screen_rect();
+        let width = (screen.width() - 30.0).clamp(180.0, 590.0);
+        let offset = if cfg!(target_os = "android") {
+            45.0
+        } else {
+            95.0
+        };
         egui::Window::new(text::SEARCH_TITLE)
             .frame(egui::Frame::window(&context.style()))
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
-            .default_width(590.0)
-            .anchor(egui::Align2::CENTER_TOP, [0.0, 95.0])
+            .default_width(width)
+            .max_width(width)
+            .anchor(egui::Align2::CENTER_TOP, [0.0, offset])
             .show(context, |ui| {
                 let input = ui.add_sized(
                     [ui.available_width(), 36.0],
@@ -97,11 +105,9 @@ impl Search {
                     ui.label("No notes match these words.");
                     ui.add_space(20.0);
                 } else {
-                    egui::ScrollArea::vertical().max_height(360.0).show_rows(
-                        ui,
-                        62.0,
-                        self.hits.len(),
-                        |ui, range| {
+                    egui::ScrollArea::vertical()
+                        .max_height((screen.height() - offset - 110.0).clamp(80.0, 360.0))
+                        .show_rows(ui, 62.0, self.hits.len(), |ui, range| {
                             for index in range {
                                 let hit = &self.hits[index];
                                 let mut label = egui::text::LayoutJob::default();
@@ -129,8 +135,7 @@ impl Search {
                                     intents.push(Intent::Open(hit.page_id, hit.position));
                                 }
                             }
-                        },
-                    );
+                        });
                 }
                 ui.separator();
                 small_label(

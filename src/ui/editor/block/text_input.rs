@@ -548,13 +548,19 @@ pub(super) fn show_text(
                                 block.content = "↗ Untitled".to_string();
                             }
                             SlashCommandTarget::File => {
-                                if let Some(path) = rfd::FileDialog::new().pick_file() {
-                                    block.kind = BlockKind::Text;
-                                    block.content = path.to_string_lossy().into_owned();
-                                } else {
-                                    block.kind = BlockKind::Text;
-                                    block.content.clear();
-                                }
+                                intents.push(Intent::Action(Action::AttachFile {
+                                    page: block.page_id,
+                                    block: block.id,
+                                }));
+                                block.kind = BlockKind::Text;
+                                block.content.clear();
+                            }
+                            SlashCommandTarget::Media => {
+                                intents.push(Intent::Action(Action::ChooseBlockMedia {
+                                    page: block.page_id,
+                                    block: block.id,
+                                }));
+                                block.content.clear();
                             }
                         }
                         block.text_styles.clear();

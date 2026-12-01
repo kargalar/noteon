@@ -1,4 +1,6 @@
-use std::path::{Path, PathBuf};
+#[cfg(not(target_os = "android"))]
+use std::path::Path;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use crate::error::{Error, Result};
@@ -316,6 +318,14 @@ pub fn data_directory() -> Result<PathBuf> {
     if let Some(path) = std::env::var_os("NOTEON_DATA_DIR") {
         return Ok(PathBuf::from(path));
     }
+    #[cfg(target_os = "android")]
+    return crate::platform::android::data_directory().ok_or(Error::DataDirectory);
+    #[cfg(not(target_os = "android"))]
+    desktop_data_directory()
+}
+
+#[cfg(not(target_os = "android"))]
+fn desktop_data_directory() -> Result<PathBuf> {
     let executable = std::env::current_exe()?;
     let directory = executable
         .parent()
@@ -327,6 +337,7 @@ pub fn data_directory() -> Result<PathBuf> {
     Ok(directory)
 }
 
+#[cfg(not(target_os = "android"))]
 fn migrate_legacy_data(source: &Path, destination: &Path) -> Result<()> {
     if destination.exists() || !source.join(DATABASE_FILE).is_file() {
         return Ok(());
@@ -351,6 +362,7 @@ fn migrate_legacy_data(source: &Path, destination: &Path) -> Result<()> {
     result
 }
 
+#[cfg(not(target_os = "android"))]
 fn copy_legacy_files(source: &Path, destination: &Path) -> Result<()> {
     for entry in std::fs::read_dir(source)? {
         let entry = entry?;

@@ -9,7 +9,11 @@ use crate::worker::Action;
 use super::text;
 use super::{Intent, ThemeSection, palette::Palette, primary_button, quiet_button};
 
-const ROW_HEIGHT: f32 = 29.0;
+const ROW_HEIGHT: f32 = if cfg!(target_os = "android") {
+    42.0
+} else {
+    29.0
+};
 
 enum TreeRow {
     Section(&'static str),
@@ -30,6 +34,7 @@ pub struct Sidebar {
     pub selected_pages: HashSet<PageId>,
     pub anchor_page: Option<PageId>,
     pub anchor_row_index: Option<usize>,
+    touch_selecting: bool,
 }
 
 impl Sidebar {
@@ -217,6 +222,38 @@ impl Sidebar {
     ) -> Vec<Intent> {
         let mut intents = Vec::new();
         show_header(ui, palette, pinned, &mut intents);
+        if cfg!(target_os = "android") && !trash && !self.pages.is_empty() {
+            ui.horizontal(|ui| {
+                if ui
+                    .button(if self.touch_selecting {
+                        "Done"
+                    } else {
+                        "Select pages"
+                    })
+                    .clicked()
+                {
+                    self.touch_selecting = !self.touch_selecting;
+                    self.selected_pages.clear();
+                    self.anchor_page = None;
+                    self.anchor_row_index = None;
+                }
+                if self.touch_selecting {
+                    if ui.button("Select all").clicked() {
+                        self.selected_pages = self
+                            .pages
+                            .iter()
+                            .filter(|page| page.trashed_by.is_none())
+                            .map(|page| page.id)
+                            .collect();
+                    }
+                    ui.add_enabled_ui(!self.selected_pages.is_empty(), |ui| {
+                        ui.menu_button("Actions", |ui| {
+                            show_bulk_page_menu(ui, &self.selected_pages, palette, &mut intents);
+                        });
+                    });
+                }
+            });
+        }
         self.show_tree(ui, selected, trash, palette, &mut intents);
         show_footer(ui, trash, palette, &mut intents);
         intents
@@ -302,7 +339,7 @@ impl Sidebar {
                             if let Some(page) = self.page(*id) {
                                 let is_page_selected = !trash
                                     && (self.selected_pages.contains(id)
-                                        || (self.selected_pages.is_empty() && selected == Some(*id)));
+                                        || (!self.touch_selecting && self.selected_pages.is_empty() && selected == Some(*id)));
                                 let is_multi_selected = self.selected_pages.contains(id)
                                     && self.selected_pages.len() > 1;
                                 let row = PageRow {
@@ -333,7 +370,7 @@ impl Sidebar {
                                 } else if res.middle_clicked {
                                     intents.push(Intent::OpenInTab(*id));
                                 } else if res.clicked {
-                                    if res.is_ctrl {
+                                    if res.is_ctrl || self.touch_selecting {
                                         if self.selected_pages.contains(id) {
                                             self.selected_pages.remove(id);
                                         } else {
@@ -379,6 +416,7 @@ impl Sidebar {
             });
         if pointer_pressed
             && !page_hit
+            && !self.touch_selecting
             && !ui.ctx().memory(|m| m.any_popup_open())
             && !crate::ui::menus::pointer_in_menu(ui.ctx())
         {
@@ -413,9 +451,10 @@ fn show_header(ui: &mut Ui, palette: Palette, pinned: bool, intents: &mut Vec<In
             } else {
                 (palette.muted, "Pin sidebar")
             };
-            if quiet_button(ui, "◫", pin_color)
-                .on_hover_text(pin_tip)
-                .clicked()
+            if !cfg!(target_os = "android")
+                && quiet_button(ui, "◫", pin_color)
+                    .on_hover_text(pin_tip)
+                    .clicked()
             {
                 intents.push(Intent::ToggleSidebarPin);
             }
@@ -431,10 +470,12 @@ fn show_header(ui: &mut Ui, palette: Palette, pinned: bool, intents: &mut Vec<In
     {
         intents.push(Intent::Action(Action::CreatePage(None)));
     }
-    let search =
-        egui::Button::new(RichText::new("⌕  Search").color(palette.text)).shortcut_text("Ctrl+K");
-    if ui.add_sized([ui.available_width(), 30.0], search).clicked() {
-        intents.push(Intent::Search);
+    if !cfg!(target_os = "android") {
+        let search = egui::Button::new(RichText::new("⌕  Search").color(palette.text))
+            .shortcut_text("Ctrl+K");
+        if ui.add_sized([ui.available_width(), 30.0], search).clicked() {
+            intents.push(Intent::Search);
+        }
     }
     ui.add_space(10.0);
     ui.separator();
@@ -463,6 +504,9 @@ fn show_footer(ui: &mut Ui, trash: bool, palette: Palette, intents: &mut Vec<Int
                 ui.close_menu();
             }
         });
+        if quiet_button(ui, "Sync", palette.muted).clicked() {
+            intents.push(Intent::Sync);
+        }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if quiet_button(ui, "?", palette.muted)
                 .on_hover_text("Shortcuts and help")
@@ -508,10 +552,39 @@ impl PageRow<'_> {
         is_multi_selected: bool,
         selected_pages: &HashSet<PageId>,
     ) -> PageRowResult {
+        let mobile = cfg!(target_os = "android");
         let (rect, response) = ui.allocate_exact_size(
             vec2(ui.available_width(), ROW_HEIGHT),
-            Sense::click_and_drag(),
+            if mobile {
+                Sense::click()
+            } else {
+                Sense::click_and_drag()
+            },
         );
+        let display_rect = if mobile {
+            let handle =
+                egui::Rect::from_min_max(egui::pos2(rect.right() - 42.0, rect.top()), rect.max);
+            let drag = ui.interact(
+                handle,
+                response.id.with("page-handle"),
+                Sense::click_and_drag(),
+            );
+            ui.painter().text(
+                handle.center(),
+                Align2::CENTER_CENTER,
+                "…",
+                FontId::proportional(18.0),
+                palette.muted,
+            );
+            drag.dnd_set_drag_payload(self.page.id);
+            if drag.clicked() {
+                ui.memory_mut(|memory| memory.open_popup(response.id.with("__context_menu")));
+            }
+            egui::Rect::from_min_max(rect.min, egui::pos2(handle.left(), rect.bottom()))
+        } else {
+            response.dnd_set_drag_payload(self.page.id);
+            rect
+        };
         if self.active || response.hovered() {
             ui.painter().rect_filled(
                 rect,
@@ -534,7 +607,6 @@ impl PageRow<'_> {
                 egui::StrokeKind::Inside,
             );
         }
-        response.dnd_set_drag_payload(self.page.id);
         if response
             .dnd_hover_payload::<crate::ui::page_transfer::PageDragPayload>()
             .is_some()
@@ -584,7 +656,7 @@ impl PageRow<'_> {
         }
         let x = rect.left() + 9.0 + self.depth.min(7) as f32 * 13.0;
         let toggled = self.expansion_arrow(ui, rect, x, palette);
-        self.paint_title(ui, rect, x, palette);
+        self.paint_title(ui, display_rect, x, palette);
         let (is_ctrl, is_shift) =
             ui.input(|i| (i.modifiers.ctrl || i.modifiers.command, i.modifiers.shift));
         let middle_clicked = response.middle_clicked() && !toggled;
@@ -682,6 +754,10 @@ impl PageRow<'_> {
 }
 
 fn show_page_menu(ui: &mut Ui, page: &Page, palette: Palette, intents: &mut Vec<Intent>) {
+    if ui.button("Sync this page…").clicked() {
+        intents.push(Intent::SyncPage(page.id));
+        ui.close_menu();
+    }
     if ui.button(text::NEW_CHILD).clicked() {
         intents.push(Intent::Action(Action::CreatePage(Some(page.id))));
         ui.close_menu();

@@ -31,6 +31,7 @@ pub enum Intent {
     Action(Action),
     BlockChanged(Block),
     PageChanged(PageEdit),
+    PageTitleChanged(PageId, String),
     LoadDatabase(PageId),
     LoadBlocks {
         page: PageId,
@@ -48,6 +49,8 @@ pub enum Intent {
     SetFontScale(f32),
     Trash,
     Settings,
+    Sync,
+    SyncPage(PageId),
     OpenSettingsTheme(ThemeSection),
     SetCustomThemeColor {
         key: CustomColorKey,

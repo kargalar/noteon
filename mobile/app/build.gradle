@@ -1,0 +1,76 @@
+plugins {
+    id 'com.android.application' version '8.13.2'
+}
+
+def workspace = rootProject.projectDir.parentFile
+def abis = (providers.gradleProperty('noteonAbis').orElse('arm64-v8a,x86_64').get()).split(',')
+def rustTargets = ['arm64-v8a': 'aarch64-linux-android', 'x86_64': 'x86_64-linux-android']
+def androidApi = 24
+def jniOutput = layout.buildDirectory.dir('generated/noteon/jniLibs')
+def windows = System.getProperty('os.name').toLowerCase(Locale.ROOT).contains('windows')
+
+android {
+    namespace 'com.kargalar.noteon'
+    compileSdk 35
+    ndkVersion '28.2.13676358'
+
+    defaultConfig {
+        applicationId 'com.kargalar.noteon'
+        minSdk androidApi
+        targetSdk 35
+        versionCode 1
+        versionName '0.1.0'
+        ndk.abiFilters.addAll(abis)
+    }
+    sourceSets.main.jniLibs.srcDir(jniOutput)
+    packaging.jniLibs.useLegacyPackaging = true
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}
+
+def cargoBuild = tasks.register('buildNoteonNative') {
+    inputs.files(fileTree(workspace) {
+        include 'Cargo.toml', 'Cargo.lock', 'build.rs', 'src/**', 'assets/**'
+    })
+    inputs.property('abis', abis.toList())
+    outputs.dir(jniOutput)
+    doLast {
+        def toolchains = new File(android.ndkDirectory, 'toolchains/llvm/prebuilt')
+        def host = toolchains.listFiles()?.find { it.directory && new File(it, 'bin').directory }
+        if (!host) throw new GradleException("Android NDK LLVM toolchain was not found in ${toolchains}.")
+        def tools = new File(host, 'bin')
+        def profile = providers.gradleProperty('noteonCargoProfile').orElse('android').get()
+        abis.each { abi ->
+            def target = rustTargets[abi]
+            if (!target) throw new GradleException("Unsupported Noteon ABI: ${abi}")
+            def cargoTarget = target.toUpperCase(Locale.ROOT).replace('-', '_')
+            def ccTarget = target.replace('-', '_')
+            def linker = new File(tools, "${target}${androidApi}-clang" + (windows ? '.cmd' : ''))
+            project.exec {
+                workingDir workspace
+                environment "CARGO_TARGET_${cargoTarget}_LINKER", linker.absolutePath
+                environment "CC_${ccTarget}", new File(tools, windows ? 'clang.exe' : 'clang').absolutePath
+                environment "AR_${ccTarget}", new File(tools, windows ? 'llvm-ar.exe' : 'llvm-ar').absolutePath
+                environment "CFLAGS_${ccTarget}", "--target=${target}${androidApi}"
+                environment 'CARGO_TARGET_DIR', new File(workspace, 'target').absolutePath
+                commandLine 'cargo', 'rustc', '--locked', '--lib', '--crate-type', 'cdylib', '--target', target, '--profile', profile
+            }
+            copy {
+                from new File(workspace, "target/${target}/${profile == 'dev' ? 'debug' : profile}/libnoteon.so")
+                into jniOutput.get().dir(abi)
+            }
+        }
+    }
+}
+cargoBuild.configure {
+    inputs.property('cargoProfile', providers.gradleProperty('noteonCargoProfile').orElse('android'))
+}
+tasks.configureEach { task ->
+    if (task.name.startsWith('merge') && task.name.endsWith('JniLibFolders')) task.dependsOn(cargoBuild)
+}
+
+dependencies {
+    implementation 'com.google.zxing:core:3.4.1'
+}

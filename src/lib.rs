@@ -3,6 +3,8 @@ pub mod assistant;
 pub mod config;
 pub mod domain;
 pub mod error;
+pub mod platform;
 pub mod storage;
+pub mod sync;
 pub mod ui;
 pub mod worker;

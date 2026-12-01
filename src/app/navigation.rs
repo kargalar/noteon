@@ -86,7 +86,7 @@ impl NoteonApp {
             self.loading = false;
             if jump.is_some() {
                 editor.jump_to = jump;
-            } else {
+            } else if !cfg!(target_os = "android") {
                 editor.title_focus = true;
             }
             self.sidebar.reveal(id);

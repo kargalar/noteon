@@ -192,7 +192,7 @@ fn full_page_views_fill_the_tab_after_resizing() {
 }
 
 #[test]
-fn database_title_saves_after_typing_and_leaving_the_field() {
+fn database_title_saves_while_typing() {
     for full_page in [false, true] {
         for original_title in ["Test Database", ""] {
             for commit_with_enter in [false, true] {
@@ -212,9 +212,9 @@ fn database_title_saves_after_typing_and_leaving_the_field() {
                     full_page,
                 );
                 assert_ne!(database.title, original_title);
-                assert!(!intents.iter().any(|intent| matches!(
+                assert!(intents.iter().any(|intent| matches!(
                     intent,
-                    Intent::Action(noteon::worker::Action::RenameDatabaseRecord { .. })
+                    Intent::PageTitleChanged(id, title) if *id == database.page_id && title == &database.title
                 )));
                 // Losing focus happens in a later frame, after the text has already changed.
                 frame_database_view(&context, &mut database, vec![], Modifiers::NONE, full_page);
@@ -252,12 +252,11 @@ fn database_title_saves_after_typing_and_leaving_the_field() {
                     full_page,
                 );
                 assert_eq!(
-                    intents.iter().filter(|intent| matches!(
-                        intent,
-                        Intent::Action(noteon::worker::Action::RenameDatabaseRecord { page, title })
-                            if *page == database.page_id && title == &database.title
-                    )).count(),
-                    1,
+                    intents
+                        .iter()
+                        .filter(|intent| matches!(intent, Intent::PageTitleChanged(..)))
+                        .count(),
+                    0,
                     "full_page={full_page}, original_title={original_title:?}, enter={commit_with_enter}"
                 );
                 let intents = frame_database_view(
@@ -267,10 +266,11 @@ fn database_title_saves_after_typing_and_leaving_the_field() {
                     Modifiers::NONE,
                     full_page,
                 );
-                assert!(!intents.iter().any(|intent| matches!(
-                    intent,
-                    Intent::Action(noteon::worker::Action::RenameDatabaseRecord { .. })
-                )));
+                assert!(
+                    !intents
+                        .iter()
+                        .any(|intent| matches!(intent, Intent::PageTitleChanged(..)))
+                );
             }
         }
     }
@@ -1484,8 +1484,7 @@ fn test_focus_retention_in_full_page_text_property() {
 }
 
 #[test]
-fn record_name_keeps_focus_while_typing_and_saves_on_blur() {
-    use noteon::worker::Action;
+fn record_name_keeps_focus_and_saves_while_typing() {
     let context = egui::Context::default();
     noteon::ui::theme::configure(&context);
     let mut database = test_database();
@@ -1528,14 +1527,14 @@ fn record_name_keeps_focus_while_typing_and_saves_on_blur() {
     };
     frame(vec![]);
     assert_eq!(context.memory(|memory| memory.focused()), Some(field));
+    let mut typed = String::new();
     for character in "Hello".chars() {
+        typed.push(character);
         let intents = frame(vec![Event::Text(character.to_string())]);
-        assert!(
-            intents.iter().all(|intent| !matches!(
-                intent,
-                Intent::Action(Action::RenameDatabaseRecord { .. })
-            ))
-        );
+        assert!(intents.iter().any(|intent| matches!(
+            intent,
+            Intent::PageTitleChanged(id, title) if *id == page && title == &typed
+        )));
         assert_eq!(context.memory(|memory| memory.focused()), Some(field));
     }
     let intents = frame(vec![Event::Key {
@@ -1545,5 +1544,9 @@ fn record_name_keeps_focus_while_typing_and_saves_on_blur() {
         repeat: false,
         modifiers: Modifiers::NONE,
     }]);
-    assert!(intents.iter().any(|intent| matches!(intent, Intent::Action(Action::RenameDatabaseRecord { page: id, title }) if *id == page && title == "Hello")));
+    assert!(
+        intents
+            .iter()
+            .all(|intent| !matches!(intent, Intent::PageTitleChanged(..)))
+    );
 }

@@ -1,0 +1,22 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.CAMERA" />
+    <uses-feature android:name="android.hardware.camera" android:required="false" />
+
+    <application android:label="Noteon" android:icon="@drawable/noteon"
+        android:theme="@style/NoteonTheme" android:allowBackup="false">
+        <activity android:name=".NoteonActivity" android:exported="true"
+            android:configChanges="keyboard|keyboardHidden|orientation|screenSize|screenLayout|density|uiMode"
+            android:windowSoftInputMode="adjustResize" android:launchMode="singleTop"
+            android:enableOnBackInvokedCallback="true">
+            <meta-data android:name="android.app.lib_name" android:value="noteon" />
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN"/>
+                <category android:name="android.intent.category.LAUNCHER"/>
+            </intent-filter>
+        </activity>
+        <activity android:name=".QrActivity" android:exported="false" android:screenOrientation="portrait" />
+        <provider android:name=".AttachmentProvider" android:authorities="com.kargalar.noteon.attachments"
+            android:exported="false" android:grantUriPermissions="true" />
+    </application>
+</manifest>

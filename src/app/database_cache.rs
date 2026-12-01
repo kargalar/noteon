@@ -273,7 +273,7 @@ mod tests {
         let mut value_drafts = HashMap::new();
         let mut intents = Vec::new();
         let data = databases.get_mut(&database_id).unwrap();
-        let _ = context.run(input, |context| {
+        let _ = context.run(input.clone(), |context| {
             egui::CentralPanel::default().show(context, |ui| {
                 show_embedded(
                     ui,
@@ -304,5 +304,31 @@ mod tests {
             Some("Unfinished sibling title")
         );
         assert!(intents.iter().all(|intent| !matches!(intent, Intent::Action(Action::RenameDatabaseRecord { page, .. }) if *page == record_id)));
+
+        let edit_id = egui::Id::new(("table-row-title-edit", record_id));
+        context.memory_mut(|memory| memory.request_focus(edit_id));
+        let mut typing = input;
+        typing.events.push(egui::Event::Text(" really".into()));
+        intents.clear();
+        let _ = context.run(typing, |context| {
+            egui::CentralPanel::default().show(context, |ui| {
+                show_embedded(
+                    ui,
+                    data,
+                    Palette::new(false),
+                    &mut intents,
+                    &mut Drafts {
+                        properties: &mut property_drafts,
+                        titles: &mut title_drafts,
+                        values: &mut value_drafts,
+                    },
+                );
+            });
+        });
+        assert!(context.memory(|memory| memory.has_focus(edit_id)));
+        assert!(intents.iter().any(|intent| matches!(
+            intent,
+            Intent::PageTitleChanged(id, title) if *id == record_id && title.contains(" really")
+        )));
     }
 }

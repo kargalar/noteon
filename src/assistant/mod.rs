@@ -62,7 +62,7 @@ impl Default for AssistantSettings {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CodexQuota {
     pub remaining_percent: f32,
     pub resets_at: Option<i64>,
@@ -176,6 +176,16 @@ impl Assistant {
         data_directory: &Path,
         page: Option<PageContext>,
     ) {
+        self.submit_using(context, data_directory, page, runner::start);
+    }
+
+    pub(crate) fn submit_using(
+        &mut self,
+        context: &egui::Context,
+        data_directory: &Path,
+        page: Option<PageContext>,
+        start: impl FnOnce(RunRequest) -> RunHandle,
+    ) {
         let request = self.input.trim().to_string();
         if request.is_empty() || self.is_running() {
             return;
@@ -187,7 +197,7 @@ impl Assistant {
         });
         self.input.clear();
         self.changed_data = false;
-        self.handle = Some(runner::start(RunRequest {
+        self.handle = Some(start(RunRequest {
             prompt,
             data_directory: data_directory.to_path_buf(),
             model: self.settings.model.clone(),

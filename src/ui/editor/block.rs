@@ -33,6 +33,15 @@ pub fn parse_file_link(content: &str) -> Option<(String, String)> {
     if trimmed.is_empty() {
         return None;
     }
+    if let Some((label, target)) = trimmed.rsplit_once(" — ")
+        && label.starts_with('📎')
+        && super::links::is_file_path(target)
+    {
+        return Some((
+            super::links::normalize_file_path(target),
+            label.trim_start_matches('📎').trim().to_owned(),
+        ));
+    }
 
     if trimmed.starts_with('[')
         && trimmed.contains("](")
@@ -207,7 +216,7 @@ pub fn show(
         return changed;
     }
     if matches!(block.kind, BlockKind::Image | BlockKind::Video) {
-        changed |= show_media(ui, rect, block, palette, widget_scope);
+        changed |= show_media(ui, rect, block, palette, widget_scope, intents);
         if changed {
             intents.push(Intent::BlockChanged(block.clone()));
         }
@@ -543,6 +552,7 @@ fn show_media(
     block: &mut Block,
     palette: Palette,
     widget_scope: Option<u64>,
+    intents: &mut Vec<Intent>,
 ) -> bool {
     let body = Rect::from_min_max(
         rect.min + vec2(HANDLE_WIDTH, 4.0),
@@ -571,13 +581,13 @@ fn show_media(
         });
     } else {
         ui.painter().rect_filled(media_rect, 4.0, palette.hover);
-        ui.painter().text(
-            media_rect.center(),
-            egui::Align2::CENTER_CENTER,
-            "Media file not found",
-            egui::FontId::proportional(14.0),
-            palette.muted,
-        );
+        let button = Rect::from_center_size(media_rect.center(), vec2(144.0, 36.0));
+        if ui.put(button, egui::Button::new("Choose media…")).clicked() {
+            intents.push(Intent::Action(Action::ChooseBlockMedia {
+                page: block.page_id,
+                block: block.id,
+            }));
+        }
     }
     let grip_rect = Rect::from_center_size(
         pos2(media_rect.right() - 8.0, media_rect.center().y),

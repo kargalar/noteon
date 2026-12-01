@@ -796,12 +796,17 @@ fn record_names_still_save_after_clicking_to_rename() {
     frame(vec![Event::PointerMoved(start)]);
     frame(vec![pointer(start, true)]);
     frame(vec![pointer(start, false)]);
-    frame(vec![Event::Text("Renamed record".into())]);
+    let (mut intents, _) = frame(vec![Event::Text("Renamed record".into())]);
+    assert!(intents.iter().any(|intent| matches!(intent, Intent::PageTitleChanged(page, title) if *page == record && title == "Renamed record")));
     let outside = egui::pos2(1200.0, 900.0);
-    let (mut intents, _) = frame(vec![Event::PointerMoved(outside), pointer(outside, true)]);
+    intents = frame(vec![Event::PointerMoved(outside), pointer(outside, true)]).0;
     intents.extend(frame(vec![pointer(outside, false)]).0);
     intents.extend(frame(Vec::new()).0);
-    assert!(intents.iter().any(|intent| matches!(intent, Intent::Action(Action::RenameDatabaseRecord { page, title }) if *page == record && title == "Renamed record")));
+    assert!(
+        intents
+            .iter()
+            .all(|intent| !matches!(intent, Intent::PageTitleChanged(..)))
+    );
 }
 
 #[test]

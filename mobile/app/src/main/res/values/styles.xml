@@ -1,0 +1,9 @@
+<resources>
+    <style name="NoteonTheme" parent="android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#171719</item>
+        <item name="android:statusBarColor">#171719</item>
+        <item name="android:navigationBarColor">#171719</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowOptOutEdgeToEdgeEnforcement">true</item>
+    </style>
+</resources>

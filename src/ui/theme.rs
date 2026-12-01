@@ -9,6 +9,8 @@ use super::palette::Palette;
 
 pub fn configure(context: &egui::Context) {
     let mut fonts = FontDefinitions::default();
+    #[cfg(target_os = "android")]
+    android_fonts(&mut fonts);
     let windows_font = std::env::var_os("WINDIR")
         .map(std::path::PathBuf::from)
         .map(|path| path.join("Fonts/segoeui.ttf"));
@@ -53,17 +55,22 @@ pub fn configure(context: &egui::Context) {
         .map(std::path::PathBuf::from)
         .map(|path| path.join("Fonts"))
         .unwrap_or_default();
-    for (family_name, file_name) in [
-        ("noteon-bold", "segoeuib.ttf"),
-        ("noteon-serif", "georgia.ttf"),
-        ("noteon-serif-bold", "georgiab.ttf"),
+    for (family_name, desktop_file, android_file) in [
+        ("noteon-bold", "segoeuib.ttf", "Roboto-Bold.ttf"),
+        ("noteon-serif", "georgia.ttf", "NotoSerif-Regular.ttf"),
+        ("noteon-serif-bold", "georgiab.ttf", "NotoSerif-Bold.ttf"),
     ] {
         let mut font_names = fonts
             .families
             .get(&FontFamily::Proportional)
             .cloned()
             .unwrap_or_default();
-        if let Ok(bytes) = std::fs::read(font_directory.join(file_name)) {
+        let file = if cfg!(target_os = "android") {
+            std::path::Path::new("/system/fonts").join(android_file)
+        } else {
+            font_directory.join(desktop_file)
+        };
+        if let Ok(bytes) = std::fs::read(file) {
             fonts
                 .font_data
                 .insert(family_name.into(), Arc::new(FontData::from_owned(bytes)));
@@ -82,6 +89,36 @@ pub fn configure(context: &egui::Context) {
         1.0,
         &super::palette::CustomTheme::default(),
     );
+}
+
+#[cfg(target_os = "android")]
+fn android_fonts(fonts: &mut FontDefinitions) {
+    for (index, file) in [
+        "Roboto-Regular.ttf",
+        "NotoSansSymbols-Regular.ttf",
+        "NotoSansSymbols-Regular-Subsetted.ttf",
+        "NotoSansSymbols-Regular-Subsetted2.ttf",
+        "NotoSansSymbols2-Regular.ttf",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if let Ok(bytes) = std::fs::read(std::path::Path::new("/system/fonts").join(file)) {
+            let name = format!("android-{index}");
+            fonts
+                .font_data
+                .insert(name.clone(), Arc::new(FontData::from_owned(bytes)));
+            for family in [FontFamily::Proportional, FontFamily::Monospace] {
+                if let Some(names) = fonts.families.get_mut(&family) {
+                    if index == 0 && family == FontFamily::Proportional {
+                        names.insert(0, name.clone());
+                    } else {
+                        names.push(name.clone());
+                    }
+                }
+            }
+        }
+    }
 }
 
 pub fn apply(

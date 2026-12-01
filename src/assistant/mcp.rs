@@ -30,7 +30,7 @@ pub fn serve() -> Result<()> {
     Ok(())
 }
 
-fn handle_message(host: &mut ToolHost, message: &Value) -> Option<Value> {
+pub(crate) fn handle_message(host: &mut ToolHost, message: &Value) -> Option<Value> {
     let id = message.get("id")?.clone();
     let method = message.get("method").and_then(Value::as_str).unwrap_or("");
     let params = message.get("params").cloned().unwrap_or(Value::Null);

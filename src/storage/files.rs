@@ -11,6 +11,44 @@ use crate::error::{Error, Result};
 use super::{Repository, sql_index};
 
 impl Repository {
+    pub(crate) fn attach_file(
+        &mut self,
+        page: PageId,
+        block: i64,
+        source: &Path,
+        data: &Path,
+    ) -> Result<()> {
+        let name = source
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| Error::Invalid("This attachment has no file name.".into()))?;
+        let directory = self.attachment_directory(page, data)?.join(format!(
+            "file-{}",
+            hex::encode(crate::sync::random::<12>()?)
+        ));
+        std::fs::create_dir_all(&directory)?;
+        let destination = directory.join(name);
+        std::fs::copy(source, &destination)?;
+        let updated = self.connection.execute(
+            "UPDATE blocks SET kind='text',content=?1,text_styles='[]' WHERE id=?2 AND page_id=?3",
+            params![
+                format!("📎 {name} — {}", destination.display()),
+                block,
+                page
+            ],
+        );
+        match updated {
+            Ok(1) => Ok(()),
+            result => {
+                let _ = std::fs::remove_file(&destination);
+                let _ = std::fs::remove_dir(&directory);
+                result?;
+                Err(Error::Invalid(
+                    "The block to attach the file to was removed.".into(),
+                ))
+            }
+        }
+    }
     pub fn import_cover_image(
         &self,
         page: PageId,

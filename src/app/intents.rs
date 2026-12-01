@@ -11,6 +11,47 @@ use super::NoteonApp;
 use super::database_cache::sync_database_page;
 
 impl NoteonApp {
+    #[cfg(target_os = "android")]
+    pub(super) fn mobile_back(&mut self, context: &egui::Context) {
+        if !context.input(|input| input.key_pressed(egui::Key::Escape))
+            || context.memory(|memory| memory.any_popup_open())
+        {
+            return;
+        }
+        if self.sync_open {
+            self.sync_open = false;
+        } else if self.settings_open {
+            self.settings_open = false;
+            self.restore_confirm = false;
+        } else if self.help_open {
+            self.help_open = false;
+        } else if self.search.open {
+            self.search.open = false;
+        } else if self.page_dialog.take().is_some() {
+            self.pending_dialog = None;
+        } else if self.assistant.open {
+            self.assistant.open = false;
+        } else if self
+            .selected
+            .and_then(|page| self.editors.get(&page))
+            .is_some_and(|editor| editor.find.open || !editor.selected_blocks.is_empty())
+            && !self.mobile_sidebar
+        {
+            return;
+        } else if !self.mobile_sidebar {
+            self.trash = false;
+            self.mobile_sidebar = true;
+        } else if !self.sidebar.selected_pages.is_empty() {
+            self.sidebar.selected_pages.clear();
+        } else {
+            self.closing = true;
+            self.flush(true);
+        }
+        context.input_mut(|input| {
+            input.consume_key(egui::Modifiers::NONE, egui::Key::Escape);
+        });
+    }
+
     pub(super) fn action(&mut self, action: Action) {
         self.action_in_batch(action, false);
     }
@@ -163,21 +204,29 @@ impl NoteonApp {
                 }
             }
         }
-        if let Some(editor) = self.editors.get_mut(&page.id) {
+        let page_id = page.id;
+        self.saves.edit_page(page);
+        if let Some(editor) = self.editors.get_mut(&page_id) {
+            if let Some(document) = editor.document.as_mut() {
+                self.saves.overlay_page(&mut document.page);
+            }
             editor.find.refresh();
         }
-        self.saves.edit_page(page);
     }
 
     pub(super) fn handle_intents(&mut self, intents: Vec<Intent>, context: &egui::Context) {
         let mut dispatched_action_in_batch = false;
         // Editing and Enter can occur in the same frame: persist the edited prefix first.
-        let (edits, actions): (Vec<_>, Vec<_>) = intents
-            .into_iter()
-            .partition(|intent| matches!(intent, Intent::BlockChanged(_) | Intent::PageChanged(_)));
+        let (edits, actions): (Vec<_>, Vec<_>) = intents.into_iter().partition(|intent| {
+            matches!(
+                intent,
+                Intent::BlockChanged(_) | Intent::PageChanged(_) | Intent::PageTitleChanged(..)
+            )
+        });
         for intent in edits.into_iter().chain(actions) {
             match intent {
                 Intent::Open(id, jump) => {
+                    self.mobile_sidebar = false;
                     self.pending_dialog = None;
                     self.page_dialog = None;
                     self.open_page(id, jump, true);
@@ -269,6 +318,13 @@ impl NoteonApp {
                     self.saves.edit_block(block);
                 }
                 Intent::PageChanged(page) => self.page_changed(page),
+                Intent::PageTitleChanged(id, title) => {
+                    if let Some(page) = self.sidebar.page(id) {
+                        let mut edit = PageEdit::from(page);
+                        edit.title = title;
+                        self.page_changed(edit);
+                    }
+                }
                 Intent::LoadBlocks {
                     page,
                     generation,
@@ -375,10 +431,23 @@ impl NoteonApp {
                 }
                 Intent::SetFontScale(_) => {}
                 Intent::Trash => {
+                    self.mobile_sidebar = false;
                     self.flush(true);
                     self.trash = true;
                 }
                 Intent::Settings => self.settings_open = true,
+                Intent::Sync => {
+                    self.sync_query.clear();
+                    self.sync_open = true;
+                }
+                Intent::SyncPage(id) => {
+                    self.sync_query = self
+                        .sidebar
+                        .page(id)
+                        .map(|page| page.display_title().to_owned())
+                        .unwrap_or_default();
+                    self.sync_open = true;
+                }
                 Intent::OpenSettingsTheme(section) => {
                     self.settings_open = true;
                     self.settings_theme_tab = true;

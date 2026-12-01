@@ -2,7 +2,10 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 
 use eframe::egui;
 use serde_json::Value;
@@ -35,11 +38,13 @@ pub struct RunRequest {
 
 pub struct RunHandle {
     pub events: Receiver<RunEvent>,
+    cancellation: Arc<AtomicBool>,
     child: Arc<Mutex<Option<Child>>>,
 }
 
 impl RunHandle {
     pub fn cancel(&self) {
+        self.cancellation.store(true, Ordering::Release);
         if let Ok(mut guard) = self.child.lock()
             && let Some(child) = guard.as_mut()
         {
@@ -48,40 +53,122 @@ impl RunHandle {
     }
 }
 
-pub fn start(request: RunRequest) -> RunHandle {
+impl Drop for RunHandle {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
+pub(crate) fn start_remote_task(
+    context: egui::Context,
+    task: impl FnOnce(&Sender<RunEvent>, &AtomicBool) -> Result<()> + Send + 'static,
+) -> RunHandle {
+    start_task(context, move |sender, _, cancellation| {
+        task(sender, cancellation)
+    })
+}
+
+fn start_task(
+    context: egui::Context,
+    task: impl FnOnce(&Sender<RunEvent>, &Arc<Mutex<Option<Child>>>, &AtomicBool) -> Result<()>
+    + Send
+    + 'static,
+) -> RunHandle {
     let (sender, events) = mpsc::channel();
     let child = Arc::new(Mutex::new(None));
     let shared = Arc::clone(&child);
-    std::thread::Builder::new()
+    let cancellation = Arc::new(AtomicBool::new(false));
+    let worker_cancel = cancellation.clone();
+    let builder = std::thread::Builder::new()
         .name("noteon-assistant".into())
-        .spawn(move || {
-            let result = run(&request, &sender, &shared);
-            let _ = sender.send(RunEvent::Finished(
-                result.map_err(|error| error.to_string()),
-            ));
-            request.context.request_repaint();
-        })
-        .ok();
-    RunHandle { events, child }
+        .spawn({
+            let sender = sender.clone();
+            let context = context.clone();
+            move || {
+                let result = task(&sender, &shared, &worker_cancel);
+                let _ = sender.send(RunEvent::Finished(
+                    result.map_err(|error| error.to_string()),
+                ));
+                context.request_repaint();
+            }
+        });
+    if let Err(error) = builder {
+        let _ = sender.send(RunEvent::Finished(Err(error.to_string())));
+        context.request_repaint();
+    }
+    RunHandle {
+        events,
+        child,
+        cancellation,
+    }
+}
+
+pub fn start(request: RunRequest) -> RunHandle {
+    start_task(
+        request.context.clone(),
+        move |sender, shared, cancellation| run(&request, sender, shared, cancellation, None),
+    )
+}
+
+pub(crate) fn start_relay(
+    request: RunRequest,
+    address: String,
+    key: String,
+    secret: String,
+) -> RunHandle {
+    start_task(
+        request.context.clone(),
+        move |sender, shared, cancellation| {
+            run(
+                &request,
+                sender,
+                shared,
+                cancellation,
+                Some((&address, &key, &secret)),
+            )
+        },
+    )
 }
 
 fn run(
     request: &RunRequest,
     sender: &Sender<RunEvent>,
     shared: &Arc<Mutex<Option<Child>>>,
+    cancellation: &AtomicBool,
+    relay: Option<(&str, &str, &str)>,
 ) -> Result<()> {
-    let snapshot = create_snapshot(&request.data_directory)?;
-    let _ = sender.send(RunEvent::SnapshotReady(snapshot));
-    request.context.request_repaint();
-    let mut child = spawn_codex(request)?;
+    if relay.is_none() {
+        let snapshot = create_snapshot(&request.data_directory)?;
+        let _ = sender.send(RunEvent::SnapshotReady(snapshot));
+        request.context.request_repaint();
+    }
+    if cancellation.load(Ordering::Acquire) {
+        return Err(Error::Invalid("Codex stopped.".into()));
+    }
+    let mut child = spawn_codex(request, relay)?;
     let stdout = child
         .stdout
         .take()
         .ok_or_else(|| Error::Invalid("Could not read Codex output.".into()))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(request.prompt.as_bytes())?;
+    let stdin = child.stdin.take();
+    {
+        let mut slot = shared.lock().map_err(|_| Error::WorkerUnavailable)?;
+        if cancellation.load(Ordering::Acquire) {
+            let _ = child.kill();
+        }
+        *slot = Some(child);
     }
-    *shared.lock().map_err(|_| Error::WorkerUnavailable)? = Some(child);
+    if let Some(mut stdin) = stdin
+        && let Err(error) = stdin.write_all(request.prompt.as_bytes())
+    {
+        if let Ok(mut slot) = shared.lock()
+            && let Some(mut child) = slot.take()
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        return Err(error.into());
+    }
     let outcome = read_events(stdout, sender, &request.context);
     let status = wait_for_exit(shared)?;
     if let Some(quota) = outcome.thread_id.as_deref().and_then(consume_thread_quota) {
@@ -96,16 +183,22 @@ fn run(
 }
 
 fn wait_for_exit(shared: &Arc<Mutex<Option<Child>>>) -> Result<bool> {
-    let mut guard = shared.lock().map_err(|_| Error::WorkerUnavailable)?;
-    let success = match guard.as_mut() {
-        Some(child) => child.wait()?.success(),
-        None => false,
-    };
-    *guard = None;
-    Ok(success)
+    loop {
+        {
+            let mut guard = shared.lock().map_err(|_| Error::WorkerUnavailable)?;
+            let Some(child) = guard.as_mut() else {
+                return Ok(false);
+            };
+            if let Some(status) = child.try_wait()? {
+                *guard = None;
+                return Ok(status.success());
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(30));
+    }
 }
 
-fn create_snapshot(data_directory: &Path) -> Result<PathBuf> {
+pub(crate) fn create_snapshot(data_directory: &Path) -> Result<PathBuf> {
     let directory = data_directory.join("ai-snapshots");
     std::fs::create_dir_all(&directory)?;
     let stamp = std::time::SystemTime::now()
@@ -130,7 +223,7 @@ fn prune_snapshots(directory: &Path) {
     }
 }
 
-fn spawn_codex(request: &RunRequest) -> Result<Child> {
+fn spawn_codex(request: &RunRequest, relay: Option<(&str, &str, &str)>) -> Result<Child> {
     let executable = std::env::current_exe()?;
     let mut command = Command::new(locate_codex());
     command
@@ -144,7 +237,25 @@ fn spawn_codex(request: &RunRequest) -> Result<Child> {
         .args(["--disable", "apps", "--disable", "plugins"])
         .arg("-C")
         .arg(&request.data_directory)
-        .args(config_overrides(&executable, &request.data_directory));
+        .args(config_overrides(
+            &executable,
+            &request.data_directory,
+            relay,
+        ));
+    if relay.is_some() {
+        command.args([
+            "--disable",
+            "shell_tool",
+            "--disable",
+            "unified_exec",
+            "--disable",
+            "in_app_browser",
+            "--disable",
+            "in_app_local_automation",
+            "-c",
+            "web_search=\"disabled\"",
+        ]);
+    }
     let model = if request.model.trim().is_empty() {
         super::DEFAULT_MODEL
     } else {
@@ -175,16 +286,29 @@ fn spawn_codex(request: &RunRequest) -> Result<Child> {
     })
 }
 
-fn config_overrides(executable: &Path, data_directory: &Path) -> Vec<String> {
+fn config_overrides(
+    executable: &Path,
+    data_directory: &Path,
+    relay: Option<(&str, &str, &str)>,
+) -> Vec<String> {
     let server = format!("mcp_servers.{MCP_SERVER_NAME}");
+    let (argument, environment) = match relay {
+        Some((address, key, secret)) => (
+            crate::sync::ASSISTANT_RELAY_FLAG,
+            format!(
+                "{{ NOTEON_RELAY_ADDRESS = '{address}', NOTEON_RELAY_KEY = '{key}', NOTEON_RELAY_SECRET = '{secret}' }}"
+            ),
+        ),
+        None => (
+            super::MCP_FLAG,
+            format!("{{ NOTEON_DATA_DIR = {} }}", toml_literal(data_directory)),
+        ),
+    };
     let settings: Vec<(String, String)> = vec![
         ("approval_policy".into(), "\"never\"".into()),
         (format!("{server}.command"), toml_literal(executable)),
-        (format!("{server}.args"), "[\"--mcp\"]".into()),
-        (
-            format!("{server}.env"),
-            format!("{{ NOTEON_DATA_DIR = {} }}", toml_literal(data_directory)),
-        ),
+        (format!("{server}.args"), format!("[\"{argument}\"]")),
+        (format!("{server}.env"), environment),
         (format!("{server}.startup_timeout_sec"), "30".into()),
         (
             format!("{server}.default_tools_approval_mode"),

@@ -17,6 +17,13 @@ fn load_app_icon() -> Option<Arc<egui::IconData>> {
 }
 
 fn main() -> eframe::Result {
+    if std::env::args().any(|argument| argument == noteon::sync::ASSISTANT_RELAY_FLAG) {
+        if let Err(error) = noteon::sync::serve_assistant_relay() {
+            eprintln!("noteon assistant relay failed: {error}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
     if std::env::args().any(|argument| argument == noteon::assistant::MCP_FLAG) {
         if let Err(error) = noteon::assistant::mcp::serve() {
             eprintln!("noteon mcp server failed: {error}");

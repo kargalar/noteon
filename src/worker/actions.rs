@@ -39,6 +39,8 @@ pub(super) fn perform_action(
         | Action::PasteBlocks { page, .. } => Some((*page, "Blok eklendi")),
         Action::CreateSubpageBlock { page, .. } => Some((*page, "Alt sayfa eklendi")),
         Action::ImportMedia { page, .. } => Some((*page, "Medya eklendi")),
+        Action::ChooseBlockMedia { page, .. } => Some((*page, "Medya eklendi")),
+        Action::AttachFile { page, .. } => Some((*page, "Dosya eklendi")),
         Action::DeleteBlock { page, .. } | Action::DeleteBlocks { page, .. } => {
             Some((*page, "Blok silindi"))
         }
@@ -546,13 +548,17 @@ pub(super) fn perform_action(
         } => {
             let data_directory = crate::config::data_directory()?;
             let kind = match source {
-                MediaSource::File(path) => repository.import_media_file(
-                    page,
-                    position,
-                    column_anchor,
-                    &path,
-                    &data_directory,
-                )?,
+                MediaSource::File(path) => {
+                    let result = repository.import_media_file(
+                        page,
+                        position,
+                        column_anchor,
+                        &path,
+                        &data_directory,
+                    );
+                    crate::platform::finish_import(&path);
+                    result?
+                }
                 MediaSource::Image(image) => repository.import_clipboard_image(
                     page,
                     position,
@@ -565,8 +571,28 @@ pub(super) fn perform_action(
             focus = Some(position);
             Some(page)
         }
+        Action::ChooseBlockMedia { page, block } => {
+            if let Some(source) = crate::platform::FileDialog::new()
+                .add_filter(
+                    "Images and videos",
+                    &[
+                        "png", "jpg", "jpeg", "webp", "gif", "bmp", "tif", "tiff", "mp4", "webm",
+                        "mov", "mkv", "avi", "m4v",
+                    ],
+                )
+                .pick_file()
+            {
+                let directory = crate::config::data_directory()?;
+                let result = repository.replace_block_media(page, block, &source, &directory);
+                crate::platform::finish_import(&source);
+                result?;
+                Some(page)
+            } else {
+                None
+            }
+        }
         Action::ChooseCoverImage(page_id) => {
-            if let Some(source) = rfd::FileDialog::new()
+            if let Some(source) = crate::platform::FileDialog::new()
                 .add_filter(
                     "Images",
                     &["png", "jpg", "jpeg", "webp", "gif", "bmp", "tif", "tiff"],
@@ -574,7 +600,9 @@ pub(super) fn perform_action(
                 .pick_file()
             {
                 let data_directory = crate::config::data_directory()?;
-                let cover = repository.import_cover_image(page_id, &source, &data_directory)?;
+                let cover = repository.import_cover_image(page_id, &source, &data_directory);
+                crate::platform::finish_import(&source);
+                let cover = cover?;
                 let mut edit = crate::domain::model::PageEdit::from(&repository.page(page_id)?);
                 edit.cover_image = Some(cover);
                 edit.cover = 0;
@@ -583,6 +611,17 @@ pub(super) fn perform_action(
                     blocks: Vec::new(),
                 })?;
                 Some(page_id)
+            } else {
+                None
+            }
+        }
+        Action::AttachFile { page, block } => {
+            if let Some(source) = crate::platform::FileDialog::new().pick_file() {
+                let directory = crate::config::data_directory()?;
+                let result = repository.attach_file(page, block, &source, &directory);
+                crate::platform::finish_import(&source);
+                result?;
+                Some(page)
             } else {
                 None
             }
@@ -676,11 +715,13 @@ pub(super) fn perform_action(
             Some(page)
         }
         Action::Import => {
-            let path = rfd::FileDialog::new()
+            let path = crate::platform::FileDialog::new()
                 .add_filter("Markdown", &["md", "markdown", "txt"])
                 .pick_file();
             if let Some(path) = path {
-                Some(repository.import_markdown(&path)?)
+                let imported = repository.import_markdown(&path);
+                crate::platform::finish_import(&path);
+                Some(imported?)
             } else {
                 None
             }
@@ -707,24 +748,45 @@ pub(super) fn perform_action(
                 })
                 .take(120)
                 .collect::<String>();
-            if let Some(path) = rfd::FileDialog::new()
+            if let Some(path) = crate::platform::FileDialog::new()
                 .add_filter("Markdown", &["md"])
                 .set_file_name(format!("{title}.md"))
                 .save_file()
             {
                 repository.export_markdown(id, &path)?;
+                crate::platform::finish_export(&path)?;
                 notice = Some(format!("Exported to: {}", path.display()));
             }
             None
         }
         Action::Backup => {
-            if let Some(path) = rfd::FileDialog::new()
+            if let Some(path) = crate::platform::FileDialog::new()
                 .add_filter("SQLite backup", &["sqlite"])
                 .set_file_name("noteon-backup.sqlite")
                 .save_file()
             {
                 repository.backup(&path)?;
+                crate::platform::finish_export(&path)?;
                 notice = Some(format!("Workspace backed up to: {}", path.display()));
+            }
+            None
+        }
+        Action::RestoreBackup => {
+            if let Some(source) = crate::platform::FileDialog::new()
+                .add_filter("Noteon backup", &["sqlite", "sqlite3", "db"])
+                .pick_file()
+            {
+                let directory = crate::config::data_directory()?;
+                let result = repository.restore_workspace_backup(&source, &directory);
+                crate::platform::finish_import(&source);
+                let recovery = result?;
+                page_histories.clear();
+                global_history.clear();
+                return Ok(Event::WorkspaceRestored {
+                    pages: repository.list_pages()?,
+                    last_page: repository.last_page()?,
+                    notice: format!("Workspace restored. Recovery copy: {}", recovery.display()),
+                });
             }
             None
         }

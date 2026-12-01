@@ -352,7 +352,10 @@ pub fn open_in_file_explorer(raw_path: &str) {
         let _ = cmd.spawn();
     }
 
-    #[cfg(not(windows))]
+    #[cfg(target_os = "android")]
+    crate::platform::android::open_file(path.to_string_lossy().as_ref());
+
+    #[cfg(not(any(windows, target_os = "android")))]
     {
         let target = if path.is_file() {
             path.parent().unwrap_or(path)

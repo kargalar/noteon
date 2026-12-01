@@ -37,7 +37,9 @@ impl Worker {
                     context.request_repaint();
                 };
                 let mut repository = match Repository::open(&path).and_then(|mut repository| {
-                    repository.seed_welcome()?;
+                    if !cfg!(target_os = "android") {
+                        repository.seed_welcome()?;
+                    }
                     Ok(repository)
                 }) {
                     Ok(repository) => repository,
@@ -155,6 +157,34 @@ impl Worker {
                                 )
                             };
                             (FailedOperation::Action, result)
+                        }
+                        Request::Sync(job) => {
+                            let mut result = if job.expires <= std::time::Instant::now() {
+                                Err(Error::Invalid(
+                                    "The sync request expired. Sync will retry.".into(),
+                                ))
+                            } else if saves.has_failed_changes() {
+                                Err(Error::Invalid(
+                                    "Save pending changes before syncing.".into(),
+                                ))
+                            } else {
+                                repository.apply_sync(
+                                    path.parent().unwrap_or_else(|| std::path::Path::new(".")),
+                                    job.update,
+                                )
+                            };
+                            let (changed, pages) = if let Ok(applied) = &mut result {
+                                if let Some(page) = applied.changed {
+                                    page_histories.remove(&page);
+                                    global_history.prune_page(page);
+                                }
+                                (applied.changed, applied.pages.take())
+                            } else {
+                                (None, None)
+                            };
+                            let _ = job.reply.send(result);
+                            publish(Event::SyncApplied { changed, pages });
+                            continue;
                         }
                         Request::Setting { key, value } => {
                             if let Err(error) = repository.set_setting(key, &value) {

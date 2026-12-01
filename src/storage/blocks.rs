@@ -91,6 +91,46 @@ impl Repository {
         )
     }
 
+    pub(crate) fn replace_block_media(
+        &mut self,
+        page: PageId,
+        id: BlockId,
+        source: &Path,
+        data: &Path,
+    ) -> Result<()> {
+        let kind = BlockKind::from_media_path(source)
+            .ok_or_else(|| Error::Invalid("Choose a supported image or video.".into()))?;
+        let position = self
+            .block_position(id)?
+            .ok_or_else(|| Error::Invalid("The media block was removed.".into()))?;
+        let mut block = self
+            .blocks(page, position, 1)?
+            .into_iter()
+            .find(|block| block.id == id)
+            .ok_or_else(|| Error::Invalid("The media block was removed.".into()))?;
+        let extension = source
+            .extension()
+            .and_then(|value| value.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let destination = self.media_destination(page, &extension, data)?;
+        if let Err(error) = std::fs::copy(source, &destination) {
+            let _ = std::fs::remove_file(&destination);
+            return Err(error.into());
+        }
+        block.kind = kind;
+        block.content = destination.to_string_lossy().into_owned();
+        block.text_styles.clear();
+        let result = self.save(&crate::domain::model::SaveBatch {
+            pages: Vec::new(),
+            blocks: vec![block],
+        });
+        if result.is_err() {
+            let _ = std::fs::remove_file(&destination);
+        }
+        result
+    }
+
     fn media_destination(
         &self,
         page: PageId,

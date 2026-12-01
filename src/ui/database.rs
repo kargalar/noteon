@@ -453,8 +453,6 @@ fn show_title(
     intents: &mut Vec<Intent>,
 ) {
     let title_id = egui::Id::new(("database-header-title", data.page_id));
-    let original_id = title_id.with("original");
-    let previous_title = data.title.clone();
     let response = ui.add_enabled(
         !busy,
         egui::TextEdit::singleline(&mut data.title)
@@ -466,20 +464,7 @@ fn show_title(
             .desired_width(width),
     );
     if response.changed() {
-        ui.ctx().data_mut(|state| {
-            state.get_temp_mut_or_insert_with(original_id, || previous_title);
-        });
-    }
-    if response.lost_focus()
-        && let Some(original) = ui
-            .ctx()
-            .data_mut(|state| state.remove_temp::<String>(original_id))
-        && original != data.title
-    {
-        intents.push(Intent::Action(Action::RenameDatabaseRecord {
-            page: data.page_id,
-            title: data.title.clone(),
-        }));
+        intents.push(Intent::PageTitleChanged(data.page_id, data.title.clone()));
     }
 }
 

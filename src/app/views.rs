@@ -15,14 +15,78 @@ use super::{NoteonApp, tabs::PageTab};
 impl NoteonApp {
     pub(super) fn show(&mut self, context: &egui::Context) {
         let palette = self.current_palette();
+        let mobile = cfg!(target_os = "android");
+        let sync_pending = self
+            .page_dialog
+            .or(self.selected)
+            .is_some_and(|page| self.page_waiting_for_sync(page));
         let mut intents = Vec::new();
-        show_window_chrome(
-            context,
-            palette,
-            self.selected.and_then(|id| self.sidebar.page(id)),
-            self.sidebar_pinned,
-            &mut intents,
-        );
+        if mobile {
+            egui::TopBottomPanel::top("mobile-toolbar")
+                .frame(egui::Frame::new().fill(palette.sidebar).inner_margin(8))
+                .show(context, |ui| {
+                    ui.horizontal(|ui| {
+                        let toggle = if self.mobile_sidebar {
+                            "Editor"
+                        } else {
+                            "Pages"
+                        };
+                        if ui
+                            .add_sized([58.0, 40.0], egui::Button::new(toggle))
+                            .clicked()
+                        {
+                            self.mobile_sidebar = !self.mobile_sidebar;
+                        }
+                        if ui
+                            .add_sized([56.0, 40.0], egui::Button::new("Search"))
+                            .clicked()
+                        {
+                            intents.push(Intent::Search);
+                        }
+                        if ui
+                            .add_sized([50.0, 40.0], egui::Button::new("Sync"))
+                            .clicked()
+                        {
+                            intents.push(Intent::Sync);
+                        }
+                        ui.menu_button("More", |ui| {
+                            for (label, intent) in [
+                                ("New page", Intent::Action(Action::CreatePage(None))),
+                                ("Settings", Intent::Settings),
+                                ("Trash", Intent::Trash),
+                                ("Find in page", Intent::FindInPage),
+                                ("Assistant", Intent::ToggleAssistant),
+                                ("Back", Intent::Back),
+                                ("Forward", Intent::Forward),
+                                ("Undo", Intent::Undo),
+                                ("Redo", Intent::Redo),
+                            ] {
+                                if ui.button(label).clicked() {
+                                    intents.push(intent);
+                                    ui.close_menu();
+                                }
+                            }
+                        });
+                        if sync_pending {
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    sync_pending_button(ui, palette, &mut intents);
+                                },
+                            );
+                        }
+                    });
+                });
+        } else {
+            show_window_chrome(
+                context,
+                palette,
+                self.selected.and_then(|id| self.sidebar.page(id)),
+                self.sidebar_pinned,
+                sync_pending,
+                &mut intents,
+            );
+        }
         egui::TopBottomPanel::bottom("status")
             .frame(
                 egui::Frame::new()
@@ -74,9 +138,10 @@ impl NoteonApp {
                         } else {
                             "✦ Assistant"
                         };
-                        if quiet_button(ui, label, palette.muted)
-                            .on_hover_text("Ask the AI assistant (Ctrl+J)")
-                            .clicked()
+                        if !mobile
+                            && quiet_button(ui, label, palette.muted)
+                                .on_hover_text("Ask the AI assistant (Ctrl+J)")
+                                .clicked()
                         {
                             intents.push(Intent::ToggleAssistant);
                         }
@@ -88,7 +153,7 @@ impl NoteonApp {
             egui::Id::new("assistant-panel-opacity"),
             self.assistant.open,
         );
-        if self.assistant.open {
+        if self.assistant.open && !mobile {
             let sidebar_width = if self.sidebar_pinned {
                 config::SIDEBAR_WIDTH
             } else {
@@ -115,12 +180,11 @@ impl NoteonApp {
                         crate::ui::assistant_panel::show(ui, &mut self.assistant, palette);
                 });
         }
-        self.handle_assistant_actions(assistant_actions, context);
         let available_area = context.available_rect();
         let sidebar_top = available_area.top();
         let sidebar_height = available_area.height();
 
-        if self.sidebar_pinned {
+        if !mobile && self.sidebar_pinned {
             egui::SidePanel::left("sidebar")
                 .default_width(config::SIDEBAR_WIDTH)
                 .resizable(false)
@@ -146,7 +210,7 @@ impl NoteonApp {
                 });
         }
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(palette.background).inner_margin(egui::Margin::same(16)))
+            .frame(egui::Frame::new().fill(palette.background).inner_margin(egui::Margin::same(if mobile { 8 } else { 16 })))
             .show(context, |ui| {
                 if !self.ready {
                     ui.vertical_centered(|ui| {
@@ -159,6 +223,12 @@ impl NoteonApp {
                             ui.label("Check the error details and make sure the data folder is accessible.");
                             ui.label(self.data_directory.display().to_string());
                         }
+                    });
+                } else if mobile && self.assistant.open {
+                    assistant_actions = crate::ui::assistant_panel::show(ui, &mut self.assistant, palette);
+                } else if mobile && self.mobile_sidebar {
+                    ui.add_enabled_ui(!self.busy && !self.closing, |ui| {
+                        intents.extend(self.sidebar.show(ui, self.selected, self.trash, palette, true));
                     });
                 } else if self.trash {
                     intents.extend(self.show_trash(ui, palette));
@@ -228,7 +298,7 @@ impl NoteonApp {
                     self.evict_inactive_databases(&visible_databases);
                 }
             });
-        if !self.sidebar_pinned {
+        if !mobile && !self.sidebar_pinned {
             let has_pointer = context.input(|i| i.pointer.has_pointer());
             let mouse_pos = if has_pointer {
                 context.input(|i| i.pointer.hover_pos().or_else(|| i.pointer.latest_pos()))
@@ -330,9 +400,11 @@ impl NoteonApp {
         }
         intents.extend(self.search.show(context, palette));
         intents.extend(self.show_settings(context, palette));
+        self.show_sync(context);
         self.show_help(context, palette);
         intents.extend(self.show_page_dialog(context, palette));
         self.handle_intents(intents, context);
+        self.handle_assistant_actions(assistant_actions);
     }
 
     fn show_trash(&mut self, ui: &mut egui::Ui, palette: Palette) -> Vec<Intent> {
@@ -568,12 +640,17 @@ impl NoteonApp {
     fn show_settings(&mut self, context: &egui::Context, palette: Palette) -> Vec<Intent> {
         let mut intents = Vec::new();
         let mut settings_open = self.settings_open;
+        let screen = context.screen_rect();
+        let width = (screen.width() - 30.0).clamp(180.0, 560.0);
         egui::Window::new("Workspace settings")
             .frame(egui::Frame::window(&context.style()))
             .open(&mut settings_open)
             .resizable(false)
             .collapsible(false)
-            .default_width(560.0)
+            .default_width(width)
+            .max_width(width)
+            .max_height((screen.height()-40.0).max(135.0))
+            .vscroll(cfg!(target_os = "android"))
             .show(context, |ui| {
                 ui.horizontal(|ui| {
                     if ui.selectable_label(!self.settings_theme_tab, "Data").clicked() {
@@ -920,6 +997,21 @@ impl NoteonApp {
                         if ui.button("Back up workspace…").clicked() {
                             intents.push(Intent::Action(Action::Backup));
                         }
+                        if ui.add_enabled(!self.assistant.is_running(), egui::Button::new("Restore a workspace backup…")).clicked() {
+                            self.restore_confirm = true;
+                        }
+                        if self.restore_confirm {
+                            ui.label("Restoring replaces the workspace with the selected backup. Noteon saves a recovery copy first.");
+                            ui.horizontal_wrapped(|ui| {
+                                if ui.button("Choose backup file…").clicked() {
+                                    self.restore_confirm = false;
+                                    intents.push(Intent::Action(Action::RestoreBackup));
+                                }
+                                if ui.button("Cancel").clicked() {
+                                    self.restore_confirm = false;
+                                }
+                            });
+                        }
                         if ui.button(text::IMPORT_MARKDOWN).clicked() {
                             intents.push(Intent::Action(Action::Import));
                         }
@@ -927,7 +1019,7 @@ impl NoteonApp {
                     ui.add_space(8.0);
                     small_label(
                         ui,
-                        "To restore a backup, close the app and copy the backup into the data folder as noteon.sqlite. Move the current database and its -wal / -shm files to another folder first.",
+                        "Backups contain the workspace database. Keep imported attachments with the workspace data.",
                         palette.muted,
                     );
                     ui.separator();
@@ -983,8 +1075,17 @@ impl NoteonApp {
         let mut open_full_page = false;
 
         let screen = context.screen_rect();
-        let dialog_width = (screen.width() * 0.72).clamp(580.0, 960.0);
-        let dialog_height = (screen.height() * 0.85).clamp(420.0, 880.0);
+        let mobile = cfg!(target_os = "android");
+        let dialog_width = if mobile {
+            (screen.width() - 32.0).max(170.0)
+        } else {
+            (screen.width() * 0.72).clamp(580.0, 960.0)
+        };
+        let dialog_height = if mobile {
+            (screen.height() - 38.0).max(145.0)
+        } else {
+            (screen.height() * 0.85).clamp(420.0, 880.0)
+        };
 
         let breadcrumbs = self.sidebar.ancestors(dialog_page_id);
         let record_database_id = self
@@ -1209,6 +1310,7 @@ fn show_window_chrome(
     palette: Palette,
     active_page: Option<&crate::domain::model::Page>,
     sidebar_pinned: bool,
+    sync_pending: bool,
     intents: &mut Vec<Intent>,
 ) {
     egui::TopBottomPanel::top("window-chrome")
@@ -1229,8 +1331,9 @@ fn show_window_chrome(
                 {
                     intents.push(Intent::ToggleSidebarPin);
                 }
+                let controls_width = CONTROLS_WIDTH + if sync_pending { 32.0 } else { 0.0 };
                 let (drag_rect, drag_response) = ui.allocate_exact_size(
-                    vec2((ui.available_width() - CONTROLS_WIDTH).max(0.0), 34.0),
+                    vec2((ui.available_width() - controls_width).max(0.0), 34.0),
                     egui::Sense::click_and_drag(),
                 );
                 if drag_response.drag_started_by(egui::PointerButton::Primary) {
@@ -1258,6 +1361,9 @@ fn show_window_chrome(
                     .with_clip_rect(drag_rect)
                     .galley(position, label, palette.muted);
 
+                if sync_pending {
+                    sync_pending_button(ui, palette, intents);
+                }
                 if quiet_button(ui, "−", palette.muted)
                     .on_hover_text("Minimize")
                     .clicked()
@@ -1283,6 +1389,46 @@ fn show_window_chrome(
                 }
             });
         });
+}
+
+fn sync_pending_button(ui: &mut egui::Ui, palette: Palette, intents: &mut Vec<Intent>) {
+    let response = ui
+        .add(
+            egui::Button::new("")
+                .min_size(vec2(28.0, 28.0))
+                .frame(false),
+        )
+        .on_hover_text("Changes are waiting to sync")
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    let center = response.rect.center();
+    let outline = [
+        (8.0, 4.5),
+        (-6.0, 4.5),
+        (-8.4, 3.3),
+        (-9.0, 0.6),
+        (-7.7, -1.4),
+        (-5.5, -2.1),
+        (-4.0, -5.2),
+        (-1.2, -6.5),
+        (1.9, -5.7),
+        (3.8, -3.6),
+        (4.2, -1.7),
+        (6.0, -2.0),
+        (8.2, -0.8),
+        (9.0, 1.1),
+        (8.8, 3.2),
+        (8.0, 4.5),
+    ];
+    ui.painter().add(egui::Shape::line(
+        outline
+            .into_iter()
+            .map(|(x, y)| center + vec2(x, y))
+            .collect(),
+        Stroke::new(1.5_f32, palette.accent),
+    ));
+    if response.clicked() {
+        intents.push(Intent::Sync);
+    }
 }
 
 fn toggle_maximized(context: &egui::Context) {

@@ -4,7 +4,7 @@
 
 **A local-first workspace for notes, pages, and databases.**
 
-Capture ideas, organize projects, and shape your workspace on Windows. Your pages stay on your device, with no account or internet connection required.
+Capture ideas, organize projects, and shape your workspace on Windows and Android. Work offline and sync selected pages across your local network without an account.
 
 [![Windows](https://img.shields.io/badge/Windows-10%2B-0078D4?logo=windows&logoColor=white)](https://github.com/kargalar/noteon/releases/latest) [![Release](https://img.shields.io/github/v/release/kargalar/noteon?color=6B8E4E)](https://github.com/kargalar/noteon/releases/latest) [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE) [![Written in Rust](https://img.shields.io/badge/Rust-2024-000000?logo=rust&logoColor=white)](https://www.rust-lang.org/)
 
@@ -53,6 +53,32 @@ cargo test --all-targets
 
 `Cargo.lock` pins dependency versions. Dependencies are downloaded during the first build; Noteon itself runs locally and does not require an internet connection.
 
+### Android
+
+Use JDK 17, Android SDK Platform 35, and NDK 28.2.13676358. Set `JAVA_HOME` to the JDK and `ANDROID_HOME` to the SDK, then build the APK from the repository root.
+
+```powershell
+rustup target add aarch64-linux-android x86_64-linux-android
+.\mobile\gradlew.bat -p mobile assembleDebug
+```
+
+The APK is created at `mobile/app/build/outputs/apk/debug/app-debug.apk` and supports Android 7.0 and later on ARM64 and x86-64.
+
+## Sync across Windows and Android
+
+1. Connect the computer and phone to the same local network. Keep Noteon open on both.
+2. In Windows Noteon, open **Sync** and tick the pages to share. A selected page includes its subpages and database records.
+3. Click **Pair a device**. On Android, open **Sync → Scan QR code** and point the camera at the code. The scanner can also open an image of the QR code.
+4. The first sync copies the selected pages. Afterward, Noteon reconnects automatically and checks every 15 seconds. It sends changed pages and any attachments the other device still needs.
+
+Edits work in both directions. From Android, mark a new phone page in **Share phone pages** to add it to the Windows sync scope. Manage the ongoing scope in Windows. Clearing a selection keeps the existing copies and stops future changes from syncing unless an ancestor is still selected.
+
+If both devices edit the same page before syncing, open **Sync** on the phone and choose which version to keep. Pairing codes expire after two minutes. Use **Unpair** to revoke a device from Windows.
+
+To use the Assistant on Android, enable **Allow this phone to use Codex** next to the paired device in Windows **Sync**, then open **More → Assistant** on Android. Keep the Windows app open with Codex set up. Requests use the computer’s Codex account and availability, and note tools read and edit the phone’s workspace. You can stop a run or undo its note edits from the Android panel.
+
+If the devices cannot see each other, check that the Wi-Fi does not isolate clients and that Noteon can receive connections on your private Windows network. Sync uses TCP and UDP port 42739.
+
 ## Shortcuts
 
 | Shortcut | Action |
@@ -80,7 +106,7 @@ $env:NOTEON_DATA_DIR = 'D:\Notes\Noteon'
 .\dist\Noteon\Noteon.exe
 ```
 
-Use **Settings → Back up workspace** to create a consistent backup. Close Noteon before restoring one. Replace the workspace database with the backup file and reopen the app. The local database is not encrypted.
+Use **Settings → Back up workspace** to create a consistent database backup. On either device, use **Settings → Restore a workspace backup** to select a backup file. Noteon saves a recovery copy of the current database before restoring. Keep imported attachments with the workspace data. The local database is not encrypted.
 
 ## Performance
 

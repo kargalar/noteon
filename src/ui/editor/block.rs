@@ -6,7 +6,7 @@ mod text_input;
 mod text_layout;
 mod text_selection;
 
-use crate::ui::menus::PersistentContextMenu;
+use crate::ui::menus::{PersistentContextMenu, PersistentMenuUi};
 use eframe::egui::{
     self, Align2, FontFamily, FontId, Rect, RichText, Sense, Stroke, Ui, pos2, vec2,
 };
@@ -260,9 +260,11 @@ pub fn show(
                 target_title
             };
 
+            let mobile = crate::ui::mobile::is_mobile(ui.ctx());
+            let edit_w = if mobile { 38.0 } else { 0.0 };
             let link_rect = Rect::from_min_max(
                 body.min + vec2(text_indent(block.kind), 2.0),
-                body.max - vec2(4.0, 2.0),
+                body.max - vec2(4.0 + edit_w, 2.0),
             );
             let link_id = block_widget_id("page-link-surface", block.id, widget_scope);
             let hover_tip = if let Some(icon) = page_link_icon {
@@ -326,6 +328,18 @@ pub fn show(
             if link_resp.clicked() || link_resp.middle_clicked() {
                 intents.push(Intent::OpenTitle(display_title.to_string()));
             }
+            if mobile {
+                let edit_rect = Rect::from_center_size(
+                    pos2(body.right() - 20.0, link_rect.center().y),
+                    vec2(34.0, 34.0),
+                );
+                if ui.put(edit_rect, egui::Button::new("✎")).clicked() {
+                    ui.ctx().data_mut(|d| {
+                        d.insert_temp(editing_id, true);
+                        d.insert_temp(started_id, true);
+                    });
+                }
+            }
 
             link_resp.persistent_context_menu(|ui| {
                 ui.set_min_width(170.0);
@@ -375,9 +389,11 @@ pub fn show(
                 }
             });
         } else if let Some((file_path, file_name)) = file_link_data.filter(|_| !is_editing) {
+            let mobile = crate::ui::mobile::is_mobile(ui.ctx());
+            let edit_w = if mobile { 38.0 } else { 0.0 };
             let link_rect = Rect::from_min_max(
                 body.min + vec2(text_indent(block.kind), 2.0),
-                body.max - vec2(4.0, 2.0),
+                body.max - vec2(4.0 + edit_w, 2.0),
             );
             let link_id = block_widget_id("file-link-surface", block.id, widget_scope);
             let hover_tip =
@@ -424,13 +440,25 @@ pub fn show(
             let text_pos = pos2(link_rect.min.x + 8.0, link_rect.min.y + y_offset);
             ui.painter().galley(text_pos, galley, palette.text);
 
-            if link_resp.double_clicked() {
+            if !mobile && link_resp.double_clicked() {
                 ui.ctx().data_mut(|d| {
                     d.insert_temp(editing_id, true);
                     d.insert_temp(started_id, true);
                 });
             } else if link_resp.clicked() || link_resp.middle_clicked() {
                 intents.push(Intent::OpenFileExplorer(file_path.clone()));
+            }
+            if mobile {
+                let edit_rect = Rect::from_center_size(
+                    pos2(body.right() - 20.0, link_rect.center().y),
+                    vec2(34.0, 34.0),
+                );
+                if ui.put(edit_rect, egui::Button::new("✎")).clicked() {
+                    ui.ctx().data_mut(|d| {
+                        d.insert_temp(editing_id, true);
+                        d.insert_temp(started_id, true);
+                    });
+                }
             }
 
             link_resp.persistent_context_menu(|ui| {
@@ -589,6 +617,50 @@ fn show_media(
             }));
         }
     }
+    if crate::ui::mobile::is_mobile(ui.ctx()) {
+        let mut size_changed = false;
+        let menu_rect = Rect::from_center_size(
+            pos2(media_rect.right() - 20.0, media_rect.top() + 20.0),
+            vec2(36.0, 36.0),
+        );
+        ui.scope_builder(egui::UiBuilder::new().max_rect(menu_rect), |ui| {
+            ui.persistent_menu_button("⋯", |ui| {
+                for (label, width_ratio) in [
+                    ("Size: Small (40%)", 0.40_f32),
+                    ("Size: Medium (70%)", 0.70_f32),
+                    ("Size: Full (100%)", 1.00_f32),
+                ] {
+                    if ui
+                        .selectable_label((block.media_width - width_ratio).abs() < 0.05, label)
+                        .clicked()
+                    {
+                        block.media_width = width_ratio;
+                        size_changed = true;
+                        ui.close_menu();
+                    }
+                }
+                ui.separator();
+                if ui.button("🖼  Replace media…").clicked() {
+                    intents.push(Intent::Action(Action::ChooseBlockMedia {
+                        page: block.page_id,
+                        block: block.id,
+                    }));
+                    ui.close_menu();
+                }
+                if ui
+                    .button(RichText::new("🗑  Delete block").color(palette.danger))
+                    .clicked()
+                {
+                    intents.push(Intent::Action(Action::DeleteBlock {
+                        page: block.page_id,
+                        block: block.id,
+                    }));
+                    ui.close_menu();
+                }
+            });
+        });
+        return size_changed;
+    }
     let grip_rect = Rect::from_center_size(
         pos2(media_rect.right() - 8.0, media_rect.center().y),
         vec2(20.0, 36.0),
@@ -693,7 +765,11 @@ fn show_decoration(ui: &mut Ui, body: Rect, block: &mut Block, palette: Palette)
     changed
 }
 
-fn block_widget_id(name: &'static str, block_id: i64, widget_scope: Option<u64>) -> egui::Id {
+pub(super) fn block_widget_id(
+    name: &'static str,
+    block_id: i64,
+    widget_scope: Option<u64>,
+) -> egui::Id {
     widget_scope.map_or_else(
         || egui::Id::new((name, block_id)),
         |scope| egui::Id::new((name, scope, block_id)),

@@ -6,14 +6,13 @@ use eframe::egui::{self, Align2, FontFamily, FontId, RichText, Sense, Stroke, Ui
 use crate::domain::model::{Page, PageEdit, PageId};
 use crate::worker::Action;
 
+use super::menus::PersistentMenuUi;
 use super::text;
 use super::{Intent, ThemeSection, palette::Palette, primary_button, quiet_button};
 
-const ROW_HEIGHT: f32 = if cfg!(target_os = "android") {
-    42.0
-} else {
-    29.0
-};
+fn row_height(mobile: bool) -> f32 {
+    if mobile { 48.0 } else { 29.0 }
+}
 
 enum TreeRow {
     Section(&'static str),
@@ -34,7 +33,7 @@ pub struct Sidebar {
     pub selected_pages: HashSet<PageId>,
     pub anchor_page: Option<PageId>,
     pub anchor_row_index: Option<usize>,
-    touch_selecting: bool,
+    pub touch_selecting: bool,
 }
 
 impl Sidebar {
@@ -221,41 +220,18 @@ impl Sidebar {
         pinned: bool,
     ) -> Vec<Intent> {
         let mut intents = Vec::new();
-        show_header(ui, palette, pinned, &mut intents);
-        if cfg!(target_os = "android") && !trash && !self.pages.is_empty() {
-            ui.horizontal(|ui| {
-                if ui
-                    .button(if self.touch_selecting {
-                        "Done"
-                    } else {
-                        "Select pages"
-                    })
-                    .clicked()
-                {
-                    self.touch_selecting = !self.touch_selecting;
-                    self.selected_pages.clear();
-                    self.anchor_page = None;
-                    self.anchor_row_index = None;
-                }
-                if self.touch_selecting {
-                    if ui.button("Select all").clicked() {
-                        self.selected_pages = self
-                            .pages
-                            .iter()
-                            .filter(|page| page.trashed_by.is_none())
-                            .map(|page| page.id)
-                            .collect();
-                    }
-                    ui.add_enabled_ui(!self.selected_pages.is_empty(), |ui| {
-                        ui.menu_button("Actions", |ui| {
-                            show_bulk_page_menu(ui, &self.selected_pages, palette, &mut intents);
-                        });
-                    });
-                }
-            });
+        let mobile = super::mobile::is_mobile(ui.ctx());
+        if mobile {
+            show_mobile_header(ui, self, trash, palette, &mut intents);
+        } else {
+            show_header(ui, palette, pinned, &mut intents);
         }
         self.show_tree(ui, selected, trash, palette, &mut intents);
-        show_footer(ui, trash, palette, &mut intents);
+        if mobile {
+            show_mobile_footer(ui, palette, &mut intents);
+        } else {
+            show_footer(ui, trash, palette, &mut intents);
+        }
         intents
     }
 
@@ -267,7 +243,9 @@ impl Sidebar {
         palette: Palette,
         intents: &mut Vec<Intent>,
     ) {
-        let footer = 83.0;
+        let mobile = super::mobile::is_mobile(ui.ctx());
+        let row_h = row_height(mobile);
+        let footer = if mobile { 54.0 } else { 83.0 };
         let mut toggle = None;
         let pointer_pressed =
             ui.input(|i| i.pointer.primary_pressed() || i.pointer.secondary_pressed());
@@ -298,14 +276,15 @@ impl Sidebar {
         }
         egui::ScrollArea::vertical()
             .id_salt("page-tree")
+            .drag_to_scroll(mobile)
             .max_height((ui.available_height() - footer).max(80.0))
             .auto_shrink([false, false])
-            .show_rows(ui, ROW_HEIGHT, self.rows.len(), |ui, range| {
+            .show_rows(ui, row_h, self.rows.len(), |ui, range| {
                 for index in range {
                     match &self.rows[index] {
                         TreeRow::Section(title) => {
                             let (rect, _) = ui.allocate_exact_size(
-                                vec2(ui.available_width(), ROW_HEIGHT),
+                                vec2(ui.available_width(), row_h),
                                 Sense::hover(),
                             );
                             let text = egui::text::LayoutJob::single_section(
@@ -350,11 +329,17 @@ impl Sidebar {
                                     active: is_page_selected,
                                     index,
                                 };
+                                let siblings = self
+                                    .children
+                                    .get(&page.parent_id)
+                                    .map(Vec::as_slice)
+                                    .unwrap_or(&[]);
                                 let res = row.show(
                                     ui,
                                     palette,
                                     intents,
                                     &self.pages,
+                                    siblings,
                                     is_multi_selected,
                                     &self.selected_pages,
                                 );
@@ -431,6 +416,109 @@ impl Sidebar {
             self.rebuild();
         }
     }
+}
+
+fn show_mobile_header(
+    ui: &mut Ui,
+    sidebar: &mut Sidebar,
+    trash: bool,
+    palette: Palette,
+    intents: &mut Vec<Intent>,
+) {
+    ui.horizontal_wrapped(|ui| {
+        if ui
+            .add(
+                egui::Button::new(RichText::new("+ Page").color(palette.primary_text).strong())
+                    .fill(palette.accent)
+                    .stroke(Stroke::NONE)
+                    .corner_radius(10)
+                    .min_size(vec2(84.0, 40.0)),
+            )
+            .clicked()
+        {
+            intents.push(Intent::Action(Action::CreatePage(None)));
+        }
+        if ui
+            .add(
+                egui::Button::new("▦ Database")
+                    .corner_radius(10)
+                    .min_size(vec2(96.0, 40.0)),
+            )
+            .clicked()
+        {
+            intents.push(Intent::Action(Action::CreateDatabase(None)));
+        }
+        if !trash
+            && !sidebar.pages.is_empty()
+            && ui
+                .add(
+                    egui::Button::new(if sidebar.touch_selecting {
+                        "Done"
+                    } else {
+                        "☑ Select"
+                    })
+                    .corner_radius(10)
+                    .min_size(vec2(76.0, 40.0)),
+                )
+                .clicked()
+        {
+            sidebar.touch_selecting = !sidebar.touch_selecting;
+            sidebar.selected_pages.clear();
+            sidebar.anchor_page = None;
+            sidebar.anchor_row_index = None;
+        }
+    });
+    if sidebar.touch_selecting && !trash {
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add(egui::Button::new("Select all").min_size(vec2(0.0, 38.0)))
+                .clicked()
+            {
+                sidebar.selected_pages = sidebar
+                    .pages
+                    .iter()
+                    .filter(|page| page.trashed_by.is_none())
+                    .map(|page| page.id)
+                    .collect();
+            }
+            ui.add_enabled_ui(!sidebar.selected_pages.is_empty(), |ui| {
+                ui.persistent_menu_button(
+                    RichText::new(format!("Actions ({})", sidebar.selected_pages.len())),
+                    |ui| {
+                        show_bulk_page_menu(ui, &sidebar.selected_pages, palette, intents);
+                    },
+                );
+            });
+        });
+    }
+    ui.add_space(4.0);
+    ui.separator();
+}
+
+fn show_mobile_footer(ui: &mut Ui, palette: Palette, intents: &mut Vec<Intent>) {
+    ui.separator();
+    let half_w = ((ui.available_width() - 8.0) / 2.0).max(80.0);
+    ui.horizontal(|ui| {
+        if ui
+            .add_sized(
+                [half_w, 42.0],
+                egui::Button::new(RichText::new("🗑  Trash").color(palette.muted)),
+            )
+            .clicked()
+        {
+            intents.push(Intent::Trash);
+        }
+        if ui
+            .add_sized(
+                [half_w, 42.0],
+                egui::Button::new(RichText::new("⚙  Settings").color(palette.muted)),
+            )
+            .clicked()
+        {
+            intents.push(Intent::Settings);
+        }
+    });
 }
 
 fn show_header(ui: &mut Ui, palette: Palette, pinned: bool, intents: &mut Vec<Intent>) {
@@ -543,18 +631,21 @@ struct PageRowResult {
 }
 
 impl PageRow<'_> {
+    #[allow(clippy::too_many_arguments)]
     fn show(
         &self,
         ui: &mut Ui,
         palette: Palette,
         intents: &mut Vec<Intent>,
         pages: &[Page],
+        siblings: &[PageId],
         is_multi_selected: bool,
         selected_pages: &HashSet<PageId>,
     ) -> PageRowResult {
-        let mobile = cfg!(target_os = "android");
+        let mobile = super::mobile::is_mobile(ui.ctx());
+        let row_h = row_height(mobile);
         let (rect, response) = ui.allocate_exact_size(
-            vec2(ui.available_width(), ROW_HEIGHT),
+            vec2(ui.available_width(), row_h),
             if mobile {
                 Sense::click()
             } else {
@@ -563,21 +654,16 @@ impl PageRow<'_> {
         );
         let display_rect = if mobile {
             let handle =
-                egui::Rect::from_min_max(egui::pos2(rect.right() - 42.0, rect.top()), rect.max);
-            let drag = ui.interact(
-                handle,
-                response.id.with("page-handle"),
-                Sense::click_and_drag(),
-            );
+                egui::Rect::from_min_max(egui::pos2(rect.right() - 44.0, rect.top()), rect.max);
+            let handle_resp = ui.interact(handle, response.id.with("page-handle"), Sense::click());
             ui.painter().text(
                 handle.center(),
                 Align2::CENTER_CENTER,
                 "…",
-                FontId::proportional(18.0),
+                FontId::proportional(20.0),
                 palette.muted,
             );
-            drag.dnd_set_drag_payload(self.page.id);
-            if drag.clicked() {
+            if handle_resp.clicked() {
                 ui.memory_mut(|memory| memory.open_popup(response.id.with("__context_menu")));
             }
             egui::Rect::from_min_max(rect.min, egui::pos2(handle.left(), rect.bottom()))
@@ -654,9 +740,13 @@ impl PageRow<'_> {
                 }));
             }
         }
-        let x = rect.left() + 9.0 + self.depth.min(7) as f32 * 13.0;
-        let toggled = self.expansion_arrow(ui, rect, x, palette);
-        self.paint_title(ui, display_rect, x, palette);
+        let x = if mobile {
+            rect.left() + 6.0 + self.depth.min(4) as f32 * 16.0
+        } else {
+            rect.left() + 9.0 + self.depth.min(7) as f32 * 13.0
+        };
+        let toggled = self.expansion_arrow(ui, rect, x, row_h, mobile, palette);
+        self.paint_title(ui, display_rect, x, mobile, palette);
         let (is_ctrl, is_shift) =
             ui.input(|i| (i.modifiers.ctrl || i.modifiers.command, i.modifiers.shift));
         let middle_clicked = response.middle_clicked() && !toggled;
@@ -667,7 +757,7 @@ impl PageRow<'_> {
                 if is_multi_selected {
                     show_bulk_page_menu(ui, selected_pages, palette, intents);
                 } else {
-                    show_page_menu(ui, self.page, palette, intents);
+                    show_page_menu(ui, self.page, pages, siblings, palette, intents);
                 }
             });
         PageRowResult {
@@ -680,24 +770,33 @@ impl PageRow<'_> {
         }
     }
 
-    fn expansion_arrow(&self, ui: &mut Ui, rect: egui::Rect, x: f32, palette: Palette) -> bool {
+    fn expansion_arrow(
+        &self,
+        ui: &mut Ui,
+        rect: egui::Rect,
+        x: f32,
+        row_h: f32,
+        mobile: bool,
+        palette: Palette,
+    ) -> bool {
         if !self.expandable {
             return false;
         }
-        let hit = egui::Rect::from_min_size(egui::pos2(x, rect.top()), vec2(16.0, ROW_HEIGHT));
+        let hit_w = if mobile { 36.0 } else { 16.0 };
+        let hit = egui::Rect::from_min_size(egui::pos2(x, rect.top()), vec2(hit_w, row_h));
         let response = ui.interact(hit, ui.id().with(("expand", self.index)), Sense::click());
         ui.painter().text(
             hit.center(),
             Align2::CENTER_CENTER,
             if self.expanded { "⌄" } else { "›" },
-            FontId::proportional(16.0),
+            FontId::proportional(if mobile { 20.0 } else { 16.0 }),
             palette.muted,
         );
         response.clicked()
     }
 
-    fn paint_title(&self, ui: &Ui, rect: egui::Rect, x: f32, palette: Palette) {
-        let icon_x = x + 20.0;
+    fn paint_title(&self, ui: &Ui, rect: egui::Rect, x: f32, mobile: bool, palette: Palette) {
+        let icon_x = x + if mobile { 38.0 } else { 20.0 };
         if self.page.icon.is_empty() {
             let icon_rect =
                 egui::Rect::from_center_size(egui::pos2(icon_x, rect.center().y), vec2(10.0, 13.0));
@@ -736,10 +835,10 @@ impl PageRow<'_> {
                 );
             }
         }
-        let text_x = icon_x + 16.0;
+        let text_x = icon_x + if mobile { 18.0 } else { 16.0 };
         let mut job = egui::text::LayoutJob::simple_singleline(
             self.page.display_title().into(),
-            FontId::proportional(13.0),
+            FontId::proportional(if mobile { 14.5 } else { 13.0 }),
             palette.text,
         );
         job.wrap.max_width = (rect.right() - text_x - 7.0).max(1.0);
@@ -753,7 +852,14 @@ impl PageRow<'_> {
     }
 }
 
-fn show_page_menu(ui: &mut Ui, page: &Page, palette: Palette, intents: &mut Vec<Intent>) {
+fn show_page_menu(
+    ui: &mut Ui,
+    page: &Page,
+    pages: &[Page],
+    siblings: &[PageId],
+    palette: Palette,
+    intents: &mut Vec<Intent>,
+) {
     if ui.button("Sync this page…").clicked() {
         intents.push(Intent::SyncPage(page.id));
         ui.close_menu();
@@ -777,9 +883,51 @@ fn show_page_menu(ui: &mut Ui, page: &Page, palette: Palette, intents: &mut Vec<
         intents.push(Intent::Action(Action::Duplicate(page.id)));
         ui.close_menu();
     }
+    if let Some(pos) = siblings.iter().position(|&id| id == page.id) {
+        if pos > 0 && ui.button("▲  Move up").clicked() {
+            intents.push(Intent::Action(Action::ReorderPage {
+                source: page.id,
+                target: siblings[pos - 1],
+                after: false,
+            }));
+            ui.close_menu();
+        }
+        if pos + 1 < siblings.len() && ui.button("▼  Move down").clicked() {
+            intents.push(Intent::Action(Action::ReorderPage {
+                source: page.id,
+                target: siblings[pos + 1],
+                after: true,
+            }));
+            ui.close_menu();
+        }
+    }
     if page.parent_id.is_some() && ui.button("Move to top level").clicked() {
         intents.push(Intent::Action(Action::MovePage(page.id, None)));
         ui.close_menu();
+    }
+    let valid_targets: Vec<&Page> = pages
+        .iter()
+        .filter(|candidate| {
+            candidate.trashed_by.is_none()
+                && candidate.id != page.id
+                && Some(candidate.id) != page.parent_id
+                && !is_descendant(pages, candidate.id, page.id)
+        })
+        .collect();
+    if !valid_targets.is_empty() {
+        ui.persistent_menu_button("📁  Move into page…", |ui| {
+            for target in valid_targets {
+                let label = if target.icon.is_empty() {
+                    target.display_title().to_owned()
+                } else {
+                    format!("{}  {}", target.icon, target.display_title())
+                };
+                if ui.button(label).clicked() {
+                    intents.push(Intent::Action(Action::MovePage(page.id, Some(target.id))));
+                    ui.close_menu();
+                }
+            }
+        });
     }
     ui.separator();
     if ui
@@ -794,6 +942,24 @@ fn show_page_menu(ui: &mut Ui, page: &Page, palette: Palette, intents: &mut Vec<
         intents.push(Intent::OpenSettingsTheme(ThemeSection::Sidebar));
         ui.close_menu();
     }
+}
+
+fn is_descendant(pages: &[Page], mut candidate_id: PageId, ancestor_id: PageId) -> bool {
+    let mut hops = 0;
+    while hops < pages.len() {
+        let Some(page) = pages.iter().find(|p| p.id == candidate_id) else {
+            return false;
+        };
+        let Some(parent) = page.parent_id else {
+            return false;
+        };
+        if parent == ancestor_id {
+            return true;
+        }
+        candidate_id = parent;
+        hops += 1;
+    }
+    false
 }
 
 fn show_bulk_page_menu(

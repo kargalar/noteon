@@ -64,8 +64,10 @@ impl Asset {
         }
         let attachments = data.join("attachments");
         fs::create_dir_all(&attachments)?;
-        let staging =
-            attachments.join(format!(".noteon-part-{}.part", hex::encode(random::<12>()?)));
+        let staging = attachments.join(format!(
+            ".noteon-part-{}.part",
+            hex::encode(random::<12>()?)
+        ));
         let result = (|| -> Result<PathBuf> {
             let mut file = OpenOptions::new()
                 .create_new(true)
@@ -99,7 +101,11 @@ impl Asset {
             let candidates = [
                 attachments.join(self.short_filename()),
                 attachments.join(&self.0),
-                attachments.join(format!("sync-{}.{}", hex::encode(random::<8>()?), extension)),
+                attachments.join(format!(
+                    "sync-{}.{}",
+                    hex::encode(random::<8>()?),
+                    extension
+                )),
             ];
             for target in candidates {
                 match fs::rename(&staging, &target) {

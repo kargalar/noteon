@@ -68,7 +68,13 @@ pub fn show_date_picker_popup(
     current_value: &str,
     palette: Palette,
 ) -> Option<String> {
-    ui.set_min_width(236.0);
+    let mobile = crate::ui::mobile::is_mobile(ui.ctx());
+    let cal_w = if mobile {
+        (ui.ctx().screen_rect().width() - 48.0).clamp(236.0, 290.0)
+    } else {
+        236.0
+    };
+    ui.set_min_width(cal_w);
     let today = Local::now().date_naive();
     let parsed_current = NaiveDate::parse_from_str(current_value.trim(), "%Y-%m-%d").ok();
 
@@ -84,24 +90,35 @@ pub fn show_date_picker_popup(
     let mut chosen: Option<String> = None;
 
     // Quick preset buttons
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
-        if ui.small_button("Today").clicked() {
+        let btn_h = if mobile { 34.0 } else { 0.0 };
+        if ui
+            .add(egui::Button::new("Today").min_size(vec2(0.0, btn_h)))
+            .clicked()
+        {
             chosen = Some(today.format("%Y-%m-%d").to_string());
         }
-        if ui.small_button("Tomorrow").clicked()
+        if ui
+            .add(egui::Button::new("Tomorrow").min_size(vec2(0.0, btn_h)))
+            .clicked()
             && let Some(tom) = today.checked_add_signed(Duration::days(1))
         {
             chosen = Some(tom.format("%Y-%m-%d").to_string());
         }
-        if ui.small_button("+7d").clicked()
+        if ui
+            .add(egui::Button::new("+7d").min_size(vec2(0.0, btn_h)))
+            .clicked()
             && let Some(next_w) = today.checked_add_signed(Duration::days(7))
         {
             chosen = Some(next_w.format("%Y-%m-%d").to_string());
         }
         if !current_value.is_empty()
             && ui
-                .small_button(RichText::new("Clear").color(palette.danger))
+                .add(
+                    egui::Button::new(RichText::new("Clear").color(palette.danger))
+                        .min_size(vec2(0.0, btn_h)),
+                )
                 .clicked()
         {
             chosen = Some(String::new());
@@ -111,16 +128,18 @@ pub fn show_date_picker_popup(
     ui.separator();
 
     // Month / Year Navigation
+    let nav_btn_w = if mobile { 34.0 } else { 0.0 };
+    let nav_btn_h = if mobile { 34.0 } else { 0.0 };
     ui.horizontal(|ui| {
         if ui
-            .small_button("«")
+            .add(egui::Button::new("«").min_size(vec2(nav_btn_w, nav_btn_h)))
             .on_hover_text("Previous year")
             .clicked()
         {
             year -= 1;
         }
         if ui
-            .small_button("‹")
+            .add(egui::Button::new("‹").min_size(vec2(nav_btn_w, nav_btn_h)))
             .on_hover_text("Previous month")
             .clicked()
         {
@@ -137,10 +156,18 @@ pub fn show_date_picker_popup(
                 .strong(),
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.small_button("»").on_hover_text("Next year").clicked() {
+            if ui
+                .add(egui::Button::new("»").min_size(vec2(nav_btn_w, nav_btn_h)))
+                .on_hover_text("Next year")
+                .clicked()
+            {
                 year += 1;
             }
-            if ui.small_button("›").on_hover_text("Next month").clicked() {
+            if ui
+                .add(egui::Button::new("›").min_size(vec2(nav_btn_w, nav_btn_h)))
+                .on_hover_text("Next month")
+                .clicked()
+            {
                 if month == 12 {
                     month = 1;
                     year += 1;
@@ -154,11 +181,13 @@ pub fn show_date_picker_popup(
 
     ui.add_space(2.0);
 
+    let day_w = if mobile { 34.0 } else { 28.0 };
+    let day_h = if mobile { 34.0 } else { 24.0 };
     // Calendar Grid
     egui::Grid::new(("cal-grid", id_salt))
         .num_columns(7)
         .spacing([2.0, 2.0])
-        .min_col_width(28.0)
+        .min_col_width(day_w)
         .show(ui, |ui| {
             for wd in ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"] {
                 ui.vertical_centered(|ui| {
@@ -216,7 +245,7 @@ pub fn show_date_picker_popup(
                 .stroke(stroke)
                 .corner_radius(4);
 
-                if ui.add_sized([28.0, 24.0], btn).clicked()
+                if ui.add_sized([day_w, day_h], btn).clicked()
                     && let Some(date) = candidate
                 {
                     chosen = Some(date.format("%Y-%m-%d").to_string());

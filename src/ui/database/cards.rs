@@ -35,6 +35,12 @@ pub(super) fn show_cards(
     full_page: bool,
 ) {
     let rows = &data.rows;
+    let mobile = crate::ui::mobile::is_mobile(ui.ctx());
+    let touch_selecting = mobile
+        && ui
+            .ctx()
+            .data(|d| d.get_temp::<bool>(egui::Id::new(("database-touch-select", data.page_id))))
+            .unwrap_or(false);
     let selection_id = egui::Id::new(("database-selected-rows", data.page_id));
     let anchor_id = egui::Id::new(("database-anchor-row", data.page_id));
     let mut selected_rows: std::collections::HashSet<crate::domain::model::PageId> = ui
@@ -112,7 +118,15 @@ pub(super) fn show_cards(
     let min_card_width = 110.0;
     let columns = columns.max(1);
     let available_width = ui.available_width() - col_gap;
-    let (total_width, columns) = if full_page {
+    let (total_width, columns) = if mobile {
+        let width = available_width.max(1.0);
+        let cols = if width < 360.0 {
+            1
+        } else {
+            columns.clamp(1, 2)
+        };
+        (width, cols)
+    } else if full_page {
         let width = available_width.max(1.0);
         let fitting_columns = ((width + col_gap) / (min_card_width + col_gap)) as usize;
         (width, columns.min(fitting_columns.max(1)))
@@ -120,7 +134,7 @@ pub(super) fn show_cards(
         (available_width.max(200.0), columns)
     };
     let card_width = (total_width - col_gap * (columns - 1) as f32) / columns as f32;
-    let card_width = if full_page {
+    let card_width = if full_page || mobile {
         card_width
     } else {
         card_width.max(min_card_width)
@@ -132,7 +146,7 @@ pub(super) fn show_cards(
     } else {
         row_count as f32 * card_height + row_count.saturating_sub(1) as f32 * row_gap
     };
-    let new_record_height = 34.0;
+    let new_record_height = if mobile { 44.0 } else { 34.0 };
     let new_record_gap = 6.0;
     let (active_h, fixed_height) = if full_page {
         let list_spacing = if row_count == 0 {
@@ -156,7 +170,8 @@ pub(super) fn show_cards(
     let cards_area =
         egui::Rect::from_min_size(cards_start_cursor, egui::vec2(total_width, active_h));
 
-    if primary_pressed
+    if !mobile
+        && primary_pressed
         && let Some(pos) = pointer_pos
         && cards_area.contains(pos)
     {
@@ -169,7 +184,10 @@ pub(super) fn show_cards(
         };
     }
 
-    if primary_down && let (Some(anchor), Some(pos)) = (marquee_anchor, pointer_pos) {
+    if !mobile
+        && primary_down
+        && let (Some(anchor), Some(pos)) = (marquee_anchor, pointer_pos)
+    {
         let delta = (pos - anchor).length();
         if !marquee_active && delta > 6.0 {
             marquee_active = true;
@@ -237,6 +255,7 @@ pub(super) fn show_cards(
         ui.spacing_mut().item_spacing.y = row_gap;
         egui::ScrollArea::vertical()
             .id_salt(("database-gallery-scroll", data.page_id))
+            .drag_to_scroll(mobile)
             .max_height(active_h)
             .min_scrolled_height(active_h)
             .auto_shrink([false, !fixed_height])
@@ -292,6 +311,10 @@ pub(super) fn show_cards(
                                     intents.push(Intent::OpenInDialog(row.page.id));
                                     ui.close_menu();
                                 }
+                                if ui.button("Duplicate").clicked() {
+                                    intents.push(Intent::Action(Action::Duplicate(row.page.id)));
+                                    ui.close_menu();
+                                }
                                 ui.separator();
                                 if ui
                                     .button(RichText::new("🗑  Sil").color(palette.danger))
@@ -318,7 +341,20 @@ pub(super) fn show_cards(
                                 anchor_row = Some(row.page.id);
                             }
 
-                            if card_resp.double_clicked() && !busy {
+                            if mobile {
+                                if card_resp.clicked() && !busy {
+                                    if touch_selecting {
+                                        if selected_rows.contains(&row.page.id) {
+                                            selected_rows.remove(&row.page.id);
+                                        } else {
+                                            selected_rows.insert(row.page.id);
+                                            anchor_row = Some(row.page.id);
+                                        }
+                                    } else {
+                                        intents.push(Intent::Open(row.page.id, None));
+                                    }
+                                }
+                            } else if card_resp.double_clicked() && !busy {
                                 intents.push(Intent::Open(row.page.id, None));
                             } else if card_resp.clicked() && !busy && !marquee_active {
                                 if is_ctrl {
@@ -348,111 +384,174 @@ pub(super) fn show_cards(
                                     anchor_row = Some(row.page.id);
                                 }
                             }
+                            let card_id = card_resp.id;
                             card_resp.on_hover_cursor(egui::CursorIcon::PointingHand);
 
-                            if hovered || is_selected {
-                                let sel_box_rect = egui::Rect::from_center_size(
-                                    card_rect.left_top() + egui::vec2(16.0, 16.0),
-                                    egui::vec2(16.0, 16.0),
-                                );
-                                let sel_resp = ui.interact(
-                                    sel_box_rect,
-                                    ui.id().with(("card-sel", row.page.id)),
-                                    egui::Sense::click(),
-                                );
-                                let check_stroke = egui::Stroke::new(
-                                    1.0_f32,
-                                    if is_selected {
-                                        palette.accent
-                                    } else {
-                                        palette.muted
-                                    },
-                                );
-                                ui.painter().rect_filled(sel_box_rect, 3.0, palette.sidebar);
-                                ui.painter().rect_stroke(
-                                    sel_box_rect,
-                                    3.0,
-                                    check_stroke,
-                                    egui::StrokeKind::Inside,
-                                );
-                                if is_selected {
-                                    ui.painter().rect_filled(
-                                        sel_box_rect.shrink(3.0),
-                                        2.0,
-                                        palette.accent,
+                            if mobile {
+                                if touch_selecting {
+                                    let sel_box_rect = egui::Rect::from_center_size(
+                                        card_rect.left_top() + egui::vec2(20.0, 20.0),
+                                        egui::vec2(24.0, 24.0),
                                     );
+                                    ui.painter().rect_filled(sel_box_rect, 5.0, palette.sidebar);
+                                    ui.painter().rect_stroke(
+                                        sel_box_rect,
+                                        5.0,
+                                        egui::Stroke::new(
+                                            1.5_f32,
+                                            if is_selected {
+                                                palette.accent
+                                            } else {
+                                                palette.muted
+                                            },
+                                        ),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                    if is_selected {
+                                        ui.painter().rect_filled(
+                                            sel_box_rect.shrink(4.0),
+                                            3.0,
+                                            palette.accent,
+                                        );
+                                    }
+                                } else {
+                                    let menu_btn_rect = egui::Rect::from_center_size(
+                                        card_rect.right_top() + egui::vec2(-22.0, 20.0),
+                                        egui::vec2(34.0, 34.0),
+                                    );
+                                    let menu_resp = ui.interact(
+                                        menu_btn_rect,
+                                        ui.id().with(("card-mobile-menu-btn", row.page.id)),
+                                        egui::Sense::click(),
+                                    );
+                                    ui.painter().rect_filled(
+                                        menu_btn_rect,
+                                        8.0,
+                                        Color32::from_rgba_unmultiplied(
+                                            palette.sidebar.r(),
+                                            palette.sidebar.g(),
+                                            palette.sidebar.b(),
+                                            210,
+                                        ),
+                                    );
+                                    ui.painter().text(
+                                        menu_btn_rect.center(),
+                                        egui::Align2::CENTER_CENTER,
+                                        "⋯",
+                                        FontId::proportional(16.0),
+                                        palette.muted,
+                                    );
+                                    if menu_resp.clicked() {
+                                        ui.memory_mut(|m| {
+                                            m.open_popup(card_id.with("__context_menu"));
+                                        });
+                                    }
                                 }
-                                if sel_resp.clicked() && !marquee_active {
-                                    if is_ctrl {
-                                        if selected_rows.contains(&row.page.id) {
-                                            selected_rows.remove(&row.page.id);
+                            } else {
+                                if hovered || is_selected {
+                                    let sel_box_rect = egui::Rect::from_center_size(
+                                        card_rect.left_top() + egui::vec2(16.0, 16.0),
+                                        egui::vec2(16.0, 16.0),
+                                    );
+                                    let sel_resp = ui.interact(
+                                        sel_box_rect,
+                                        ui.id().with(("card-sel", row.page.id)),
+                                        egui::Sense::click(),
+                                    );
+                                    let check_stroke = egui::Stroke::new(
+                                        1.0_f32,
+                                        if is_selected {
+                                            palette.accent
                                         } else {
+                                            palette.muted
+                                        },
+                                    );
+                                    ui.painter().rect_filled(sel_box_rect, 3.0, palette.sidebar);
+                                    ui.painter().rect_stroke(
+                                        sel_box_rect,
+                                        3.0,
+                                        check_stroke,
+                                        egui::StrokeKind::Inside,
+                                    );
+                                    if is_selected {
+                                        ui.painter().rect_filled(
+                                            sel_box_rect.shrink(3.0),
+                                            2.0,
+                                            palette.accent,
+                                        );
+                                    }
+                                    if sel_resp.clicked() && !marquee_active {
+                                        if is_ctrl {
+                                            if selected_rows.contains(&row.page.id) {
+                                                selected_rows.remove(&row.page.id);
+                                            } else {
+                                                selected_rows.insert(row.page.id);
+                                                anchor_row = Some(row.page.id);
+                                            }
+                                        } else if is_shift {
+                                            let anchor = anchor_row.unwrap_or(row.page.id);
+                                            let p1 = rows
+                                                .iter()
+                                                .position(|r| r.page.id == anchor)
+                                                .unwrap_or(0);
+                                            let p2 = rows
+                                                .iter()
+                                                .position(|r| r.page.id == row.page.id)
+                                                .unwrap_or(0);
+                                            let start = p1.min(p2);
+                                            let end = p1.max(p2);
+                                            selected_rows.clear();
+                                            for r in &rows[start..=end] {
+                                                selected_rows.insert(r.page.id);
+                                            }
+                                        } else if is_selected && selected_rows.len() == 1 {
+                                            selected_rows.clear();
+                                            anchor_row = None;
+                                        } else {
+                                            selected_rows.clear();
                                             selected_rows.insert(row.page.id);
                                             anchor_row = Some(row.page.id);
                                         }
-                                    } else if is_shift {
-                                        let anchor = anchor_row.unwrap_or(row.page.id);
-                                        let p1 = rows
-                                            .iter()
-                                            .position(|r| r.page.id == anchor)
-                                            .unwrap_or(0);
-                                        let p2 = rows
-                                            .iter()
-                                            .position(|r| r.page.id == row.page.id)
-                                            .unwrap_or(0);
-                                        let start = p1.min(p2);
-                                        let end = p1.max(p2);
-                                        selected_rows.clear();
-                                        for r in &rows[start..=end] {
-                                            selected_rows.insert(r.page.id);
-                                        }
-                                    } else if is_selected && selected_rows.len() == 1 {
-                                        selected_rows.clear();
-                                        anchor_row = None;
-                                    } else {
-                                        selected_rows.clear();
-                                        selected_rows.insert(row.page.id);
-                                        anchor_row = Some(row.page.id);
                                     }
                                 }
-                            }
 
-                            if hovered {
-                                let open_box_rect = egui::Rect::from_center_size(
-                                    card_rect.right_top() + egui::vec2(-28.0, 16.0),
-                                    egui::vec2(44.0, 18.0),
-                                );
-                                let open_resp = ui.interact(
-                                    open_box_rect,
-                                    ui.id().with(("card-open", row.page.id)),
-                                    egui::Sense::click(),
-                                );
-                                let bg = if open_resp.hovered() {
-                                    palette.accent
-                                } else {
-                                    palette.sidebar
-                                };
-                                let fg = if open_resp.hovered() {
-                                    Color32::WHITE
-                                } else {
-                                    palette.muted
-                                };
-                                ui.painter().rect_filled(open_box_rect, 3.0, bg);
-                                ui.painter().rect_stroke(
-                                    open_box_rect,
-                                    3.0,
-                                    egui::Stroke::new(1.0_f32, palette.border),
-                                    egui::StrokeKind::Inside,
-                                );
-                                ui.painter().text(
-                                    open_box_rect.center(),
-                                    egui::Align2::CENTER_CENTER,
-                                    "OPEN ↗",
-                                    FontId::proportional(10.0),
-                                    fg,
-                                );
-                                if open_resp.clicked() && !marquee_active {
-                                    intents.push(Intent::Open(row.page.id, None));
+                                if hovered {
+                                    let open_box_rect = egui::Rect::from_center_size(
+                                        card_rect.right_top() + egui::vec2(-28.0, 16.0),
+                                        egui::vec2(44.0, 18.0),
+                                    );
+                                    let open_resp = ui.interact(
+                                        open_box_rect,
+                                        ui.id().with(("card-open", row.page.id)),
+                                        egui::Sense::click(),
+                                    );
+                                    let bg = if open_resp.hovered() {
+                                        palette.accent
+                                    } else {
+                                        palette.sidebar
+                                    };
+                                    let fg = if open_resp.hovered() {
+                                        Color32::WHITE
+                                    } else {
+                                        palette.muted
+                                    };
+                                    ui.painter().rect_filled(open_box_rect, 3.0, bg);
+                                    ui.painter().rect_stroke(
+                                        open_box_rect,
+                                        3.0,
+                                        egui::Stroke::new(1.0_f32, palette.border),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                    ui.painter().text(
+                                        open_box_rect.center(),
+                                        egui::Align2::CENTER_CENTER,
+                                        "OPEN ↗",
+                                        FontId::proportional(10.0),
+                                        fg,
+                                    );
+                                    if open_resp.clicked() && !marquee_active {
+                                        intents.push(Intent::Open(row.page.id, None));
+                                    }
                                 }
                             }
 
@@ -463,6 +562,7 @@ pub(super) fn show_cards(
                                     .layout(egui::Layout::top_down(egui::Align::Min)),
                             );
                             card_ui.set_clip_rect(card_rect.intersect(ui.clip_rect()));
+                            card_ui.style_mut().interaction.selectable_labels = false;
                             card_ui.spacing_mut().item_spacing.y = 4.0;
 
                             if show_cover {
@@ -613,7 +713,8 @@ pub(super) fn show_cards(
         ui.spacing_mut().item_spacing.y = original_spacing;
     }
 
-    if primary_clicked
+    if !mobile
+        && primary_clicked
         && !is_ctrl
         && !is_shift
         && !marquee_active
@@ -634,7 +735,7 @@ pub(super) fn show_cards(
     if !selected_rows.is_empty() {
         let count = selected_rows.len();
         ui.add_space(SELECTION_ACTIONS_GAP);
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label(
                 RichText::new(format!(
                     "{count} record{} selected",
@@ -643,13 +744,20 @@ pub(super) fn show_cards(
                 .strong()
                 .color(palette.accent),
             );
-            if ui.button("Duplicate").clicked() {
+            let min_h = if mobile { 38.0 } else { 0.0 };
+            if ui
+                .add(egui::Button::new("Duplicate").min_size(egui::vec2(0.0, min_h)))
+                .clicked()
+            {
                 for id in &selected_rows {
                     intents.push(Intent::Action(Action::Duplicate(*id)));
                 }
             }
             if ui
-                .button(RichText::new("Delete").color(palette.danger))
+                .add(
+                    egui::Button::new(RichText::new("Delete").color(palette.danger))
+                        .min_size(egui::vec2(0.0, min_h)),
+                )
                 .clicked()
             {
                 for id in &selected_rows {
@@ -658,7 +766,10 @@ pub(super) fn show_cards(
                 selected_rows.clear();
                 anchor_row = None;
             }
-            if ui.button("Clear selection").clicked() {
+            if ui
+                .add(egui::Button::new("Clear selection").min_size(egui::vec2(0.0, min_h)))
+                .clicked()
+            {
                 selected_rows.clear();
                 anchor_row = None;
             }
@@ -678,6 +789,7 @@ pub(super) fn show_cards(
     }
 
     if !full_page
+        && !mobile
         && show_vertical_resize_handle(
             ui,
             data.page_id,

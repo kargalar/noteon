@@ -32,9 +32,10 @@ impl Editor {
         else {
             return Vec::new();
         };
-        self.prepare_layout(canvas.document_width);
+        let mobile = crate::ui::mobile::is_mobile(ui.ctx());
+        self.prepare_layout(canvas.document_width, mobile);
         self.measure_changed_blocks(ui, canvas.document_width, context);
-        let scroll = self.scroll_area(page_id);
+        let scroll = self.scroll_area(page_id, mobile);
         let mut intents = Vec::new();
         self.rendered_blocks = 0;
         let output = scroll.show_viewport(ui, |ui, viewport| {
@@ -73,11 +74,11 @@ impl Editor {
         intents
     }
 
-    fn prepare_layout(&mut self, document_width: f32) {
+    fn prepare_layout(&mut self, document_width: f32, mobile: bool) {
         let Some(document) = &self.document else {
             return;
         };
-        if (self.last_width - document_width).abs() > 1.0 {
+        if (self.last_width - document_width).abs() > 1.0 || self.last_mobile != mobile {
             self.visual_rows.clear();
             self.position_to_row = vec![0; document.outline.len()];
             let mut row_heights = Vec::new();
@@ -85,7 +86,7 @@ impl Editor {
             while position < document.outline.len() {
                 let stub = &document.outline[position];
                 let mut row = vec![position];
-                if let Some(group) = stub.column_group {
+                if !mobile && let Some(group) = stub.column_group {
                     while let Some(next) = document.outline.get(position + row.len()) {
                         if next.column_group != Some(group) {
                             break;
@@ -116,6 +117,7 @@ impl Editor {
             }
             self.layout = VirtualLayout::new(row_heights);
             self.last_width = document_width;
+            self.last_mobile = mobile;
             self.cache
                 .needs_measure
                 .extend(self.cache.blocks.keys().copied());
@@ -180,10 +182,10 @@ impl Editor {
         }
     }
 
-    fn scroll_area(&mut self, page_id: PageId) -> egui::ScrollArea {
+    fn scroll_area(&mut self, page_id: PageId, mobile: bool) -> egui::ScrollArea {
         let mut scroll = egui::ScrollArea::vertical()
             .id_salt(("document", page_id))
-            .drag_to_scroll(cfg!(target_os = "android"))
+            .drag_to_scroll(mobile)
             .auto_shrink([false, false]);
         if let Some(position) = self.jump_to {
             let row = self
@@ -246,6 +248,7 @@ impl Editor {
                 .filter(|id| self.selected_blocks.contains(id))
                 .collect()
         };
+        let mobile = crate::ui::mobile::is_mobile(ui.ctx());
         let mut visible_handles = Vec::new();
         let mut visible_blocks = Vec::new();
         for row_index in start..end {
@@ -255,7 +258,11 @@ impl Editor {
                 origin + vec2(0.0, top),
                 vec2(document_width, self.layout.height(row_index)),
             );
-            let columns = row_columns(&row, &document.outline);
+            let columns = if mobile {
+                row.iter().map(|&p| vec![p]).collect::<Vec<_>>()
+            } else {
+                row_columns(&row, &document.outline)
+            };
             let mut ratios: Vec<_> = columns
                 .iter()
                 .map(|positions| {
@@ -264,7 +271,7 @@ impl Editor {
                         .max(MIN_COLUMN_RATIO)
                 })
                 .collect();
-            if let Some(group) = document.outline[row[0]].column_group {
+            if !mobile && let Some(group) = document.outline[row[0]].column_group {
                 for boundary in 0..columns.len().saturating_sub(1) {
                     if let Some((left, right)) = self.column_resize_preview.get(&(group, boundary))
                     {
@@ -297,7 +304,17 @@ impl Editor {
                     let is_selected = self.selected_blocks.contains(&block_id);
                     visible_handles.push((
                         block_id,
-                        Rect::from_min_size(block_rect.min, vec2(block::HANDLE_WIDTH - 3.0, 27.0)),
+                        Rect::from_min_size(
+                            block_rect.min,
+                            vec2(
+                                if mobile {
+                                    block::HANDLE_WIDTH
+                                } else {
+                                    block::HANDLE_WIDTH - 3.0
+                                },
+                                if mobile { 36.0 } else { 27.0 },
+                            ),
+                        ),
                     ));
                     visible_blocks.push((block_id, block_rect, position));
                     if is_selected {
@@ -433,6 +450,11 @@ impl Editor {
                             self.focus_position = None;
                             self.focus_at_end = false;
                         }
+                        if ui.memory(|m| {
+                            m.has_focus(block::block_widget_id("block", block_id, widget_scope))
+                        }) {
+                            self.last_focused_block = Some((block_id, position));
+                        }
                         touched.push(position);
                     } else {
                         if let Some(load_start) = self.cache.request(position) {
@@ -456,7 +478,7 @@ impl Editor {
                 rendered_height = rendered_height.max(column_height);
                 x += block_width;
                 let position = positions[0];
-                if column + 1 < columns.len() {
+                if !mobile && column + 1 < columns.len() {
                     let separator =
                         Rect::from_min_size(pos2(x, rect.top()), vec2(COLUMN_GAP, rect.height()));
                     let response = ui
@@ -506,15 +528,20 @@ impl Editor {
             self.layout.set(row_index, rendered_height);
         }
         ui.set_min_height(self.layout.total() + 65.0);
+        let append_h = if mobile { 96.0 } else { 64.0 };
         let append_area = Rect::from_min_size(
             origin + vec2(0.0, self.layout.total() + 5.0),
-            vec2(document_width, 64.0),
+            vec2(document_width, append_h),
         );
         let append_response = ui
             .interact(
                 append_area,
                 ui.id().with(("append-block", page_id, widget_scope)),
-                Sense::click_and_drag(),
+                if mobile {
+                    Sense::click()
+                } else {
+                    Sense::click_and_drag()
+                },
             )
             .on_hover_cursor(egui::CursorIcon::Text);
         if append_response.clicked() && !self.marquee_active && self.selected_blocks.is_empty() {
@@ -700,6 +727,7 @@ impl Editor {
         visible_blocks: &[(BlockId, Rect, usize)],
         intents: &mut Vec<Intent>,
     ) {
+        let mobile = crate::ui::mobile::is_mobile(ui.ctx());
         let screen_viewport = ui.clip_rect();
         let margin_bounds = Rect::from_min_max(
             pos2(
@@ -834,7 +862,7 @@ impl Editor {
                         ui.ctx().memory_mut(|m| m.surrender_focus(focused));
                     }
                 }
-            } else if let Some(handle_id) = clicked_handle {
+            } else if !mobile && let Some(handle_id) = clicked_handle {
                 if self.selected_blocks.contains(&handle_id) {
                     self.bulk_menu_pos = Some(pos);
                 } else {
@@ -843,7 +871,7 @@ impl Editor {
                     self.anchor_block = Some(handle_id);
                     self.bulk_menu_pos = Some(pos);
                 }
-            } else if margin_bounds.contains(pos) {
+            } else if !mobile && margin_bounds.contains(pos) {
                 let on_selected_handle = !self.selected_blocks.is_empty()
                     && visible_handles
                         .iter()
@@ -874,7 +902,10 @@ impl Editor {
             }
         }
 
-        if primary_down && let (Some(anchor_rel), Some(pos)) = (self.marquee_anchor, pointer_pos) {
+        if !mobile
+            && primary_down
+            && let (Some(anchor_rel), Some(pos)) = (self.marquee_anchor, pointer_pos)
+        {
             let anchor_screen = origin + anchor_rel.to_vec2();
             if !self.marquee_active && (pos - anchor_screen).length() > 4.0 {
                 self.marquee_active = true;

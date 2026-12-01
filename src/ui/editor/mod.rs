@@ -12,6 +12,7 @@ use crate::ui::{Intent, palette::Palette, text};
 use crate::worker::Action;
 pub use cache::BlockCache;
 use eframe::egui::{Pos2, RichText, Ui};
+pub(crate) use header::show_history_menu;
 use std::collections::{HashMap, HashSet};
 
 #[derive(Default)]
@@ -33,11 +34,13 @@ pub struct Editor {
     pub(super) marquee_base_selection: HashSet<BlockId>,
     pub(super) marquee_active: bool,
     pub(super) bulk_menu_pos: Option<Pos2>,
-    pub(super) touch_selecting: bool,
+    pub touch_selecting: bool,
+    pub last_focused_block: Option<(BlockId, usize)>,
     column_resize_preview: HashMap<(i64, usize), (f32, f32)>,
     pub title_focus: bool,
     pub history: Vec<crate::domain::model::PageHistorySummary>,
     last_width: f32,
+    last_mobile: bool,
     scroll_offset: f32,
     reset_scroll: bool,
 }
@@ -89,6 +92,7 @@ impl Editor {
             self.marquee_active = false;
             self.bulk_menu_pos = None;
             self.touch_selecting = false;
+            self.last_focused_block = None;
         }
         if !same_page {
             self.find = find::PageFind::default();
@@ -285,37 +289,35 @@ impl Editor {
                 value_drafts: context.value_drafts,
             },
         );
-        if cfg!(target_os = "android") {
-            ui.horizontal(|ui| {
+        if crate::ui::mobile::is_mobile(ui.ctx()) && self.touch_selecting {
+            ui.horizontal_wrapped(|ui| {
                 if ui
-                    .button(if self.touch_selecting {
-                        "Done"
-                    } else {
-                        "Select blocks"
-                    })
+                    .add(eframe::egui::Button::new("Done").min_size(eframe::egui::vec2(0.0, 38.0)))
                     .clicked()
                 {
-                    self.touch_selecting = !self.touch_selecting;
+                    self.touch_selecting = false;
                     self.selected_blocks.clear();
                     self.bulk_menu_pos = None;
                 }
-                if self.touch_selecting {
-                    if ui.button("Select all").clicked() {
-                        self.selected_blocks =
-                            document.outline.iter().map(|stub| stub.id).collect();
-                    }
-                    let actions = ui.add_enabled(
-                        !self.selected_blocks.is_empty(),
-                        eframe::egui::Button::new("Actions"),
-                    );
-                    if actions.clicked() {
-                        self.bulk_menu_pos = Some(actions.rect.left_bottom());
-                    }
+                if ui
+                    .add(
+                        eframe::egui::Button::new("Select all")
+                            .min_size(eframe::egui::vec2(0.0, 38.0)),
+                    )
+                    .clicked()
+                {
+                    self.selected_blocks = document.outline.iter().map(|stub| stub.id).collect();
+                }
+                let actions = ui.add_enabled(
+                    !self.selected_blocks.is_empty(),
+                    eframe::egui::Button::new(format!("Actions ({})", self.selected_blocks.len()))
+                        .min_size(eframe::egui::vec2(0.0, 38.0)),
+                );
+                if actions.clicked() {
+                    self.bulk_menu_pos = Some(actions.rect.left_bottom());
                 }
             });
-            if self.touch_selecting {
-                ui.weak("Tap block handles to select them.");
-            }
+            ui.weak("Tap block handles (⠿) to select them.");
         }
         intents.extend(self.show_blocks(ui, canvas, palette, context));
         if !ui.ctx().wants_keyboard_input()

@@ -76,32 +76,59 @@ pub(super) fn show_command_suggestions(
         .data_mut(|data| data.insert_temp(selection_id, selected));
 
     if activate.is_none() {
+        let mobile = crate::ui::mobile::is_mobile(ui.ctx());
+        let screen = ui.ctx().screen_rect();
+        let menu_w = if mobile {
+            (screen.width() - 24.0).clamp(200.0, 280.0)
+        } else {
+            230.0
+        };
+        let max_h = 220.0;
+        let pos = if mobile {
+            let x = anchor.left().clamp(
+                screen.left() + 8.0,
+                (screen.right() - menu_w - 8.0).max(screen.left() + 8.0),
+            );
+            let y = if anchor.bottom() + max_h + 16.0 > screen.bottom() {
+                (anchor.top() - max_h - 8.0).max(screen.top() + 56.0)
+            } else {
+                anchor.bottom() + 4.0
+            };
+            egui::pos2(x, y)
+        } else {
+            anchor.left_bottom() + vec2(0.0, 4.0)
+        };
         egui::Area::new(block_widget_id(
             "slash-command-menu",
             block.id,
             widget_scope,
         ))
         .order(egui::Order::Foreground)
-        .fixed_pos(anchor.left_bottom() + vec2(0.0, 4.0))
+        .fixed_pos(pos)
         .show(ui.ctx(), |ui| {
             egui::Frame::popup(ui.style()).show(ui, |ui| {
-                ui.set_min_width(230.0);
+                ui.set_min_width(menu_w);
                 ui.label(RichText::new("BLOCK TYPE").small().weak());
-                for (index, (command, target)) in matches.iter().enumerate() {
-                    let label = match target {
-                        SlashCommandTarget::Block(BlockKind::Database) => "Table",
-                        SlashCommandTarget::Block(kind) => kind.label(),
-                        SlashCommandTarget::Page => "Page",
-                        SlashCommandTarget::File => "File or Folder",
-                        SlashCommandTarget::Media => "Choose an image or video",
-                    };
-                    if ui
-                        .selectable_label(index == selected, format!("{command}   {label}"))
-                        .clicked()
-                    {
-                        activate = Some(*target);
-                    }
-                }
+                egui::ScrollArea::vertical()
+                    .max_height(if mobile { max_h } else { 420.0 })
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        for (index, (command, target)) in matches.iter().enumerate() {
+                            let label = match target {
+                                SlashCommandTarget::Block(BlockKind::Database) => "Table",
+                                SlashCommandTarget::Block(kind) => kind.label(),
+                                SlashCommandTarget::Page => "Page",
+                                SlashCommandTarget::File => "File or Folder",
+                                SlashCommandTarget::Media => "Choose an image or video",
+                            };
+                            if ui
+                                .selectable_label(index == selected, format!("{command}   {label}"))
+                                .clicked()
+                            {
+                                activate = Some(*target);
+                            }
+                        }
+                    });
             });
         });
     }
@@ -196,6 +223,7 @@ pub(super) fn handle_enter(
 }
 
 fn consume_plain_enter(ui: &mut Ui) -> bool {
+    let mobile = crate::ui::mobile::is_mobile(ui.ctx());
     ui.input_mut(|input| {
         let has_enter = input.events.iter().any(|event| match event {
             egui::Event::Key {
@@ -204,13 +232,21 @@ fn consume_plain_enter(ui: &mut Ui) -> bool {
                 modifiers,
                 ..
             } => modifiers.is_none(),
+            egui::Event::Text(text) if mobile && text == "\n" => true,
+            egui::Event::Ime(egui::ImeEvent::Commit(text)) if mobile && text == "\n" => true,
             _ => false,
         });
         if has_enter {
             input.consume_key(Modifiers::NONE, Key::Enter);
-            input.events.retain(|event| !matches!(event,
-                egui::Event::Key { key: Key::Enter, pressed: true, modifiers, .. } if modifiers.is_none()
-            ));
+            input.events.retain(|event| {
+                !matches!(event,
+                    egui::Event::Key { key: Key::Enter, pressed: true, modifiers, .. } if modifiers.is_none()
+                ) && !(mobile
+                    && matches!(
+                        event,
+                        egui::Event::Text(t) | egui::Event::Ime(egui::ImeEvent::Commit(t)) if t == "\n"
+                    ))
+            });
             true
         } else {
             false

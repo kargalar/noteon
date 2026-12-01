@@ -25,7 +25,12 @@ pub fn show_property_edit_panel(
     palette: Palette,
     intents: &mut Vec<Intent>,
 ) {
-    ui.set_min_width(250.0);
+    let mobile = crate::ui::mobile::is_mobile(ui.ctx());
+    ui.set_min_width(if mobile {
+        (ui.ctx().screen_rect().width() - 48.0).clamp(200.0, 260.0)
+    } else {
+        250.0
+    });
     ui.spacing_mut().item_spacing = vec2(6.0, 5.0);
 
     ui.label(
@@ -318,11 +323,17 @@ pub fn show_add_property_panel(
 
     let name_id = ("new-page-property-name", page, scope_id);
     let mut name = read_draft(ui, name_id, "");
+    let mobile = crate::ui::mobile::is_mobile(ui.ctx());
+    let name_w = if mobile {
+        (ui.ctx().screen_rect().width() - 56.0).clamp(180.0, 280.0)
+    } else {
+        296.0
+    };
     let name_resp = ui.add_enabled(
         !busy,
         egui::TextEdit::singleline(&mut name)
             .hint_text("Type a property name…")
-            .desired_width(296.0),
+            .desired_width(name_w),
     );
     save_draft(ui, name_id, &name, name_resp.changed());
 

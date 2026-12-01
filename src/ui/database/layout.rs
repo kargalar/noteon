@@ -181,7 +181,15 @@ pub fn desired_embedded_height(ui: &Ui, data: &DatabaseData) -> f32 {
             (chrome_height + table_total).clamp(180.0, 2600.0)
         }
         DatabaseView::Gallery => {
-            let cols = usize::from(data.gallery_columns).max(1);
+            let cols = if crate::ui::mobile::is_mobile(ui.ctx()) {
+                if ui.available_width() < 360.0 {
+                    1
+                } else {
+                    usize::from(data.gallery_columns).clamp(1, 2)
+                }
+            } else {
+                usize::from(data.gallery_columns).max(1)
+            };
             let row_count = data.rows.len().div_ceil(cols);
             let (card_h, row_gap) = gallery_card_metrics(data, true);
             let natural_h = if row_count == 0 {

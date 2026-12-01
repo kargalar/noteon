@@ -754,7 +754,8 @@ fn migrate_legacy_sync_attachments(connection: &Connection, data_directory: &Pat
             Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
         })? {
             let (id, path) = row?;
-            if attachment_relative_path(Path::new(&path)).is_some_and(|rel| is_legacy_relative(&rel))
+            if attachment_relative_path(Path::new(&path))
+                .is_some_and(|rel| is_legacy_relative(&rel))
             {
                 legacy_refs.push(("pages", id, path, None));
             }
@@ -767,14 +768,16 @@ fn migrate_legacy_sync_attachments(connection: &Connection, data_directory: &Pat
             Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
         })? {
             let (id, path) = row?;
-            if attachment_relative_path(Path::new(&path)).is_some_and(|rel| is_legacy_relative(&rel))
+            if attachment_relative_path(Path::new(&path))
+                .is_some_and(|rel| is_legacy_relative(&rel))
             {
                 legacy_refs.push(("media", id, path, None));
             }
         }
     }
     {
-        let mut statement = connection.prepare("SELECT id,content FROM blocks WHERE kind='text'")?;
+        let mut statement =
+            connection.prepare("SELECT id,content FROM blocks WHERE kind='text'")?;
         for row in statement.query_map([], |row| {
             Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
         })? {
@@ -1122,7 +1125,10 @@ mod legacy_sync_migration_tests {
 
         let reopened = Repository::open(&db_path).unwrap();
         assert!(!legacy_dir.exists());
-        assert_eq!(reopened.blocks(page, 0, 1).unwrap()[0].content, original_content);
+        assert_eq!(
+            reopened.blocks(page, 0, 1).unwrap()[0].content,
+            original_content
+        );
         assert_eq!(collect_files(&root.path().join("attachments")).len(), 1);
         assert_eq!(std::fs::read(normal_path).unwrap(), b"hello-attachment");
     }

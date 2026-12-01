@@ -291,18 +291,32 @@ fn show_fullscreen(context: &Context, id: &str, texture: TextureHandle, _size: V
         *fullscreen.borrow_mut() = Some((id.to_owned(), texture.clone()));
     });
     let screen = context.screen_rect();
-    let image_size = fit_size(texture.size_vec2(), screen.size() - vec2(64.0, 112.0));
+    let mobile = crate::ui::mobile::is_mobile(context);
+    let available = if mobile {
+        (screen.size() - vec2(32.0, 96.0)).max(vec2(160.0, 160.0))
+    } else {
+        (screen.size() - vec2(64.0, 112.0)).max(vec2(160.0, 160.0))
+    };
+    let image_size = fit_size(texture.size_vec2(), available);
+    let modal_w = image_size.x.max(220.0);
     let mut close_clicked = false;
     let modal = egui::Modal::new(egui::Id::new(("media-fullscreen", id)))
         .backdrop_color(egui::Color32::from_black_alpha(190))
         .show(context, |ui| {
-            ui.set_min_width(image_size.x);
-            ui.set_max_width(image_size.x);
+            ui.set_min_width(modal_w);
+            ui.set_max_width(modal_w);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                close_clicked = ui.button("✕ Close").clicked();
+                close_clicked = ui
+                    .add(
+                        egui::Button::new("✕ Close")
+                            .min_size(vec2(0.0, if mobile { 38.0 } else { 0.0 })),
+                    )
+                    .clicked();
             });
             ui.add_space(4.0);
-            ui.add(egui::Image::new((texture.id(), image_size)));
+            ui.vertical_centered(|ui| {
+                ui.add(egui::Image::new((texture.id(), image_size)));
+            });
         });
     if close_clicked || modal.should_close() {
         FULLSCREEN.with(|fullscreen| *fullscreen.borrow_mut() = None);

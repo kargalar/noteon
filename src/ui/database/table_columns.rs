@@ -258,7 +258,9 @@ pub(super) fn show_property_header(
         palette.muted
     };
 
-    let text_width = if hovered {
+    let mobile = crate::ui::mobile::is_mobile(ui.ctx());
+    let header_h = if mobile { 42.0 } else { TABLE_HEADER_HEIGHT };
+    let text_width = if hovered || mobile {
         (column_width - 38.0).max(24.0)
     } else {
         (column_width - 12.0).max(24.0)
@@ -266,7 +268,7 @@ pub(super) fn show_property_header(
 
     let resp = ui
         .add_sized(
-            [text_width, TABLE_HEADER_HEIGHT],
+            [text_width, header_h],
             egui::Button::new(
                 RichText::new(label)
                     .font(FontId::proportional(12.5))
@@ -280,7 +282,7 @@ pub(super) fn show_property_header(
             property.name
         ));
 
-    if resp.double_clicked() && !busy {
+    if !mobile && resp.double_clicked() && !busy {
         ui.ctx().data_mut(|state| {
             state.insert_temp(rename_id, property.name.clone());
         });
@@ -291,32 +293,67 @@ pub(super) fn show_property_header(
     }
 
     resp.persistent_context_menu(|ui| {
-        show_property_column_menu(ui, property, busy, palette, intents, drafts);
+        show_property_column_menu(
+            ui, data, property, rename_id, busy, palette, intents, drafts,
+        );
     });
 
-    if hovered {
+    if hovered || mobile {
         let menu_resp = ui.persistent_menu_button(
             RichText::new("⋯")
                 .color(palette.muted)
-                .font(FontId::proportional(13.0)),
+                .font(FontId::proportional(if mobile { 16.0 } else { 13.0 })),
             |ui| {
-                show_property_column_menu(ui, property, busy, palette, intents, drafts);
+                show_property_column_menu(
+                    ui, data, property, rename_id, busy, palette, intents, drafts,
+                );
             },
         );
         menu_resp.response.persistent_context_menu(|ui| {
-            show_property_column_menu(ui, property, busy, palette, intents, drafts);
+            show_property_column_menu(
+                ui, data, property, rename_id, busy, palette, intents, drafts,
+            );
         });
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn show_property_column_menu(
     ui: &mut Ui,
+    data: &DatabaseData,
     property: &DatabaseProperty,
+    rename_id: egui::Id,
     busy: bool,
     palette: Palette,
     intents: &mut Vec<Intent>,
     drafts: &mut Drafts<'_>,
 ) {
+    if crate::ui::mobile::is_mobile(ui.ctx()) {
+        if ui.button("▲  Sort ascending").clicked() {
+            intents.push(Intent::Action(Action::SetDatabaseSort {
+                page: data.page_id,
+                key: property.id.to_string(),
+                descending: false,
+            }));
+            ui.close_menu();
+        }
+        if ui.button("▼  Sort descending").clicked() {
+            intents.push(Intent::Action(Action::SetDatabaseSort {
+                page: data.page_id,
+                key: property.id.to_string(),
+                descending: true,
+            }));
+            ui.close_menu();
+        }
+        if !busy && ui.button("✎  Rename property").clicked() {
+            ui.ctx().data_mut(|state| {
+                state.insert_temp(rename_id, property.name.clone());
+            });
+            ui.memory_mut(|memory| memory.request_focus(rename_id));
+            ui.close_menu();
+        }
+        ui.separator();
+    }
     ui.persistent_menu_button("Edit property", |ui| {
         show_property_edit_menu(ui, property, busy, palette, intents, drafts);
     });

@@ -156,6 +156,102 @@ impl Search {
         self.open = open;
         intents
     }
+
+    pub fn show_mobile(&mut self, ui: &mut egui::Ui, palette: Palette) -> Vec<Intent> {
+        let mut intents = Vec::new();
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            let clear_w = if self.query.is_empty() { 0.0 } else { 44.0 };
+            let input_w = (ui.available_width() - clear_w).max(120.0);
+            let input = ui.add_sized(
+                [input_w, super::mobile::TOUCH_HEIGHT],
+                egui::TextEdit::singleline(&mut self.query)
+                    .return_key(None)
+                    .hint_text(RichText::new(text::SEARCH_PLACEHOLDER).color(palette.muted))
+                    .font(egui::FontId::proportional(15.0))
+                    .margin(egui::Margin::symmetric(12, 10)),
+            );
+            if self.focus {
+                input.request_focus();
+                self.focus = false;
+            }
+            if input.changed() {
+                self.generation += 1;
+                self.hits.clear();
+                self.failed = false;
+                self.loading = !self.query.trim().is_empty();
+                self.changed_at = self.loading.then(Instant::now);
+            }
+            if !self.query.is_empty()
+                && super::mobile::touch_icon_button(ui, "✕", palette.muted).clicked()
+            {
+                self.query.clear();
+                self.hits.clear();
+                self.loading = false;
+                self.failed = false;
+                self.changed_at = None;
+            }
+        });
+        ui.add_space(8.0);
+        ui.separator();
+        ui.add_space(6.0);
+        if self.loading {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                small_label(ui, "Searching your notes…", palette.muted);
+            });
+        } else if self.failed {
+            ui.label(RichText::new("Search failed.").color(palette.danger));
+        } else if self.query.trim().is_empty() {
+            ui.add_space(24.0);
+            ui.vertical_centered(|ui| {
+                ui.label(
+                    RichText::new("Search page titles and all page content.").color(palette.muted),
+                );
+            });
+        } else if self.hits.is_empty() {
+            ui.add_space(24.0);
+            ui.vertical_centered(|ui| {
+                ui.label("No notes match these words.");
+            });
+        } else {
+            egui::ScrollArea::vertical()
+                .id_salt("mobile-search-results")
+                .drag_to_scroll(true)
+                .auto_shrink([false, false])
+                .show_rows(ui, 68.0, self.hits.len(), |ui, range| {
+                    for index in range {
+                        let hit = &self.hits[index];
+                        let mut label = egui::text::LayoutJob::default();
+                        label.append(
+                            &format!("{}  {}\n", hit.icon, hit.title),
+                            0.0,
+                            egui::TextFormat::simple(
+                                egui::FontId::proportional(15.0),
+                                palette.text,
+                            ),
+                        );
+                        label.append(
+                            &hit.preview,
+                            0.0,
+                            egui::TextFormat::simple(
+                                egui::FontId::proportional(12.5),
+                                palette.muted,
+                            ),
+                        );
+                        label.wrap.max_rows = 2;
+                        let button = egui::Button::new(label)
+                            .min_size(vec2(ui.available_width(), 64.0))
+                            .wrap();
+                        if ui.add(button).clicked() {
+                            intents.push(Intent::Open(hit.page_id, hit.position));
+                        }
+                        ui.add_space(4.0);
+                    }
+                });
+        }
+        intents
+    }
 }
 
 #[cfg(test)]

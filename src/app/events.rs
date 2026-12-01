@@ -103,9 +103,11 @@ impl NoteonApp {
                         editor.bind(document, generation, jump);
                         editor.history = history;
                         if is_pending_dialog
-                            || (is_selected_without_jump && !cfg!(target_os = "android"))
+                            || (is_selected_without_jump && !crate::ui::mobile::is_mobile(context))
                         {
                             editor.title_focus = true;
+                        } else if crate::ui::mobile::is_mobile(context) && !is_pending_dialog {
+                            editor.title_focus = false;
                         }
                         self.touch_editor(page_id);
                         if is_pending_dialog {
@@ -270,7 +272,7 @@ impl NoteonApp {
                         let in_dialog = self.page_dialog == Some(id);
                         if !in_dialog && !preserve_view {
                             if self.selected != Some(id) {
-                                self.mobile_sidebar = false;
+                                self.set_mobile_screen(super::MobileScreen::Document);
                                 self.history.truncate(self.history_index + 1);
                                 self.history.push(id);
                                 self.history_index = self.history.len() - 1;
@@ -334,6 +336,7 @@ impl NoteonApp {
                                 self.page_dialog = Some(id);
                             }
                             crate::domain::model::NewRecordOpenMode::FullPage => {
+                                self.set_mobile_screen(super::MobileScreen::Document);
                                 self.page_dialog = None;
                                 if self.selected != Some(id) {
                                     self.history.truncate(self.history_index + 1);

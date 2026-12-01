@@ -24,6 +24,19 @@ use crate::worker::{Request, Worker};
 use saves::Saves;
 use tabs::PageTab;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub(super) enum MobileScreen {
+    #[default]
+    Pages,
+    Document,
+    Search,
+    Sync,
+    Assistant,
+    Trash,
+    Settings,
+    Help,
+}
+
 pub struct NoteonApp {
     worker: Option<Worker>,
     data_directory: PathBuf,
@@ -56,6 +69,8 @@ pub struct NoteonApp {
     sync_query: String,
     sync_code: String,
     mobile_sidebar: bool,
+    mobile_screen: MobileScreen,
+    mobile_previous_screen: MobileScreen,
     #[cfg(target_os = "android")]
     mobile_text_focus: bool,
     dark: bool,
@@ -124,6 +139,8 @@ impl NoteonApp {
             sync_query: String::new(),
             sync_code: String::new(),
             mobile_sidebar: true,
+            mobile_screen: MobileScreen::Pages,
+            mobile_previous_screen: MobileScreen::Pages,
             #[cfg(target_os = "android")]
             mobile_text_focus: false,
             dark: true,
@@ -148,6 +165,38 @@ impl NoteonApp {
             closing: false,
             allow_close: false,
         }
+    }
+
+    pub(super) fn open_mobile_screen(&mut self, target: MobileScreen) {
+        if matches!(
+            self.mobile_screen,
+            MobileScreen::Pages | MobileScreen::Document
+        ) {
+            self.mobile_previous_screen = self.mobile_screen;
+        }
+        self.set_mobile_screen(target);
+    }
+
+    pub(super) fn set_mobile_screen(&mut self, target: MobileScreen) {
+        self.mobile_screen = target;
+        self.mobile_sidebar = target == MobileScreen::Pages;
+        self.trash = target == MobileScreen::Trash;
+        self.search.open = target == MobileScreen::Search;
+        self.sync_open = target == MobileScreen::Sync;
+        self.assistant.open = target == MobileScreen::Assistant;
+        self.settings_open = target == MobileScreen::Settings;
+        self.help_open = target == MobileScreen::Help;
+        if !self.settings_open {
+            self.restore_confirm = false;
+        }
+    }
+
+    pub(super) fn close_mobile_overlay(&mut self) {
+        let back = match self.mobile_previous_screen {
+            MobileScreen::Document if self.selected.is_some() => MobileScreen::Document,
+            _ => MobileScreen::Pages,
+        };
+        self.set_mobile_screen(back);
     }
 
     fn send(&mut self, request: Request) -> bool {

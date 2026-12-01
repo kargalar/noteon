@@ -130,11 +130,20 @@ impl PageFind {
         }
 
         let available = ui.max_rect();
-        let bar_width = 300.0;
-        let bar_pos = pos2(
-            (available.right() - bar_width - 18.0).max(available.left() + 8.0),
-            available.top() + 8.0,
-        );
+        let mobile = crate::ui::mobile::is_mobile(ui.ctx());
+        let bar_width = if mobile {
+            (available.width() - 16.0).max(200.0)
+        } else {
+            300.0
+        };
+        let bar_pos = if mobile {
+            pos2(available.left() + 8.0, available.top() + 8.0)
+        } else {
+            pos2(
+                (available.right() - bar_width - 18.0).max(available.left() + 8.0),
+                available.top() + 8.0,
+            )
+        };
 
         let mut next_clicked = false;
         let mut prev_clicked = false;
@@ -156,6 +165,11 @@ impl PageFind {
 
                             ui.label(RichText::new("⌕").size(12.0).color(palette.muted));
 
+                            let input_w = if mobile {
+                                (bar_width - 170.0).max(80.0)
+                            } else {
+                                128.0
+                            };
                             // Search Input
                             let input_resp = ui.add(
                                 egui::TextEdit::singleline(&mut self.query)
@@ -163,7 +177,7 @@ impl PageFind {
                                     .return_key(None)
                                     .hint_text(RichText::new("Sayfada ara…").color(palette.muted))
                                     .font(FontId::proportional(13.0))
-                                    .desired_width(128.0)
+                                    .desired_width(input_w)
                                     .margin(egui::Margin::symmetric(4, 3)),
                             );
 
@@ -212,13 +226,21 @@ impl PageFind {
                                 ui.label(RichText::new(count).size(11.5).color(color));
                             }
 
+                            let nav_size = if mobile {
+                                vec2(36.0, 36.0)
+                            } else {
+                                vec2(0.0, 0.0)
+                            };
                             // Previous button
                             let prev_btn = ui
                                 .add(
                                     egui::Button::new(
-                                        RichText::new("▲").size(10.5).color(palette.muted),
+                                        RichText::new("▲")
+                                            .size(if mobile { 13.0 } else { 10.5 })
+                                            .color(palette.muted),
                                     )
-                                    .frame(false),
+                                    .min_size(nav_size)
+                                    .frame(mobile),
                                 )
                                 .on_hover_text("Önceki eşleşme (Shift + Enter)");
                             if prev_btn.clicked() {
@@ -229,9 +251,12 @@ impl PageFind {
                             let next_btn = ui
                                 .add(
                                     egui::Button::new(
-                                        RichText::new("▼").size(10.5).color(palette.muted),
+                                        RichText::new("▼")
+                                            .size(if mobile { 13.0 } else { 10.5 })
+                                            .color(palette.muted),
                                     )
-                                    .frame(false),
+                                    .min_size(nav_size)
+                                    .frame(mobile),
                                 )
                                 .on_hover_text("Sonraki eşleşme (Enter)");
                             if next_btn.clicked() {
@@ -242,9 +267,12 @@ impl PageFind {
                             let close_btn = ui
                                 .add(
                                     egui::Button::new(
-                                        RichText::new("✕").size(10.5).color(palette.muted),
+                                        RichText::new("✕")
+                                            .size(if mobile { 14.0 } else { 10.5 })
+                                            .color(palette.muted),
                                     )
-                                    .frame(false),
+                                    .min_size(nav_size)
+                                    .frame(mobile),
                                 )
                                 .on_hover_text("Kapat (Esc)");
                             if close_btn.clicked() {

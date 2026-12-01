@@ -3,90 +3,713 @@ use eframe::egui::{self, Color32, RichText, Stroke, vec2};
 use egui_dock::{DockArea, OverlayType, Style as DockStyle, TabViewer};
 
 use crate::config;
+use crate::domain::model::{BlockKind, BulkBlockStyleOp};
 use crate::ui::text;
 use crate::ui::{
-    CustomColorKey, DockSide, Intent, ThemeSection, palette::Palette, primary_button, quiet_button,
-    small_label,
+    CustomColorKey, DockSide, Intent, ThemeSection, mobile, palette::Palette, primary_button,
+    quiet_button, small_label,
 };
 use crate::worker::Action;
 
-use super::{NoteonApp, tabs::PageTab};
+use super::{MobileScreen, NoteonApp, tabs::PageTab};
 
 impl NoteonApp {
     pub(super) fn show(&mut self, context: &egui::Context) {
         let palette = self.current_palette();
-        let mobile = cfg!(target_os = "android");
+        let mobile = mobile::is_mobile(context);
         let sync_pending = self
             .page_dialog
             .or(self.selected)
             .is_some_and(|page| self.page_waiting_for_sync(page));
         let mut intents = Vec::new();
+        let mut assistant_actions = Vec::new();
         if mobile {
-            egui::TopBottomPanel::top("mobile-toolbar")
-                .frame(egui::Frame::new().fill(palette.sidebar).inner_margin(8))
-                .show(context, |ui| {
-                    ui.horizontal(|ui| {
-                        let toggle = if self.mobile_sidebar {
-                            "Editor"
+            self.show_mobile(
+                context,
+                palette,
+                sync_pending,
+                &mut intents,
+                &mut assistant_actions,
+            );
+        } else {
+            self.show_desktop(
+                context,
+                palette,
+                sync_pending,
+                &mut intents,
+                &mut assistant_actions,
+            );
+        }
+        if self.ready {
+            self.persist_dock_layout();
+        }
+        if !mobile {
+            intents.extend(self.search.show(context, palette));
+            intents.extend(self.show_settings(context, palette));
+            self.show_sync(context);
+            self.show_help(context, palette);
+        }
+        intents.extend(self.show_page_dialog(context, palette));
+        self.handle_intents(intents, context);
+        self.handle_assistant_actions(assistant_actions);
+    }
+
+    fn show_mobile(
+        &mut self,
+        context: &egui::Context,
+        palette: Palette,
+        sync_pending: bool,
+        intents: &mut Vec<Intent>,
+        assistant_actions: &mut Vec<crate::ui::assistant_panel::AssistantAction>,
+    ) {
+        let is_database_selected = self
+            .selected
+            .and_then(|id| self.sidebar.page(id))
+            .is_some_and(|page| page.is_database);
+
+        egui::TopBottomPanel::top("mobile-top-bar")
+            .exact_height(mobile::TOP_BAR_HEIGHT)
+            .frame(mobile::mobile_top_bar_frame(palette))
+            .show(context, |ui| {
+                self.show_mobile_top_bar(ui, palette, sync_pending, is_database_selected, intents);
+            });
+
+        if self.error.is_some() || self.saves.failed || self.notice.is_some() || self.closing {
+            egui::TopBottomPanel::top("mobile-status-banner")
+                .frame(
+                    egui::Frame::new()
+                        .fill(if self.error.is_some() || self.saves.failed {
+                            palette.danger.linear_multiply(0.18)
                         } else {
-                            "Pages"
-                        };
-                        if ui
-                            .add_sized([58.0, 40.0], egui::Button::new(toggle))
-                            .clicked()
-                        {
-                            self.mobile_sidebar = !self.mobile_sidebar;
-                        }
-                        if ui
-                            .add_sized([56.0, 40.0], egui::Button::new("Search"))
-                            .clicked()
-                        {
-                            intents.push(Intent::Search);
-                        }
-                        if ui
-                            .add_sized([50.0, 40.0], egui::Button::new("Sync"))
-                            .clicked()
-                        {
-                            intents.push(Intent::Sync);
-                        }
-                        ui.menu_button("More", |ui| {
-                            for (label, intent) in [
-                                ("New page", Intent::Action(Action::CreatePage(None))),
-                                ("Settings", Intent::Settings),
-                                ("Trash", Intent::Trash),
-                                ("Find in page", Intent::FindInPage),
-                                ("Assistant", Intent::ToggleAssistant),
-                                ("Back", Intent::Back),
-                                ("Forward", Intent::Forward),
-                                ("Undo", Intent::Undo),
-                                ("Redo", Intent::Redo),
-                            ] {
-                                if ui.button(label).clicked() {
-                                    intents.push(intent);
-                                    ui.close_menu();
-                                }
+                            palette.accent_soft
+                        })
+                        .inner_margin(egui::Margin::symmetric(12, 6)),
+                )
+                .show(context, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        if let Some(error) = &self.error {
+                            ui.label(RichText::new(error).small().color(palette.danger));
+                            if self.saves.failed
+                                && ui
+                                    .add(
+                                        egui::Button::new(text::RETRY_SAVE)
+                                            .min_size(vec2(0.0, 32.0)),
+                                    )
+                                    .clicked()
+                            {
+                                intents.push(Intent::RetrySave);
                             }
-                        });
-                        if sync_pending {
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    sync_pending_button(ui, palette, &mut intents);
-                                },
+                            if ui
+                                .add(egui::Button::new("×").min_size(vec2(32.0, 32.0)))
+                                .clicked()
+                            {
+                                self.error = None;
+                            }
+                        } else if self.saves.failed {
+                            ui.label(
+                                RichText::new("Save failed · Changes are in memory")
+                                    .small()
+                                    .color(palette.danger),
                             );
+                            if ui
+                                .add(egui::Button::new(text::RETRY_SAVE).min_size(vec2(0.0, 32.0)))
+                                .clicked()
+                            {
+                                intents.push(Intent::RetrySave);
+                            }
+                        } else if self.closing {
+                            small_label(ui, "Saving changes before closing…", palette.muted);
+                        } else if let Some((notice, _)) = &self.notice {
+                            small_label(ui, notice, palette.accent);
                         }
                     });
                 });
-        } else {
-            show_window_chrome(
-                context,
-                palette,
-                self.selected.and_then(|id| self.sidebar.page(id)),
-                self.sidebar_pinned,
-                sync_pending,
-                &mut intents,
-            );
         }
+
+        let keyboard_open = context.wants_keyboard_input();
+        if self.ready
+            && self.mobile_screen == MobileScreen::Document
+            && keyboard_open
+            && !is_database_selected
+            && self.page_dialog.is_none()
+        {
+            self.show_mobile_editor_accessory(context, palette, intents);
+        } else if self.ready && !keyboard_open && self.page_dialog.is_none() {
+            self.show_mobile_bottom_nav(context, palette, sync_pending, intents);
+        }
+
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::new()
+                    .fill(palette.background)
+                    .inner_margin(egui::Margin::symmetric(8, 6)),
+            )
+            .show(context, |ui| {
+                if !self.ready {
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(120.0);
+                        if self.error.is_none() {
+                            ui.spinner();
+                            ui.label("Opening workspace…");
+                        } else {
+                            ui.heading("Could not open workspace");
+                            ui.label(
+                                "Check the error details and make sure the data folder is accessible.",
+                            );
+                            ui.label(self.data_directory.display().to_string());
+                        }
+                    });
+                    return;
+                }
+                match self.mobile_screen {
+                    MobileScreen::Pages => {
+                        ui.add_enabled_ui(!self.busy && !self.closing, |ui| {
+                            intents.extend(self.sidebar.show(
+                                ui,
+                                self.selected,
+                                false,
+                                palette,
+                                true,
+                            ));
+                        });
+                    }
+                    MobileScreen::Document => {
+                        if let Some(page_id) = self.selected {
+                            let (mut visible_pages, mut visible_databases) = {
+                                let mut viewer = PageTabViewer {
+                                    editors: &mut self.editors,
+                                    editor_lru: &mut self.editor_lru,
+                                    sidebar: &self.sidebar,
+                                    selected: &mut self.selected,
+                                    pending_documents: &self.pending_documents,
+                                    databases: &mut self.databases,
+                                    database_lru: &mut self.database_lru,
+                                    database_loading: &mut self.database_loading,
+                                    property_drafts: &mut self.database_property_drafts,
+                                    title_drafts: &mut self.database_title_drafts,
+                                    value_drafts: &mut self.database_value_drafts,
+                                    visible_pages: Default::default(),
+                                    visible_databases: Default::default(),
+                                    busy: self.busy || self.closing,
+                                    palette,
+                                    intents,
+                                };
+                                viewer.render_page(ui, page_id, 0);
+                                (viewer.visible_pages, viewer.visible_databases)
+                            };
+                            if let Some(dialog_id) = self.page_dialog {
+                                visible_pages.insert(dialog_id);
+                                if let Some(parent) =
+                                    self.sidebar.page(dialog_id).and_then(|p| p.parent_id)
+                                {
+                                    visible_databases.insert(parent);
+                                }
+                            }
+                            self.evict_inactive_editors(&visible_pages);
+                            self.evict_inactive_databases(&visible_databases);
+                        } else {
+                            ui.vertical_centered(|ui| {
+                                ui.add_space(100.0);
+                                ui.label(RichText::new("No page open").size(20.0).strong());
+                                ui.add_space(8.0);
+                                ui.label(
+                                    RichText::new("Pick a page from Pages or create a new one.")
+                                        .color(palette.muted),
+                                );
+                                ui.add_space(16.0);
+                                if ui.add(primary_button("+ New page", palette)).clicked() {
+                                    intents.push(Intent::Action(Action::CreatePage(None)));
+                                }
+                            });
+                        }
+                    }
+                    MobileScreen::Search => {
+                        intents.extend(self.search.show_mobile(ui, palette));
+                    }
+                    MobileScreen::Sync => {
+                        egui::ScrollArea::vertical()
+                            .id_salt("mobile-sync-scroll")
+                            .drag_to_scroll(true)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                self.show_sync_content(ui, true);
+                            });
+                    }
+                    MobileScreen::Assistant => {
+                        *assistant_actions =
+                            crate::ui::assistant_panel::show(ui, &mut self.assistant, palette);
+                    }
+                    MobileScreen::Trash => {
+                        intents.extend(self.show_trash(ui, palette));
+                    }
+                    MobileScreen::Settings => {
+                        egui::ScrollArea::vertical()
+                            .id_salt("mobile-settings-scroll")
+                            .drag_to_scroll(true)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                intents.extend(
+                                    self.show_settings_content(ui, context, palette, true),
+                                );
+                            });
+                    }
+                    MobileScreen::Help => {
+                        self.show_mobile_help(ui, palette);
+                    }
+                }
+            });
+    }
+
+    fn show_mobile_top_bar(
+        &mut self,
+        ui: &mut egui::Ui,
+        palette: Palette,
+        sync_pending: bool,
+        is_database_selected: bool,
+        intents: &mut Vec<Intent>,
+    ) {
+        ui.horizontal_centered(|ui| match self.mobile_screen {
+            MobileScreen::Pages => {
+                ui.label(RichText::new(config::APP_NAME).size(18.0).strong());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.persistent_menu_button(
+                        RichText::new("⋮").size(18.0).color(palette.muted),
+                        |ui| {
+                            if ui.button("▦  New database").clicked() {
+                                intents.push(Intent::Action(Action::CreateDatabase(None)));
+                                ui.close_menu();
+                            }
+                            if ui.button("🗑  Trash").clicked() {
+                                intents.push(Intent::Trash);
+                                ui.close_menu();
+                            }
+                            if ui.button("⚙  Settings").clicked() {
+                                intents.push(Intent::Settings);
+                                ui.close_menu();
+                            }
+                            if ui
+                                .button(if self.dark {
+                                    "☀  Light theme"
+                                } else {
+                                    "🌙  Dark theme"
+                                })
+                                .clicked()
+                            {
+                                intents.push(Intent::ToggleTheme);
+                                ui.close_menu();
+                            }
+                            if ui.button("?  Quick guide").clicked() {
+                                intents.push(Intent::Help);
+                                ui.close_menu();
+                            }
+                        },
+                    );
+                    if mobile::touch_icon_button(ui, "+", palette.accent)
+                        .on_hover_text("New page")
+                        .clicked()
+                    {
+                        intents.push(Intent::Action(Action::CreatePage(None)));
+                    }
+                    if sync_pending {
+                        sync_pending_button(ui, palette, intents);
+                    }
+                });
+            }
+            MobileScreen::Document => {
+                if mobile::touch_icon_button(ui, "←", palette.text).clicked() {
+                    if self.history_index > 0 {
+                        intents.push(Intent::Back);
+                    } else {
+                        self.set_mobile_screen(MobileScreen::Pages);
+                    }
+                }
+                let right_controls_w = 96.0 + if sync_pending { 36.0 } else { 0.0 };
+                let title_w = (ui.available_width() - right_controls_w).max(60.0);
+                let page = self.selected.and_then(|id| self.sidebar.page(id));
+                ui.allocate_ui(vec2(title_w, 36.0), |ui| {
+                    ui.horizontal_centered(|ui| {
+                        if let Some(page) = page {
+                            let label = if page.icon.is_empty() {
+                                page.display_title().to_owned()
+                            } else {
+                                format!("{} {}", page.icon, page.display_title())
+                            };
+                            ui.add(
+                                egui::Label::new(RichText::new(label).size(15.0).strong())
+                                    .truncate(),
+                            );
+                        } else {
+                            ui.label(RichText::new("Page").size(15.0).strong());
+                        }
+                    });
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if let Some(page_id) = self.selected {
+                        let is_fav = self.sidebar.page(page_id).is_some_and(|page| page.favorite);
+                        let history = self
+                            .editors
+                            .get(&page_id)
+                            .map(|e| e.history.clone())
+                            .unwrap_or_default();
+                        ui.persistent_menu_button(
+                            RichText::new("⋯").size(18.0).color(palette.muted),
+                            |ui| {
+                                let fav_label = if is_fav {
+                                    "★  Remove from favorites"
+                                } else {
+                                    "☆  Add to favorites"
+                                };
+                                if ui.button(fav_label).clicked() {
+                                    intents.push(Intent::Action(Action::Favorite(page_id)));
+                                    ui.close_menu();
+                                }
+                                if !is_database_selected {
+                                    let collapse_id =
+                                        egui::Id::new(("page-properties-collapsed", page_id));
+                                    let is_collapsed = ui
+                                        .ctx()
+                                        .data_mut(|d| {
+                                            d.get_persisted::<bool>(collapse_id)
+                                                .or_else(|| d.get_temp::<bool>(collapse_id))
+                                        })
+                                        .unwrap_or(false);
+                                    let toggle_label = if is_collapsed {
+                                        "👁  Show properties"
+                                    } else {
+                                        "👁  Hide properties"
+                                    };
+                                    if ui.button(toggle_label).clicked() {
+                                        let new_state = !is_collapsed;
+                                        ui.ctx().data_mut(|d| {
+                                            d.insert_temp(collapse_id, new_state);
+                                            d.insert_persisted(collapse_id, new_state);
+                                        });
+                                        ui.close_menu();
+                                    }
+                                }
+                                if ui.button("↶  Undo").clicked() {
+                                    intents.push(Intent::Undo);
+                                    ui.close_menu();
+                                }
+                                if ui.button("↷  Redo").clicked() {
+                                    intents.push(Intent::Redo);
+                                    ui.close_menu();
+                                }
+                                ui.separator();
+                                if ui.button(text::NEW_CHILD).clicked() {
+                                    intents.push(Intent::Action(Action::CreatePage(Some(page_id))));
+                                    ui.close_menu();
+                                }
+                                if ui.button(text::DUPLICATE).clicked() {
+                                    intents.push(Intent::Action(Action::Duplicate(page_id)));
+                                    ui.close_menu();
+                                }
+                                if ui.button(text::EXPORT_MARKDOWN).clicked() {
+                                    intents.push(Intent::Action(Action::Export(page_id)));
+                                    ui.close_menu();
+                                }
+                                if ui.button(text::IMPORT_MARKDOWN).clicked() {
+                                    intents.push(Intent::Action(Action::Import));
+                                    ui.close_menu();
+                                }
+                                if !is_database_selected {
+                                    ui.separator();
+                                    ui.persistent_menu_button("🕒  History", |ui| {
+                                        crate::ui::editor::show_history_menu(
+                                            ui, page_id, &history, palette, intents,
+                                        );
+                                    });
+                                }
+                                ui.separator();
+                                if ui
+                                    .button(
+                                        RichText::new(text::MOVE_TO_TRASH).color(palette.danger),
+                                    )
+                                    .clicked()
+                                {
+                                    intents.push(Intent::Action(Action::Trash(page_id)));
+                                    ui.close_menu();
+                                }
+                            },
+                        );
+                        if mobile::touch_icon_button(ui, "🔍", palette.muted).clicked() {
+                            intents.push(Intent::FindInPage);
+                        }
+                        if sync_pending {
+                            sync_pending_button(ui, palette, intents);
+                        }
+                    }
+                });
+            }
+            MobileScreen::Search
+            | MobileScreen::Sync
+            | MobileScreen::Assistant
+            | MobileScreen::Trash
+            | MobileScreen::Settings
+            | MobileScreen::Help => {
+                if mobile::touch_icon_button(ui, "←", palette.text).clicked() {
+                    self.close_mobile_overlay();
+                }
+                let title = match self.mobile_screen {
+                    MobileScreen::Search => "Search",
+                    MobileScreen::Sync => "Local Sync",
+                    MobileScreen::Assistant => "Assistant",
+                    MobileScreen::Trash => "Trash",
+                    MobileScreen::Settings => "Settings",
+                    MobileScreen::Help => "Quick Guide",
+                    _ => "",
+                };
+                ui.label(RichText::new(title).size(17.0).strong());
+                if self.mobile_screen == MobileScreen::Sync
+                    && let Some(sync) = &self.sync
+                    && !sync.status().peers.is_empty()
+                {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add(egui::Button::new("Sync now").min_size(vec2(0.0, 36.0)))
+                            .clicked()
+                        {
+                            sync.sync_now();
+                        }
+                    });
+                }
+            }
+        });
+    }
+
+    fn show_mobile_bottom_nav(
+        &mut self,
+        context: &egui::Context,
+        palette: Palette,
+        sync_pending: bool,
+        intents: &mut Vec<Intent>,
+    ) {
+        egui::TopBottomPanel::bottom("mobile-bottom-nav")
+            .exact_height(mobile::BOTTOM_NAV_HEIGHT)
+            .frame(
+                egui::Frame::new()
+                    .fill(palette.sidebar)
+                    .inner_margin(egui::Margin::symmetric(4, 4))
+                    .stroke(Stroke::new(1.0_f32, palette.border)),
+            )
+            .show(context, |ui| {
+                let tab_w = (ui.available_width() / 5.0).max(52.0);
+                let tab_h = mobile::BOTTOM_NAV_HEIGHT - 8.0;
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    let tabs = [
+                        (MobileScreen::Pages, "☰", "Pages", true),
+                        (
+                            MobileScreen::Document,
+                            "📄",
+                            "Page",
+                            self.selected.is_some(),
+                        ),
+                        (MobileScreen::Search, "🔍", "Search", true),
+                        (MobileScreen::Assistant, "✦", "AI", true),
+                        (
+                            MobileScreen::Sync,
+                            if sync_pending { "⇄ •" } else { "⇄" },
+                            "Sync",
+                            true,
+                        ),
+                    ];
+                    for (screen, icon, label, enabled) in tabs {
+                        let active = self.mobile_screen == screen;
+                        let color = if !enabled {
+                            palette.muted.linear_multiply(0.5)
+                        } else if active {
+                            palette.accent
+                        } else {
+                            palette.muted
+                        };
+                        let text = RichText::new(format!("{icon}\n{label}"))
+                            .size(11.5)
+                            .color(color);
+                        let fill = if active {
+                            palette.accent_soft
+                        } else {
+                            Color32::TRANSPARENT
+                        };
+                        let resp = ui.add_enabled(
+                            enabled,
+                            egui::Button::new(text)
+                                .fill(fill)
+                                .stroke(Stroke::NONE)
+                                .corner_radius(10)
+                                .min_size(vec2(tab_w, tab_h)),
+                        );
+                        if resp.clicked() {
+                            match screen {
+                                MobileScreen::Pages => self.set_mobile_screen(MobileScreen::Pages),
+                                MobileScreen::Document => {
+                                    self.set_mobile_screen(MobileScreen::Document)
+                                }
+                                MobileScreen::Search => intents.push(Intent::Search),
+                                MobileScreen::Assistant => {
+                                    if self.mobile_screen == MobileScreen::Assistant {
+                                        self.close_mobile_overlay();
+                                    } else {
+                                        self.open_mobile_screen(MobileScreen::Assistant);
+                                    }
+                                }
+                                MobileScreen::Sync => intents.push(Intent::Sync),
+                                _ => {}
+                            }
+                        }
+                    }
+                });
+            });
+    }
+
+    fn show_mobile_editor_accessory(
+        &mut self,
+        context: &egui::Context,
+        palette: Palette,
+        intents: &mut Vec<Intent>,
+    ) {
+        let Some(page_id) = self.selected else {
+            return;
+        };
+        let (focused_block, outline_len, touch_selecting) = self
+            .editors
+            .get(&page_id)
+            .map(|editor| {
+                let len = editor.document.as_ref().map_or(0, |d| d.outline.len());
+                (editor.last_focused_block, len, editor.touch_selecting)
+            })
+            .unwrap_or((None, 0, false));
+
+        egui::TopBottomPanel::bottom("mobile-editor-accessory")
+            .exact_height(mobile::EDITOR_ACCESSORY_HEIGHT)
+            .frame(
+                egui::Frame::new()
+                    .fill(palette.sidebar)
+                    .inner_margin(egui::Margin::symmetric(6, 4))
+                    .stroke(Stroke::new(1.0_f32, palette.border)),
+            )
+            .show(context, |ui| {
+                egui::ScrollArea::horizontal()
+                    .id_salt("mobile-editor-accessory-scroll")
+                    .show(ui, |ui| {
+                        ui.horizontal_centered(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            if ui
+                                .add(egui::Button::new("+ Blok").min_size(vec2(64.0, 36.0)))
+                                .clicked()
+                            {
+                                let position =
+                                    focused_block.map(|(_, pos)| pos + 1).unwrap_or(outline_len);
+                                intents.push(Intent::Action(Action::InsertBlock {
+                                    column_anchor: None,
+                                    page: page_id,
+                                    position,
+                                    kind: BlockKind::Text,
+                                    content: String::new(),
+                                    text_styles: Vec::new(),
+                                }));
+                            }
+                            if let Some((block_id, _)) = focused_block {
+                                ui.persistent_menu_button(
+                                    RichText::new("/ Tip").size(13.0),
+                                    |ui| {
+                                        for kind in BlockKind::ALL {
+                                            if ui.button(kind.label()).clicked() {
+                                                intents.push(Intent::Action(
+                                                    Action::SetBlocksKind {
+                                                        page: page_id,
+                                                        blocks: vec![block_id],
+                                                        kind,
+                                                    },
+                                                ));
+                                                ui.close_menu();
+                                            }
+                                        }
+                                    },
+                                );
+                                for (label, op) in [
+                                    ("B", BulkBlockStyleOp::ToggleBold),
+                                    ("I", BulkBlockStyleOp::ToggleItalic),
+                                    ("U", BulkBlockStyleOp::ToggleUnderline),
+                                    ("S", BulkBlockStyleOp::ToggleStrikethrough),
+                                ] {
+                                    if ui
+                                        .add(
+                                            egui::Button::new(RichText::new(label).strong())
+                                                .min_size(vec2(38.0, 36.0)),
+                                        )
+                                        .clicked()
+                                    {
+                                        intents.push(Intent::Action(Action::FormatBlocks {
+                                            page: page_id,
+                                            blocks: vec![block_id],
+                                            op,
+                                        }));
+                                    }
+                                }
+                            }
+                            if ui
+                                .add(egui::Button::new("↶").min_size(vec2(38.0, 36.0)))
+                                .clicked()
+                            {
+                                intents.push(Intent::Undo);
+                            }
+                            if ui
+                                .add(egui::Button::new("↷").min_size(vec2(38.0, 36.0)))
+                                .clicked()
+                            {
+                                intents.push(Intent::Redo);
+                            }
+                            if ui
+                                .add(
+                                    egui::Button::new(if touch_selecting {
+                                        "☑ Done"
+                                    } else {
+                                        "☑"
+                                    })
+                                    .fill(if touch_selecting {
+                                        palette.accent_soft
+                                    } else {
+                                        palette.field
+                                    })
+                                    .min_size(vec2(38.0, 36.0)),
+                                )
+                                .clicked()
+                                && let Some(editor) = self.editors.get_mut(&page_id)
+                            {
+                                editor.touch_selecting = !editor.touch_selecting;
+                                if !editor.touch_selecting {
+                                    editor.selected_blocks.clear();
+                                }
+                            }
+                            if ui
+                                .add(egui::Button::new("⌨⌄").min_size(vec2(42.0, 36.0)))
+                                .clicked()
+                                && let Some(focused) = context.memory(|m| m.focused())
+                            {
+                                context.memory_mut(|m| m.surrender_focus(focused));
+                            }
+                        });
+                    });
+            });
+    }
+
+    fn show_desktop(
+        &mut self,
+        context: &egui::Context,
+        palette: Palette,
+        sync_pending: bool,
+        intents: &mut Vec<Intent>,
+        assistant_actions: &mut Vec<crate::ui::assistant_panel::AssistantAction>,
+    ) {
+        show_window_chrome(
+            context,
+            palette,
+            self.selected.and_then(|id| self.sidebar.page(id)),
+            self.sidebar_pinned,
+            sync_pending,
+            intents,
+        );
         egui::TopBottomPanel::bottom("status")
             .frame(
                 egui::Frame::new()
@@ -138,22 +761,20 @@ impl NoteonApp {
                         } else {
                             "✦ Assistant"
                         };
-                        if !mobile
-                            && quiet_button(ui, label, palette.muted)
-                                .on_hover_text("Ask the AI assistant (Ctrl+J)")
-                                .clicked()
+                        if quiet_button(ui, label, palette.muted)
+                            .on_hover_text("Ask the AI assistant (Ctrl+J)")
+                            .clicked()
                         {
                             intents.push(Intent::ToggleAssistant);
                         }
                     });
                 });
             });
-        let mut assistant_actions = Vec::new();
         let assistant_opacity = context.animate_bool(
             egui::Id::new("assistant-panel-opacity"),
             self.assistant.open,
         );
-        if self.assistant.open && !mobile {
+        if self.assistant.open {
             let sidebar_width = if self.sidebar_pinned {
                 config::SIDEBAR_WIDTH
             } else {
@@ -176,7 +797,7 @@ impl NoteonApp {
                 )
                 .show(context, |ui| {
                     ui.multiply_opacity(assistant_opacity);
-                    assistant_actions =
+                    *assistant_actions =
                         crate::ui::assistant_panel::show(ui, &mut self.assistant, palette);
                 });
         }
@@ -184,7 +805,7 @@ impl NoteonApp {
         let sidebar_top = available_area.top();
         let sidebar_height = available_area.height();
 
-        if !mobile && self.sidebar_pinned {
+        if self.sidebar_pinned {
             egui::SidePanel::left("sidebar")
                 .default_width(config::SIDEBAR_WIDTH)
                 .resizable(false)
@@ -210,7 +831,11 @@ impl NoteonApp {
                 });
         }
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(palette.background).inner_margin(egui::Margin::same(if mobile { 8 } else { 16 })))
+            .frame(
+                egui::Frame::new()
+                    .fill(palette.background)
+                    .inner_margin(egui::Margin::same(16)),
+            )
             .show(context, |ui| {
                 if !self.ready {
                     ui.vertical_centered(|ui| {
@@ -220,15 +845,11 @@ impl NoteonApp {
                             ui.label("Opening workspace…");
                         } else {
                             ui.heading("Could not open workspace");
-                            ui.label("Check the error details and make sure the data folder is accessible.");
+                            ui.label(
+                                "Check the error details and make sure the data folder is accessible.",
+                            );
                             ui.label(self.data_directory.display().to_string());
                         }
-                    });
-                } else if mobile && self.assistant.open {
-                    assistant_actions = crate::ui::assistant_panel::show(ui, &mut self.assistant, palette);
-                } else if mobile && self.mobile_sidebar {
-                    ui.add_enabled_ui(!self.busy && !self.closing, |ui| {
-                        intents.extend(self.sidebar.show(ui, self.selected, self.trash, palette, true));
                     });
                 } else if self.trash {
                     intents.extend(self.show_trash(ui, palette));
@@ -250,7 +871,7 @@ impl NoteonApp {
                             visible_databases: Default::default(),
                             busy: self.busy || self.closing,
                             palette,
-                            intents: &mut intents,
+                            intents,
                         };
                         let mut dock_style = DockStyle::from_egui(ui.style());
                         dock_style.tab_bar.bg_fill = palette.background;
@@ -261,7 +882,11 @@ impl NoteonApp {
                         dock_style.tab.hline_below_active_tab_name = true;
                         for (tab, fill, text) in [
                             (&mut dock_style.tab.active, palette.code, palette.text),
-                            (&mut dock_style.tab.focused, palette.accent, palette.primary_text),
+                            (
+                                &mut dock_style.tab.focused,
+                                palette.accent,
+                                palette.primary_text,
+                            ),
                             (&mut dock_style.tab.hovered, palette.hover, palette.text),
                             (&mut dock_style.tab.inactive, palette.background, palette.muted),
                         ] {
@@ -276,12 +901,13 @@ impl NoteonApp {
                         dock_style.overlay.feel.center_drop_coverage = 0.0;
                         dock_style.overlay.feel.window_drop_coverage = 0.0;
                         dock_style.overlay.overlay_type = OverlayType::HighlightedAreas;
-                        dock_style.overlay.selection_color = egui::Color32::from_rgba_unmultiplied(
-                            palette.accent.r(),
-                            palette.accent.g(),
-                            palette.accent.b(),
-                            190,
-                        );
+                        dock_style.overlay.selection_color =
+                            egui::Color32::from_rgba_unmultiplied(
+                                palette.accent.r(),
+                                palette.accent.g(),
+                                palette.accent.b(),
+                                190,
+                            );
                         DockArea::new(&mut self.dock)
                             .id(egui::Id::new("noteon-page-dock"))
                             .style(dock_style)
@@ -290,7 +916,9 @@ impl NoteonApp {
                     };
                     if let Some(dialog_id) = self.page_dialog {
                         visible_pages.insert(dialog_id);
-                        if let Some(parent) = self.sidebar.page(dialog_id).and_then(|p| p.parent_id) {
+                        if let Some(parent) =
+                            self.sidebar.page(dialog_id).and_then(|p| p.parent_id)
+                        {
                             visible_databases.insert(parent);
                         }
                     }
@@ -298,7 +926,7 @@ impl NoteonApp {
                     self.evict_inactive_databases(&visible_databases);
                 }
             });
-        if !mobile && !self.sidebar_pinned {
+        if !self.sidebar_pinned {
             let has_pointer = context.input(|i| i.pointer.has_pointer());
             let mouse_pos = if has_pointer {
                 context.input(|i| i.pointer.hover_pos().or_else(|| i.pointer.latest_pos()))
@@ -395,21 +1023,12 @@ impl NoteonApp {
                     });
             }
         }
-        if self.ready {
-            self.persist_dock_layout();
-        }
-        intents.extend(self.search.show(context, palette));
-        intents.extend(self.show_settings(context, palette));
-        self.show_sync(context);
-        self.show_help(context, palette);
-        intents.extend(self.show_page_dialog(context, palette));
-        self.handle_intents(intents, context);
-        self.handle_assistant_actions(assistant_actions);
     }
 
     fn show_trash(&mut self, ui: &mut egui::Ui, palette: Palette) -> Vec<Intent> {
         let mut intents = Vec::new();
-        ui.add_space(12.0);
+        let mobile = mobile::is_mobile(ui.ctx());
+        ui.add_space(if mobile { 6.0 } else { 12.0 });
 
         let mut pages: Vec<_> = self
             .sidebar
@@ -419,7 +1038,7 @@ impl NoteonApp {
             .collect();
 
         let sort_id = egui::Id::new("trash_sort_mode");
-        let mut current_sort = ui.ctx().data(|d| d.get_temp::<u8>(sort_id)).unwrap_or(0);
+        let current_sort = ui.ctx().data(|d| d.get_temp::<u8>(sort_id)).unwrap_or(0);
 
         match current_sort {
             0 => pages.sort_by(|a, b| {
@@ -444,114 +1063,116 @@ impl NoteonApp {
             }),
         }
 
-        ui.horizontal(|ui| {
-            ui.vertical(|ui| {
-                ui.heading(RichText::new("Trash").size(20.0));
-                ui.add_space(4.0);
-                ui.label(
-                    RichText::new(
-                        "Buradaki sayfalar geri yüklenebilir veya kalıcı olarak silinebilir.",
-                    )
-                    .color(palette.muted),
-                );
+        let show_trash_controls = |ui: &mut egui::Ui, intents: &mut Vec<Intent>, busy: bool| {
+            let confirm_id = egui::Id::new("confirm_empty_trash");
+            let confirming = ui
+                .ctx()
+                .data(|d| d.get_temp::<bool>(confirm_id))
+                .unwrap_or(false);
+
+            let sort_label = match current_sort {
+                0 => "⇅ Silinme: En yeni ▼",
+                1 => "⇅ Silinme: En eski ▲",
+                2 => "⇅ Başlık (A-Z)",
+                _ => "⇅ Başlık (Z-A)",
+            };
+
+            ui.persistent_menu_button(RichText::new(sort_label).color(palette.muted), |ui| {
+                if ui
+                    .selectable_label(current_sort == 0, "Silinme: En yeni (Yeni → Eski)")
+                    .clicked()
+                {
+                    ui.ctx().data_mut(|d| d.insert_temp(sort_id, 0));
+                    ui.close_menu();
+                }
+                if ui
+                    .selectable_label(current_sort == 1, "Silinme: En eski (Eski → Yeni)")
+                    .clicked()
+                {
+                    ui.ctx().data_mut(|d| d.insert_temp(sort_id, 1));
+                    ui.close_menu();
+                }
+                ui.separator();
+                if ui
+                    .selectable_label(current_sort == 2, "Başlık (A → Z)")
+                    .clicked()
+                {
+                    ui.ctx().data_mut(|d| d.insert_temp(sort_id, 2));
+                    ui.close_menu();
+                }
+                if ui
+                    .selectable_label(current_sort == 3, "Başlık (Z → A)")
+                    .clicked()
+                {
+                    ui.ctx().data_mut(|d| d.insert_temp(sort_id, 3));
+                    ui.close_menu();
+                }
             });
 
+            if confirming {
+                if ui
+                    .button(
+                        RichText::new("Evet, tümünü sil")
+                            .color(palette.danger)
+                            .strong(),
+                    )
+                    .clicked()
+                {
+                    intents.push(Intent::Action(Action::EmptyTrash));
+                    ui.ctx().data_mut(|d| d.insert_temp(confirm_id, false));
+                }
+                if ui.button("İptal").clicked() {
+                    ui.ctx().data_mut(|d| d.insert_temp(confirm_id, false));
+                }
+            } else {
+                let empty_btn = egui::Button::new(
+                    RichText::new("🗑  Çöpü tamamen boşalt").color(palette.danger),
+                );
+                if ui
+                    .add_enabled(!busy, empty_btn)
+                    .on_hover_text("Çöp kutusundaki tüm sayfaları kalıcı olarak sil")
+                    .clicked()
+                {
+                    ui.ctx().data_mut(|d| d.insert_temp(confirm_id, true));
+                }
+            }
+        };
+
+        if mobile {
+            ui.label(
+                RichText::new(
+                    "Buradaki sayfalar geri yüklenebilir veya kalıcı olarak silinebilir.",
+                )
+                .color(palette.muted),
+            );
             if !pages.is_empty() {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let confirm_id = egui::Id::new("confirm_empty_trash");
-                    let confirming = ui
-                        .ctx()
-                        .data(|d| d.get_temp::<bool>(confirm_id))
-                        .unwrap_or(false);
-
-                    if confirming {
-                        ui.horizontal(|ui| {
-                            if ui
-                                .button(
-                                    RichText::new("Evet, tümünü sil")
-                                        .color(palette.danger)
-                                        .strong(),
-                                )
-                                .clicked()
-                            {
-                                intents.push(Intent::Action(Action::EmptyTrash));
-                                ui.ctx().data_mut(|d| d.insert_temp(confirm_id, false));
-                            }
-                            if ui.button("İptal").clicked() {
-                                ui.ctx().data_mut(|d| d.insert_temp(confirm_id, false));
-                            }
-                        });
-                    } else {
-                        let empty_btn = egui::Button::new(
-                            RichText::new("🗑  Çöpü tamamen boşalt").color(palette.danger),
-                        );
-                        if ui
-                            .add_enabled(!self.busy, empty_btn)
-                            .on_hover_text("Çöp kutusundaki tüm sayfaları kalıcı olarak sil")
-                            .clicked()
-                        {
-                            ui.ctx().data_mut(|d| d.insert_temp(confirm_id, true));
-                        }
-                    }
-
-                    ui.add_space(12.0);
-
-                    let sort_label = match current_sort {
-                        0 => "⇅ Silinme: En yeni ▼",
-                        1 => "⇅ Silinme: En eski ▲",
-                        2 => "⇅ Başlık (A-Z)",
-                        _ => "⇅ Başlık (Z-A)",
-                    };
-
-                    ui.persistent_menu_button(
-                        RichText::new(sort_label).color(palette.muted),
-                        |ui| {
-                            if ui
-                                .selectable_label(
-                                    current_sort == 0,
-                                    "Silinme: En yeni (Yeni → Eski)",
-                                )
-                                .clicked()
-                            {
-                                current_sort = 0;
-                                ui.ctx().data_mut(|d| d.insert_temp(sort_id, 0));
-                                ui.close_menu();
-                            }
-                            if ui
-                                .selectable_label(
-                                    current_sort == 1,
-                                    "Silinme: En eski (Eski → Yeni)",
-                                )
-                                .clicked()
-                            {
-                                current_sort = 1;
-                                ui.ctx().data_mut(|d| d.insert_temp(sort_id, 1));
-                                ui.close_menu();
-                            }
-                            ui.separator();
-                            if ui
-                                .selectable_label(current_sort == 2, "Başlık (A → Z)")
-                                .clicked()
-                            {
-                                current_sort = 2;
-                                ui.ctx().data_mut(|d| d.insert_temp(sort_id, 2));
-                                ui.close_menu();
-                            }
-                            if ui
-                                .selectable_label(current_sort == 3, "Başlık (Z → A)")
-                                .clicked()
-                            {
-                                current_sort = 3;
-                                ui.ctx().data_mut(|d| d.insert_temp(sort_id, 3));
-                                ui.close_menu();
-                            }
-                        },
-                    );
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    show_trash_controls(ui, &mut intents, self.busy);
                 });
             }
-        });
+        } else {
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.heading(RichText::new("Trash").size(20.0));
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(
+                            "Buradaki sayfalar geri yüklenebilir veya kalıcı olarak silinebilir.",
+                        )
+                        .color(palette.muted),
+                    );
+                });
 
-        ui.add_space(20.0);
+                if !pages.is_empty() {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        show_trash_controls(ui, &mut intents, self.busy);
+                    });
+                }
+            });
+        }
+
+        ui.add_space(if mobile { 12.0 } else { 20.0 });
 
         if pages.is_empty() {
             ui.vertical_centered(|ui| {
@@ -565,74 +1186,124 @@ impl NoteonApp {
                 );
             });
         } else {
-            egui::ScrollArea::vertical().show_rows(ui, 62.0, pages.len(), |ui, range| {
-                for index in range {
-                    let page = pages[index];
-                    egui::Frame::new()
-                        .fill(palette.sidebar)
-                        .inner_margin(egui::Margin::symmetric(14, 10))
-                        .corner_radius(12)
-                        .stroke(egui::Stroke::new(
-                            1.0_f32,
-                            palette.border.linear_multiply(0.5),
-                        ))
-                        .show(ui, |ui| {
-                            ui.set_min_width(ui.available_width());
-                            ui.horizontal(|ui| {
+            let row_est_h = if mobile { 104.0 } else { 62.0 };
+            egui::ScrollArea::vertical()
+                .drag_to_scroll(mobile)
+                .show_rows(ui, row_est_h, pages.len(), |ui, range| {
+                    for index in range {
+                        let page = pages[index];
+                        egui::Frame::new()
+                            .fill(palette.sidebar)
+                            .inner_margin(egui::Margin::symmetric(14, 10))
+                            .corner_radius(12)
+                            .stroke(egui::Stroke::new(
+                                1.0_f32,
+                                palette.border.linear_multiply(0.5),
+                            ))
+                            .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
                                 let icon = if page.icon.is_empty() {
                                     "📄"
                                 } else {
                                     &page.icon
                                 };
-                                ui.label(RichText::new(icon).size(15.0));
-                                ui.vertical(|ui| {
-                                    ui.label(
-                                        RichText::new(page.display_title()).strong().size(13.5),
-                                    );
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "Silinme: {}",
-                                            format_trash_date(page.updated_at)
-                                        ))
-                                        .small()
-                                        .color(palette.muted),
-                                    );
-                                });
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
+                                if mobile {
+                                    ui.horizontal(|ui| {
+                                        ui.label(RichText::new(icon).size(17.0));
+                                        ui.vertical(|ui| {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(page.display_title())
+                                                        .strong()
+                                                        .size(14.5),
+                                                )
+                                                .truncate(),
+                                            );
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "Silinme: {}",
+                                                    format_trash_date(page.updated_at)
+                                                ))
+                                                .small()
+                                                .color(palette.muted),
+                                            );
+                                        });
+                                    });
+                                    ui.add_space(8.0);
+                                    ui.horizontal_wrapped(|ui| {
+                                        let restore_btn = primary_button("Geri yükle", palette);
+                                        if ui.add_enabled(!self.busy, restore_btn).clicked() {
+                                            intents.push(Intent::Action(Action::Restore(page.id)));
+                                        }
                                         let delete_btn = egui::Button::new(
                                             RichText::new("Tamamen sil")
                                                 .color(palette.danger)
-                                                .size(12.0),
-                                        );
-                                        if ui
-                                            .add_enabled(!self.busy, delete_btn)
-                                            .on_hover_text("Bu sayfayı kalıcı olarak sil")
-                                            .clicked()
-                                        {
+                                                .size(13.0),
+                                        )
+                                        .min_size(vec2(0.0, 38.0));
+                                        if ui.add_enabled(!self.busy, delete_btn).clicked() {
                                             intents.push(Intent::Action(
                                                 Action::DeletePermanently(page.id),
                                             ));
                                         }
+                                    });
+                                } else {
+                                    ui.horizontal(|ui| {
+                                        ui.label(RichText::new(icon).size(15.0));
+                                        ui.vertical(|ui| {
+                                            ui.label(
+                                                RichText::new(page.display_title())
+                                                    .strong()
+                                                    .size(13.5),
+                                            );
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "Silinme: {}",
+                                                    format_trash_date(page.updated_at)
+                                                ))
+                                                .small()
+                                                .color(palette.muted),
+                                            );
+                                        });
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                let delete_btn = egui::Button::new(
+                                                    RichText::new("Tamamen sil")
+                                                        .color(palette.danger)
+                                                        .size(12.0),
+                                                );
+                                                if ui
+                                                    .add_enabled(!self.busy, delete_btn)
+                                                    .on_hover_text("Bu sayfayı kalıcı olarak sil")
+                                                    .clicked()
+                                                {
+                                                    intents.push(Intent::Action(
+                                                        Action::DeletePermanently(page.id),
+                                                    ));
+                                                }
 
-                                        ui.add_space(6.0);
+                                                ui.add_space(6.0);
 
-                                        let restore_btn = primary_button("Geri yükle", palette);
-                                        if ui
-                                            .add_enabled(!self.busy, restore_btn)
-                                            .on_hover_text("Bu sayfayı geri yükle")
-                                            .clicked()
-                                        {
-                                            intents.push(Intent::Action(Action::Restore(page.id)));
-                                        }
-                                    },
-                                );
+                                                let restore_btn =
+                                                    primary_button("Geri yükle", palette);
+                                                if ui
+                                                    .add_enabled(!self.busy, restore_btn)
+                                                    .on_hover_text("Bu sayfayı geri yükle")
+                                                    .clicked()
+                                                {
+                                                    intents.push(Intent::Action(Action::Restore(
+                                                        page.id,
+                                                    )));
+                                                }
+                                            },
+                                        );
+                                    });
+                                }
                             });
-                        });
-                    ui.add_space(4.0);
-                }
-            });
+                        ui.add_space(6.0);
+                    }
+                });
         }
         intents
     }
@@ -649,395 +1320,519 @@ impl NoteonApp {
             .collapsible(false)
             .default_width(width)
             .max_width(width)
-            .max_height((screen.height()-40.0).max(135.0))
-            .vscroll(cfg!(target_os = "android"))
+            .max_height((screen.height() - 40.0).max(135.0))
+            .vscroll(false)
             .show(context, |ui| {
-                ui.horizontal(|ui| {
-                    if ui.selectable_label(!self.settings_theme_tab, "Data").clicked() {
-                        self.settings_theme_tab = false;
-                    }
-                    if ui.selectable_label(self.settings_theme_tab, "Theme").clicked() {
-                        self.settings_theme_tab = true;
-                    }
-                });
-                ui.separator();
-                ui.add_space(6.0);
-
-                if self.settings_theme_tab {
-                    let active_highlight = if let Some((sec, start_time)) = self.settings_theme_highlight {
-                        let elapsed = start_time.elapsed().as_secs_f32();
-                        if elapsed < 3.5 {
-                            context.request_repaint();
-                            Some((sec, elapsed))
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    };
-
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("Görünüm & Tema").size(20.0).strong());
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui
-                                .button("↺ Tüm Renkleri Sıfırla")
-                                .on_hover_text("Tüm özel renk ayarlarını varsayılana döndür")
-                                .clicked()
-                            {
-                                intents.push(Intent::ResetAllCustomTheme);
-                            }
-                        });
-                    });
-                    ui.add_space(2.0);
-                    small_label(
-                        ui,
-                        "Renk özelleştirmeleri Açık ve Koyu mod için ayrı ayrı kaydedilir.",
-                        palette.muted,
-                    );
-                    ui.add_space(8.0);
-
-                    let custom = self.active_custom_theme().clone();
-
-                    egui::ScrollArea::vertical()
-                        .id_salt("theme-settings-scroll")
-                        .max_height(520.0)
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            // Section 1: General
-                            show_theme_section(
-                                ui,
-                                ThemeSection::General,
-                                ("Genel & Temel Renkler", "Tema modu, arka plan, ana vurgu ve genel kenarlıklar"),
-                                active_highlight,
-                                palette,
-                                &mut intents,
-                                |ui, intents| {
-                                    let mut selected_dark = self.dark;
-                                    let mut theme_changed = false;
-                                    ui.horizontal(|ui| {
-                                        ui.label("Tema Modu");
-                                        theme_changed |= ui.radio_value(&mut selected_dark, false, "Açık (Light)").changed();
-                                        theme_changed |= ui.radio_value(&mut selected_dark, true, "Koyu (Dark)").changed();
-                                    });
-                                    if theme_changed {
-                                        intents.push(Intent::SetTheme(selected_dark));
-                                    }
-
-                                    let mut background = self.background_color();
-                                    ui.horizontal(|ui| {
-                                        if ui.color_edit_button_srgba(&mut background).changed() {
-                                            intents.push(Intent::SetBackground(background));
-                                        }
-                                        ui.label("Arka plan rengi");
-                                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                            ui.label(RichText::new(Palette::to_setting(background)).monospace().small().color(palette.muted));
-                                        });
-                                    });
-
-                                    let mut accent = self.accent_color();
-                                    ui.horizontal(|ui| {
-                                        if ui.color_edit_button_srgba(&mut accent).changed() {
-                                            intents.push(Intent::SetAccent(accent));
-                                        }
-                                        ui.label("Ana renk (Vurgu)");
-                                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                            ui.label(RichText::new(Palette::to_setting(accent)).monospace().small().color(palette.muted));
-                                        });
-                                    });
-
-                                    show_color_row(
-                                        ui,
-                                        "Yumuşak vurgu rengi",
-                                        palette.accent_soft,
-                                        custom.accent_soft.as_deref(),
-                                        CustomColorKey::AccentSoft,
-                                        intents,
-                                        palette,
-                                    );
-
-                                    show_color_row(
-                                        ui,
-                                        "Genel kenarlık rengi",
-                                        palette.border,
-                                        custom.border.as_deref(),
-                                        CustomColorKey::Border,
-                                        intents,
-                                        palette,
-                                    );
-
-                                    show_color_row(
-                                        ui,
-                                        "Üzerine gelme / Hover rengi",
-                                        palette.hover,
-                                        custom.hover.as_deref(),
-                                        CustomColorKey::Hover,
-                                        intents,
-                                        palette,
-                                    );
-
-                                    let mut font_scale = self.font_scale;
-                                    ui.horizontal(|ui| {
-                                        ui.label("Yazı tipi boyutu");
-                                        if ui.add(
-                                            egui::Slider::new(
-                                                &mut font_scale,
-                                                config::MIN_FONT_SCALE..=config::MAX_FONT_SCALE,
-                                            )
-                                            .step_by(0.05)
-                                            .custom_formatter(|value, _| format!("{:.0}%", value * 100.0)),
-                                        ).changed() {
-                                            intents.push(Intent::SetFontScale(font_scale));
-                                        }
-                                    });
-                                },
-                            );
-
-                            // Section 2: Sidebar
-                            show_theme_section(
-                                ui,
-                                ThemeSection::Sidebar,
-                                ("Kenar Çubuğu", "Sol panel arka planı ve gezinme listesi"),
-                                active_highlight,
-                                palette,
-                                &mut intents,
-                                |ui, intents| {
-                                    show_color_row(
-                                        ui,
-                                        "Kenar çubuğu arka planı",
-                                        palette.sidebar,
-                                        custom.sidebar.as_deref(),
-                                        CustomColorKey::Sidebar,
-                                        intents,
-                                        palette,
-                                    );
-                                    show_color_row(
-                                        ui,
-                                        "Başlık ve metin rengi",
-                                        palette.text,
-                                        custom.text.as_deref(),
-                                        CustomColorKey::Text,
-                                        intents,
-                                        palette,
-                                    );
-                                    show_color_row(
-                                        ui,
-                                        "İkincil / Sönük öğeler",
-                                        palette.muted,
-                                        custom.muted.as_deref(),
-                                        CustomColorKey::Muted,
-                                        intents,
-                                        palette,
-                                    );
-                                },
-                            );
-
-                            // Section 3: Editor
-                            show_theme_section(
-                                ui,
-                                ThemeSection::Editor,
-                                ("Editör & Not İçeriği", "Sayfa metinleri, başlıklar ve kod blokları"),
-                                active_highlight,
-                                palette,
-                                &mut intents,
-                                |ui, intents| {
-                                    show_color_row(
-                                        ui,
-                                        "Metin rengi",
-                                        palette.text,
-                                        custom.text.as_deref(),
-                                        CustomColorKey::Text,
-                                        intents,
-                                        palette,
-                                    );
-                                    show_color_row(
-                                        ui,
-                                        "İkincil / Sönük metin",
-                                        palette.muted,
-                                        custom.muted.as_deref(),
-                                        CustomColorKey::Muted,
-                                        intents,
-                                        palette,
-                                    );
-                                    show_color_row(
-                                        ui,
-                                        "Kod bloğu arka planı",
-                                        palette.code,
-                                        custom.code.as_deref(),
-                                        CustomColorKey::Code,
-                                        intents,
-                                        palette,
-                                    );
-                                },
-                            );
-
-                            // Section 4: Header
-                            show_theme_section(
-                                ui,
-                                ThemeSection::Header,
-                                ("Sayfa Başlığı & Gezinme", "Sayfa üst başlığı, breadcrumb yolu ve ikonlar"),
-                                active_highlight,
-                                palette,
-                                &mut intents,
-                                |ui, intents| {
-                                    show_color_row(
-                                        ui,
-                                        "Başlık metin rengi",
-                                        palette.text,
-                                        custom.text.as_deref(),
-                                        CustomColorKey::Text,
-                                        intents,
-                                        palette,
-                                    );
-                                    show_color_row(
-                                        ui,
-                                        "Gezinme / Sönük yol rengi",
-                                        palette.muted,
-                                        custom.muted.as_deref(),
-                                        CustomColorKey::Muted,
-                                        intents,
-                                        palette,
-                                    );
-                                },
-                            );
-
-                            // Section 5: Gallery
-                            show_theme_section(
-                                ui,
-                                ThemeSection::Gallery,
-                                ("Galeri Görünümü", "Veritabanı galeri kartları ve çerçeveleri"),
-                                active_highlight,
-                                palette,
-                                &mut intents,
-                                |ui, intents| {
-                                    show_color_row(
-                                        ui,
-                                        "Kart arka planı",
-                                        palette.gallery_card,
-                                        custom.gallery_card.as_deref(),
-                                        CustomColorKey::GalleryCard,
-                                        intents,
-                                        palette,
-                                    );
-                                    show_color_row(
-                                        ui,
-                                        "Kart kenarlık rengi",
-                                        palette.gallery_border,
-                                        custom.gallery_border.as_deref(),
-                                        CustomColorKey::GalleryBorder,
-                                        intents,
-                                        palette,
-                                    );
-                                },
-                            );
-
-                            // Section 6: Board
-                            show_theme_section(
-                                ui,
-                                ThemeSection::Board,
-                                ("Pano (Kanban) Görünümü", "Pano sütunlarındaki kart öğeleri"),
-                                active_highlight,
-                                palette,
-                                &mut intents,
-                                |ui, intents| {
-                                    show_color_row(
-                                        ui,
-                                        "Pano kartı arka planı",
-                                        palette.board_card,
-                                        custom.board_card.as_deref(),
-                                        CustomColorKey::BoardCard,
-                                        intents,
-                                        palette,
-                                    );
-                                },
-                            );
-
-                            // Section 7: Table
-                            show_theme_section(
-                                ui,
-                                ThemeSection::Table,
-                                ("Tablo Görünümü", "Veritabanı tablosu, hücre çizgileri ve satır vurguları"),
-                                active_highlight,
-                                palette,
-                                &mut intents,
-                                |ui, intents| {
-                                    show_color_row(
-                                        ui,
-                                        "Tablo çizgileri / Kenarlık",
-                                        palette.border,
-                                        custom.border.as_deref(),
-                                        CustomColorKey::Border,
-                                        intents,
-                                        palette,
-                                    );
-                                    show_color_row(
-                                        ui,
-                                        "Satır üzerine gelme (Hover)",
-                                        palette.hover,
-                                        custom.hover.as_deref(),
-                                        CustomColorKey::Hover,
-                                        intents,
-                                        palette,
-                                    );
-                                },
-                            );
-                        });
-                } else {
-                    ui.label(RichText::new("Your data stays on this device.").size(21.0).strong());
-                    ui.add_space(9.0);
-                    ui.label("No account or internet connection is required. Pages, the search index, and settings are stored in a local SQLite database.");
-                    ui.add_space(12.0);
-                    small_label(ui, "DATA FOLDER", palette.muted);
-                    let path = self.data_directory.display().to_string();
-                    ui.label(RichText::new(&path).monospace().small());
-                    if quiet_button(ui, "Copy folder path", palette.accent).clicked() {
-                        context.copy_text(path);
-                    }
-                    ui.separator();
-                    ui.add_enabled_ui(self.ready && !self.busy, |ui| {
-                        if ui.button("Back up workspace…").clicked() {
-                            intents.push(Intent::Action(Action::Backup));
-                        }
-                        if ui.add_enabled(!self.assistant.is_running(), egui::Button::new("Restore a workspace backup…")).clicked() {
-                            self.restore_confirm = true;
-                        }
-                        if self.restore_confirm {
-                            ui.label("Restoring replaces the workspace with the selected backup. Noteon saves a recovery copy first.");
-                            ui.horizontal_wrapped(|ui| {
-                                if ui.button("Choose backup file…").clicked() {
-                                    self.restore_confirm = false;
-                                    intents.push(Intent::Action(Action::RestoreBackup));
-                                }
-                                if ui.button("Cancel").clicked() {
-                                    self.restore_confirm = false;
-                                }
-                            });
-                        }
-                        if ui.button(text::IMPORT_MARKDOWN).clicked() {
-                            intents.push(Intent::Action(Action::Import));
-                        }
-                    });
-                    ui.add_space(8.0);
-                    small_label(
-                        ui,
-                        "Backups contain the workspace database. Keep imported attachments with the workspace data.",
-                        palette.muted,
-                    );
-                    ui.separator();
-                    let editor = self.selected.and_then(|id| self.editors.get(&id));
-                    let rendered_blocks = editor.map_or(0, |editor| editor.rendered_blocks);
-                    let cached_blocks = editor.map_or(0, |editor| editor.cache.blocks.len());
-                    small_label(
-                        ui,
-                        &format!(
-                            "Visible blocks: {rendered_blocks}   ·   Cached blocks: {cached_blocks}   ·   Cache limit: {} blocks",
-                            config::BLOCK_BATCH_SIZE * config::CACHED_BATCHES
-                        ),
-                        palette.muted,
-                    );
-                }
+                intents.extend(self.show_settings_content(ui, context, palette, false));
             });
         self.settings_open = settings_open;
         intents
+    }
+
+    fn show_settings_content(
+        &mut self,
+        ui: &mut egui::Ui,
+        context: &egui::Context,
+        palette: Palette,
+        mobile: bool,
+    ) -> Vec<Intent> {
+        let mut intents = Vec::new();
+        ui.horizontal(|ui| {
+            let tab_w = if mobile {
+                ((ui.available_width() - 8.0) / 2.0).max(80.0)
+            } else {
+                0.0
+            };
+            let tab_h = if mobile { 40.0 } else { 24.0 };
+            if ui
+                .add_sized(
+                    [tab_w, tab_h],
+                    egui::Button::new("Data").selected(!self.settings_theme_tab),
+                )
+                .clicked()
+            {
+                self.settings_theme_tab = false;
+            }
+            if ui
+                .add_sized(
+                    [tab_w, tab_h],
+                    egui::Button::new("Theme").selected(self.settings_theme_tab),
+                )
+                .clicked()
+            {
+                self.settings_theme_tab = true;
+            }
+        });
+        ui.separator();
+        ui.add_space(6.0);
+
+        if self.settings_theme_tab {
+            let active_highlight = if let Some((sec, start_time)) = self.settings_theme_highlight {
+                let elapsed = start_time.elapsed().as_secs_f32();
+                if elapsed < 3.5 {
+                    context.request_repaint();
+                    Some((sec, elapsed))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Görünüm & Tema").size(20.0).strong());
+                if ui
+                    .button("↺ Tüm Renkleri Sıfırla")
+                    .on_hover_text("Tüm özel renk ayarlarını varsayılana döndür")
+                    .clicked()
+                {
+                    intents.push(Intent::ResetAllCustomTheme);
+                }
+            });
+            ui.add_space(2.0);
+            small_label(
+                ui,
+                "Renk özelleştirmeleri Açık ve Koyu mod için ayrı ayrı kaydedilir.",
+                palette.muted,
+            );
+            ui.add_space(8.0);
+
+            let custom = self.active_custom_theme().clone();
+            let mut render_theme_sections = |ui: &mut egui::Ui| {
+                show_theme_section(
+                    ui,
+                    ThemeSection::General,
+                    (
+                        "Genel & Temel Renkler",
+                        "Tema modu, arka plan, ana vurgu ve genel kenarlıklar",
+                    ),
+                    active_highlight,
+                    palette,
+                    &mut intents,
+                    |ui, intents| {
+                        let mut selected_dark = self.dark;
+                        let mut theme_changed = false;
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label("Tema Modu");
+                            theme_changed |= ui
+                                .radio_value(&mut selected_dark, false, "Açık (Light)")
+                                .changed();
+                            theme_changed |= ui
+                                .radio_value(&mut selected_dark, true, "Koyu (Dark)")
+                                .changed();
+                        });
+                        if theme_changed {
+                            intents.push(Intent::SetTheme(selected_dark));
+                        }
+
+                        let mut background = self.background_color();
+                        ui.horizontal_wrapped(|ui| {
+                            if ui.color_edit_button_srgba(&mut background).changed() {
+                                intents.push(Intent::SetBackground(background));
+                            }
+                            ui.label("Arka plan rengi");
+                            ui.label(
+                                RichText::new(Palette::to_setting(background))
+                                    .monospace()
+                                    .small()
+                                    .color(palette.muted),
+                            );
+                        });
+
+                        let mut accent = self.accent_color();
+                        ui.horizontal_wrapped(|ui| {
+                            if ui.color_edit_button_srgba(&mut accent).changed() {
+                                intents.push(Intent::SetAccent(accent));
+                            }
+                            ui.label("Ana renk (Vurgu)");
+                            ui.label(
+                                RichText::new(Palette::to_setting(accent))
+                                    .monospace()
+                                    .small()
+                                    .color(palette.muted),
+                            );
+                        });
+
+                        show_color_row(
+                            ui,
+                            "Yumuşak vurgu rengi",
+                            palette.accent_soft,
+                            custom.accent_soft.as_deref(),
+                            CustomColorKey::AccentSoft,
+                            intents,
+                            palette,
+                        );
+
+                        show_color_row(
+                            ui,
+                            "Genel kenarlık rengi",
+                            palette.border,
+                            custom.border.as_deref(),
+                            CustomColorKey::Border,
+                            intents,
+                            palette,
+                        );
+
+                        show_color_row(
+                            ui,
+                            "Üzerine gelme / Hover rengi",
+                            palette.hover,
+                            custom.hover.as_deref(),
+                            CustomColorKey::Hover,
+                            intents,
+                            palette,
+                        );
+
+                        let mut font_scale = self.font_scale;
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label("Yazı tipi boyutu");
+                            if ui
+                                .add(
+                                    egui::Slider::new(
+                                        &mut font_scale,
+                                        config::MIN_FONT_SCALE..=config::MAX_FONT_SCALE,
+                                    )
+                                    .step_by(0.05)
+                                    .custom_formatter(|value, _| format!("{:.0}%", value * 100.0)),
+                                )
+                                .changed()
+                            {
+                                intents.push(Intent::SetFontScale(font_scale));
+                            }
+                        });
+                    },
+                );
+
+                show_theme_section(
+                    ui,
+                    ThemeSection::Sidebar,
+                    ("Kenar Çubuğu", "Sol panel arka planı ve gezinme listesi"),
+                    active_highlight,
+                    palette,
+                    &mut intents,
+                    |ui, intents| {
+                        show_color_row(
+                            ui,
+                            "Kenar çubuğu arka planı",
+                            palette.sidebar,
+                            custom.sidebar.as_deref(),
+                            CustomColorKey::Sidebar,
+                            intents,
+                            palette,
+                        );
+                        show_color_row(
+                            ui,
+                            "Başlık ve metin rengi",
+                            palette.text,
+                            custom.text.as_deref(),
+                            CustomColorKey::Text,
+                            intents,
+                            palette,
+                        );
+                        show_color_row(
+                            ui,
+                            "İkincil / Sönük öğeler",
+                            palette.muted,
+                            custom.muted.as_deref(),
+                            CustomColorKey::Muted,
+                            intents,
+                            palette,
+                        );
+                    },
+                );
+
+                show_theme_section(
+                    ui,
+                    ThemeSection::Editor,
+                    (
+                        "Editör & Not İçeriği",
+                        "Sayfa metinleri, başlıklar ve kod blokları",
+                    ),
+                    active_highlight,
+                    palette,
+                    &mut intents,
+                    |ui, intents| {
+                        show_color_row(
+                            ui,
+                            "Metin rengi",
+                            palette.text,
+                            custom.text.as_deref(),
+                            CustomColorKey::Text,
+                            intents,
+                            palette,
+                        );
+                        show_color_row(
+                            ui,
+                            "İkincil / Sönük metin",
+                            palette.muted,
+                            custom.muted.as_deref(),
+                            CustomColorKey::Muted,
+                            intents,
+                            palette,
+                        );
+                        show_color_row(
+                            ui,
+                            "Kod bloğu arka planı",
+                            palette.code,
+                            custom.code.as_deref(),
+                            CustomColorKey::Code,
+                            intents,
+                            palette,
+                        );
+                    },
+                );
+
+                show_theme_section(
+                    ui,
+                    ThemeSection::Header,
+                    (
+                        "Sayfa Başlığı & Gezinme",
+                        "Sayfa üst başlığı, breadcrumb yolu ve ikonlar",
+                    ),
+                    active_highlight,
+                    palette,
+                    &mut intents,
+                    |ui, intents| {
+                        show_color_row(
+                            ui,
+                            "Başlık metin rengi",
+                            palette.text,
+                            custom.text.as_deref(),
+                            CustomColorKey::Text,
+                            intents,
+                            palette,
+                        );
+                        show_color_row(
+                            ui,
+                            "Gezinme / Sönük yol rengi",
+                            palette.muted,
+                            custom.muted.as_deref(),
+                            CustomColorKey::Muted,
+                            intents,
+                            palette,
+                        );
+                    },
+                );
+
+                show_theme_section(
+                    ui,
+                    ThemeSection::Gallery,
+                    (
+                        "Galeri Görünümü",
+                        "Veritabanı galeri kartları ve çerçeveleri",
+                    ),
+                    active_highlight,
+                    palette,
+                    &mut intents,
+                    |ui, intents| {
+                        show_color_row(
+                            ui,
+                            "Kart arka planı",
+                            palette.gallery_card,
+                            custom.gallery_card.as_deref(),
+                            CustomColorKey::GalleryCard,
+                            intents,
+                            palette,
+                        );
+                        show_color_row(
+                            ui,
+                            "Kart kenarlık rengi",
+                            palette.gallery_border,
+                            custom.gallery_border.as_deref(),
+                            CustomColorKey::GalleryBorder,
+                            intents,
+                            palette,
+                        );
+                    },
+                );
+
+                show_theme_section(
+                    ui,
+                    ThemeSection::Board,
+                    ("Pano (Kanban) Görünümü", "Pano sütunlarındaki kart öğeleri"),
+                    active_highlight,
+                    palette,
+                    &mut intents,
+                    |ui, intents| {
+                        show_color_row(
+                            ui,
+                            "Pano kartı arka planı",
+                            palette.board_card,
+                            custom.board_card.as_deref(),
+                            CustomColorKey::BoardCard,
+                            intents,
+                            palette,
+                        );
+                    },
+                );
+
+                show_theme_section(
+                    ui,
+                    ThemeSection::Table,
+                    (
+                        "Tablo Görünümü",
+                        "Veritabanı tablosu, hücre çizgileri ve satır vurguları",
+                    ),
+                    active_highlight,
+                    palette,
+                    &mut intents,
+                    |ui, intents| {
+                        show_color_row(
+                            ui,
+                            "Tablo çizgileri / Kenarlık",
+                            palette.border,
+                            custom.border.as_deref(),
+                            CustomColorKey::Border,
+                            intents,
+                            palette,
+                        );
+                        show_color_row(
+                            ui,
+                            "Satır üzerine gelme (Hover)",
+                            palette.hover,
+                            custom.hover.as_deref(),
+                            CustomColorKey::Hover,
+                            intents,
+                            palette,
+                        );
+                    },
+                );
+            };
+            if mobile {
+                render_theme_sections(ui);
+            } else {
+                egui::ScrollArea::vertical()
+                    .id_salt("theme-settings-scroll")
+                    .max_height(520.0)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        render_theme_sections(ui);
+                    });
+            }
+        } else {
+            ui.label(
+                RichText::new("Your data stays on this device.")
+                    .size(21.0)
+                    .strong(),
+            );
+            ui.add_space(9.0);
+            ui.label("No account or internet connection is required. Pages, the search index, and settings are stored in a local SQLite database.");
+            ui.add_space(12.0);
+            small_label(ui, "DATA FOLDER", palette.muted);
+            let path = self.data_directory.display().to_string();
+            ui.label(RichText::new(&path).monospace().small());
+            if quiet_button(ui, "Copy folder path", palette.accent).clicked() {
+                context.copy_text(path);
+            }
+            ui.separator();
+            ui.add_enabled_ui(self.ready && !self.busy, |ui| {
+                let btn_w = if mobile { ui.available_width() } else { 0.0 };
+                let btn_h = if mobile { mobile::TOUCH_HEIGHT } else { 0.0 };
+                if ui
+                    .add(egui::Button::new("Back up workspace…").min_size(vec2(btn_w, btn_h)))
+                    .clicked()
+                {
+                    intents.push(Intent::Action(Action::Backup));
+                }
+                if mobile {
+                    ui.add_space(6.0);
+                }
+                if ui
+                    .add_enabled(
+                        !self.assistant.is_running(),
+                        egui::Button::new("Restore a workspace backup…")
+                            .min_size(vec2(btn_w, btn_h)),
+                    )
+                    .clicked()
+                {
+                    self.restore_confirm = true;
+                }
+                if self.restore_confirm {
+                    ui.label("Restoring replaces the workspace with the selected backup. Noteon saves a recovery copy first.");
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button("Choose backup file…").clicked() {
+                            self.restore_confirm = false;
+                            intents.push(Intent::Action(Action::RestoreBackup));
+                        }
+                        if ui.button("Cancel").clicked() {
+                            self.restore_confirm = false;
+                        }
+                    });
+                }
+                if mobile {
+                    ui.add_space(6.0);
+                }
+                if ui
+                    .add(egui::Button::new(text::IMPORT_MARKDOWN).min_size(vec2(btn_w, btn_h)))
+                    .clicked()
+                {
+                    intents.push(Intent::Action(Action::Import));
+                }
+            });
+            ui.add_space(8.0);
+            small_label(
+                ui,
+                "Backups contain the workspace database. Keep imported attachments with the workspace data.",
+                palette.muted,
+            );
+            ui.separator();
+            let editor = self.selected.and_then(|id| self.editors.get(&id));
+            let rendered_blocks = editor.map_or(0, |editor| editor.rendered_blocks);
+            let cached_blocks = editor.map_or(0, |editor| editor.cache.blocks.len());
+            small_label(
+                ui,
+                &format!(
+                    "Visible blocks: {rendered_blocks}   ·   Cached blocks: {cached_blocks}   ·   Cache limit: {} blocks",
+                    config::BLOCK_BATCH_SIZE * config::CACHED_BATCHES
+                ),
+                palette.muted,
+            );
+        }
+        intents
+    }
+
+    fn show_mobile_help(&self, ui: &mut egui::Ui, palette: Palette) {
+        egui::ScrollArea::vertical()
+            .id_salt("mobile-help-scroll")
+            .drag_to_scroll(true)
+            .show(ui, |ui| {
+                ui.add_space(6.0);
+                for (title, body) in [
+                    (
+                        "Pages & Navigation",
+                        "Use the bottom bar to switch between Pages, the active Page, Search, AI Assistant, and Local Sync. Tap the arrow next to a page to expand subpages, or tap … to move, duplicate, or trash a page.",
+                    ),
+                    (
+                        "Tables, Boards & Galleries",
+                        "Tap any row, card, or ↗ button to open a record page immediately. Use the top toolbar pills to switch views, filter, sort, or add properties. On Boards, use the group tabs at the top and tap … on a card to move it.",
+                    ),
+                    (
+                        "Editing & Formatting",
+                        "While typing, the bar above your keyboard lets you add blocks, switch block type (/), toggle Bold/Italic/Underline/Strikethrough, undo/redo, or dismiss the keyboard. Tap ⠿ beside any block for block actions.",
+                    ),
+                    (
+                        "Slash Commands",
+                        "Type /h1, /h2, /h3, /todo, /bullet, /number, /quote, /callout, /code, or /divider in an empty block.",
+                    ),
+                    (
+                        "Local Network Sync",
+                        "Pair your phone with desktop Noteon by scanning the QR code in Sync on the same Wi-Fi network.",
+                    ),
+                ] {
+                    egui::Frame::new()
+                        .fill(palette.sidebar)
+                        .corner_radius(12)
+                        .inner_margin(egui::Margin::same(14))
+                        .stroke(Stroke::new(1.0_f32, palette.border))
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.label(RichText::new(title).strong().size(15.0));
+                            ui.add_space(4.0);
+                            ui.label(RichText::new(body).color(palette.muted));
+                        });
+                    ui.add_space(8.0);
+                }
+            });
     }
 
     fn show_help(&mut self, context: &egui::Context, palette: Palette) {
@@ -1075,14 +1870,14 @@ impl NoteonApp {
         let mut open_full_page = false;
 
         let screen = context.screen_rect();
-        let mobile = cfg!(target_os = "android");
+        let mobile = mobile::is_mobile(context);
         let dialog_width = if mobile {
-            (screen.width() - 32.0).max(170.0)
+            screen.width()
         } else {
             (screen.width() * 0.72).clamp(580.0, 960.0)
         };
         let dialog_height = if mobile {
-            (screen.height() - 38.0).max(145.0)
+            screen.height()
         } else {
             (screen.height() * 0.85).clamp(420.0, 880.0)
         };
@@ -1104,43 +1899,75 @@ impl NoteonApp {
             intents.push(Intent::LoadDatabase(database_id));
         }
 
-        let frame = egui::Frame::window(&context.style());
+        let frame = if mobile {
+            egui::Frame::new()
+                .fill(palette.background)
+                .inner_margin(egui::Margin::symmetric(8, 6))
+        } else {
+            egui::Frame::window(&context.style())
+        };
 
         let modal = egui::Modal::new(egui::Id::new("noteon-page-dialog"))
-            .backdrop_color(Color32::from_black_alpha(150))
+            .backdrop_color(Color32::from_black_alpha(if mobile { 220 } else { 150 }))
             .frame(frame)
             .show(context, |ui| {
-                ui.set_min_width(dialog_width);
-                ui.set_max_width(dialog_width);
-                ui.set_min_height(dialog_height);
-                ui.set_max_height(dialog_height);
+                if mobile {
+                    ui.set_min_width((dialog_width - 16.0).max(160.0));
+                    ui.set_max_width((dialog_width - 16.0).max(160.0));
+                    ui.set_min_height((dialog_height - 12.0).max(160.0));
+                    ui.set_max_height((dialog_height - 12.0).max(160.0));
+                } else {
+                    ui.set_min_width(dialog_width);
+                    ui.set_max_width(dialog_width);
+                    ui.set_min_height(dialog_height);
+                    ui.set_max_height(dialog_height);
+                }
 
                 ui.horizontal(|ui| {
-                    let full_page_btn = egui::Button::new(
-                        RichText::new("↗  Tam sayfa olarak aç")
-                            .font(egui::FontId::proportional(12.5))
-                            .color(palette.muted),
-                    )
-                    .frame(false);
-                    if ui
-                        .add(full_page_btn)
-                        .on_hover_text("Bu sayfayı tam sekmede aç")
-                        .clicked()
-                    {
-                        open_full_page = true;
-                    }
-
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let close_btn = egui::Button::new(
-                            RichText::new("✕")
-                                .font(egui::FontId::proportional(14.0))
+                    if mobile {
+                        if mobile::touch_icon_button(ui, "←", palette.text).clicked() {
+                            close_dialog = true;
+                        }
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("↗  Tam sayfa")
+                                        .font(egui::FontId::proportional(13.5))
+                                        .color(palette.accent),
+                                )
+                                .min_size(vec2(0.0, 38.0)),
+                            )
+                            .clicked()
+                        {
+                            open_full_page = true;
+                        }
+                    } else {
+                        let full_page_btn = egui::Button::new(
+                            RichText::new("↗  Tam sayfa olarak aç")
+                                .font(egui::FontId::proportional(12.5))
                                 .color(palette.muted),
                         )
                         .frame(false);
-                        if ui.add(close_btn).on_hover_text("Kapat (Esc)").clicked() {
-                            close_dialog = true;
+                        if ui
+                            .add(full_page_btn)
+                            .on_hover_text("Bu sayfayı tam sekmede aç")
+                            .clicked()
+                        {
+                            open_full_page = true;
                         }
-                    });
+
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let close_btn = egui::Button::new(
+                                RichText::new("✕")
+                                    .font(egui::FontId::proportional(14.0))
+                                    .color(palette.muted),
+                            )
+                            .frame(false);
+                            if ui.add(close_btn).on_hover_text("Kapat (Esc)").clicked() {
+                                close_dialog = true;
+                            }
+                        });
+                    }
                 });
                 ui.add_space(4.0);
                 ui.separator();
@@ -1179,8 +2006,11 @@ impl NoteonApp {
 
         if open_full_page {
             self.page_dialog = None;
+            self.set_mobile_screen(MobileScreen::Document);
             self.open_page(dialog_page_id, None, true);
-            if let Some(editor) = self.editors.get_mut(&dialog_page_id) {
+            if let Some(editor) = self.editors.get_mut(&dialog_page_id)
+                && !mobile
+            {
                 editor.title_focus = true;
             }
         } else if close_dialog || modal.should_close() {
@@ -1200,7 +2030,7 @@ fn show_color_row(
     intents: &mut Vec<Intent>,
     palette: Palette,
 ) {
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         let mut color = current_color;
         let is_custom = custom_val.is_some();
         if ui.color_edit_button_srgba(&mut color).changed() {
@@ -1210,25 +2040,23 @@ fn show_color_row(
             });
         }
         ui.label(label);
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if is_custom {
-                if ui
-                    .small_button("↺")
-                    .on_hover_text("Varsayılana döndür")
-                    .clicked()
-                {
-                    intents.push(Intent::SetCustomThemeColor { key, value: None });
-                }
-                ui.label(
-                    RichText::new(Palette::to_setting(current_color))
-                        .monospace()
-                        .small()
-                        .color(palette.accent),
-                );
-            } else {
-                ui.label(RichText::new("Varsayılan").small().color(palette.muted));
+        if is_custom {
+            ui.label(
+                RichText::new(Palette::to_setting(current_color))
+                    .monospace()
+                    .small()
+                    .color(palette.accent),
+            );
+            if ui
+                .small_button("↺")
+                .on_hover_text("Varsayılana döndür")
+                .clicked()
+            {
+                intents.push(Intent::SetCustomThemeColor { key, value: None });
             }
-        });
+        } else {
+            ui.label(RichText::new("Varsayılan").small().color(palette.muted));
+        }
     });
 }
 
@@ -1274,24 +2102,20 @@ fn show_theme_section<F>(
         .stroke(Stroke::new(border_width, border_color));
 
     let frame_resp = frame.show(ui, |ui| {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.vertical(|ui| {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(title).strong().size(14.0));
-                });
+                ui.label(RichText::new(title).strong().size(14.0));
                 if !subtitle.is_empty() {
                     ui.label(RichText::new(subtitle).small().color(palette.muted));
                 }
             });
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui
-                    .small_button("↺ Bölümü Sıfırla")
-                    .on_hover_text("Bu bölümün renklerini varsayılana döndür")
-                    .clicked()
-                {
-                    intents.push(Intent::ResetCustomThemeSection(section));
-                }
-            });
+            if ui
+                .small_button("↺ Bölümü Sıfırla")
+                .on_hover_text("Bu bölümün renklerini varsayılana döndür")
+                .clicked()
+            {
+                intents.push(Intent::ResetCustomThemeSection(section));
+            }
         });
         ui.add_space(4.0);
         ui.separator();
@@ -1524,6 +2348,30 @@ impl TabViewer for PageTabViewer<'_> {
             }
         }
         *self.selected = Some(page_id);
+        self.render_page(ui, page_id, target_instance);
+    }
+
+    fn closeable(&mut self, _page: &mut Self::Tab) -> bool {
+        true
+    }
+
+    fn on_close(&mut self, page: &mut Self::Tab) -> bool {
+        self.intents.push(Intent::ClosePageTab(page.page_id));
+        true
+    }
+
+    fn scroll_bars(&self, _page: &Self::Tab) -> [bool; 2] {
+        [false, false]
+    }
+}
+
+impl PageTabViewer<'_> {
+    fn render_page(
+        &mut self,
+        ui: &mut egui::Ui,
+        page_id: crate::domain::model::PageId,
+        target_instance: u64,
+    ) {
         self.visible_pages.insert(page_id);
         self.editor_lru.retain(|candidate| *candidate != page_id);
         self.editor_lru.push_back(page_id);
@@ -1623,19 +2471,6 @@ impl TabViewer for PageTabViewer<'_> {
         } else {
             self.intents.push(Intent::Open(page_id, None));
         }
-    }
-
-    fn closeable(&mut self, _page: &mut Self::Tab) -> bool {
-        true
-    }
-
-    fn on_close(&mut self, page: &mut Self::Tab) -> bool {
-        self.intents.push(Intent::ClosePageTab(page.page_id));
-        true
-    }
-
-    fn scroll_bars(&self, _page: &Self::Tab) -> [bool; 2] {
-        [false, false]
     }
 }
 

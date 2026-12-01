@@ -25,7 +25,18 @@ pub(super) fn show_menu(
         block_widget_id("row", block.id, widget_scope),
         Sense::hover(),
     );
-    let handle_rect = Rect::from_min_size(rect.min, vec2(HANDLE_WIDTH - 3.0, 27.0));
+    let mobile = crate::ui::mobile::is_mobile(ui.ctx());
+    let handle_rect = Rect::from_min_size(
+        rect.min,
+        vec2(
+            if mobile {
+                HANDLE_WIDTH
+            } else {
+                HANDLE_WIDTH - 3.0
+            },
+            if mobile { 36.0 } else { 27.0 },
+        ),
+    );
     let popup_id = block_widget_id("block-menu", block.id, widget_scope);
     let popup_open = ui.memory(|memory| memory.is_popup_open(popup_id));
     let handle_hit = handle_rect.expand2(vec2(8.0, 4.0));
@@ -35,7 +46,7 @@ pub(super) fn show_menu(
         palette.accent
     } else if handle_hovered {
         palette.text
-    } else if row_hovered || popup_open || cfg!(target_os = "android") {
+    } else if row_hovered || popup_open || mobile {
         palette.muted
     } else {
         egui::Color32::TRANSPARENT
@@ -46,7 +57,11 @@ pub(super) fn show_menu(
         handle_rect,
         egui::Button::new(RichText::new("⠿").color(handle_color))
             .frame(false)
-            .sense(Sense::click_and_drag()),
+            .sense(if mobile {
+                Sense::click()
+            } else {
+                Sense::click_and_drag()
+            }),
     );
     let handle = handle
         .on_hover_text("Block menu · Drag to move · Hold Shift to drop above or below all columns");

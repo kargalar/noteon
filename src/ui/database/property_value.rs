@@ -51,105 +51,131 @@ pub(super) fn property_editor(
                 (bg, text, egui::Stroke::new(1.0_f32, border))
             };
             let display_text = if value.is_empty() { "—" } else { &value };
+            let mobile = crate::ui::mobile::is_mobile(ui.ctx());
             ui.scope(|ui| {
-                ui.spacing_mut().button_padding = egui::vec2(6.0, 2.0);
+                ui.spacing_mut().button_padding = if mobile {
+                    egui::vec2(10.0, 6.0)
+                } else {
+                    egui::vec2(6.0, 2.0)
+                };
                 ui.style_mut().visuals.widgets.inactive.weak_bg_fill = pill_fill;
                 ui.style_mut().visuals.widgets.inactive.bg_fill = pill_fill;
                 ui.style_mut().visuals.widgets.inactive.bg_stroke = pill_stroke;
                 ui.persistent_menu_button(
                     RichText::new(display_text)
-                        .font(FontId::proportional(12.0))
+                        .font(FontId::proportional(if mobile { 13.5 } else { 12.0 }))
                         .color(text_color),
                     |ui| {
-                        ui.set_min_width(190.0);
+                        let min_w = if mobile {
+                            (ui.ctx().screen_rect().width() - 48.0).clamp(190.0, 280.0)
+                        } else {
+                            190.0
+                        };
+                        ui.set_min_width(min_w);
                         if ui.selectable_label(value.is_empty(), "None").clicked()
                             && !value.is_empty()
                         {
                             intents.push(action(String::new()));
                             ui.close_menu();
                         }
-                        for (opt_idx, option) in property.options.iter().enumerate() {
-                            ui.push_id(
-                                (
-                                    "cell-sel-opt",
-                                    row.page.id,
-                                    property.id,
-                                    opt_idx,
-                                    &option.name,
-                                ),
-                                |ui| {
-                                    let opt_color = resolve_option_color(option.color.as_deref());
-                                    let dot_color = option_base_color(
-                                        palette,
-                                        &property.kind,
-                                        &option.name,
-                                        opt_color,
-                                    );
-                                    ui.horizontal(|ui| {
-                                        ui.persistent_menu_button(
-                                            RichText::new("●")
-                                                .font(FontId::proportional(13.0))
-                                                .color(dot_color),
-                                            |ui| {
-                                                show_color_palette_grid(
-                                                    ui,
-                                                    palette,
-                                                    opt_color,
-                                                    |new_color| {
-                                                        let mut opts = property.options.clone();
-                                                        if let Some(target) = opts
-                                                            .iter_mut()
-                                                            .find(|o| o.name == option.name)
-                                                        {
-                                                            target.color = new_color;
-                                                            intents.push(Intent::Action(
-                                                        Action::SetDatabasePropertyOptions {
-                                                            property: property.id,
-                                                            options: opts,
-                                                        },
-                                                    ));
-                                                        }
+                        egui::ScrollArea::vertical()
+                            .max_height(220.0)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                for (opt_idx, option) in property.options.iter().enumerate() {
+                                    ui.push_id(
+                                        (
+                                            "cell-sel-opt",
+                                            row.page.id,
+                                            property.id,
+                                            opt_idx,
+                                            &option.name,
+                                        ),
+                                        |ui| {
+                                            let opt_color =
+                                                resolve_option_color(option.color.as_deref());
+                                            let dot_color = option_base_color(
+                                                palette,
+                                                &property.kind,
+                                                &option.name,
+                                                opt_color,
+                                            );
+                                            ui.horizontal(|ui| {
+                                                ui.persistent_menu_button(
+                                                    RichText::new("●")
+                                                        .font(FontId::proportional(13.0))
+                                                        .color(dot_color),
+                                                    |ui| {
+                                                        show_color_palette_grid(
+                                                            ui,
+                                                            palette,
+                                                            opt_color,
+                                                            |new_color| {
+                                                                let mut opts =
+                                                                    property.options.clone();
+                                                                if let Some(target) = opts
+                                                                    .iter_mut()
+                                                                    .find(|o| o.name == option.name)
+                                                                {
+                                                                    target.color = new_color;
+                                                                    intents.push(Intent::Action(
+                                                                        Action::SetDatabasePropertyOptions {
+                                                                            property: property.id,
+                                                                            options: opts,
+                                                                        },
+                                                                    ));
+                                                                }
+                                                            },
+                                                        );
                                                     },
-                                                );
-                                            },
-                                        )
-                                        .response
-                                        .on_hover_text("Change color");
+                                                )
+                                                .response
+                                                .on_hover_text("Change color");
 
-                                        if ui
-                                            .selectable_label(value == option.name, &option.name)
-                                            .clicked()
-                                            && value != option.name
-                                        {
-                                            intents.push(action(option.name.clone()));
-                                            ui.close_menu();
-                                        }
-
-                                        ui.with_layout(
-                                            egui::Layout::right_to_left(egui::Align::Center),
-                                            |ui| {
                                                 if ui
-                                                    .small_button(
-                                                        RichText::new("✕")
-                                                            .size(10.5)
-                                                            .color(palette.muted),
+                                                    .selectable_label(
+                                                        value == option.name,
+                                                        &option.name,
                                                     )
-                                                    .on_hover_text("Delete option from property")
                                                     .clicked()
+                                                    && value != option.name
                                                 {
-                                                    intents.push(Intent::Action(
-                                                        Action::RemoveDatabasePropertyOption {
-                                                            property: property.id,
-                                                            option: option.name.clone(),
-                                                        },
-                                                    ));
+                                                    intents.push(action(option.name.clone()));
+                                                    ui.close_menu();
                                                 }
-                                            },
-                                        );
-                                    });
-                                },
-                            );
-                        }
+
+                                                if !mobile {
+                                                    ui.with_layout(
+                                                        egui::Layout::right_to_left(
+                                                            egui::Align::Center,
+                                                        ),
+                                                        |ui| {
+                                                            if ui
+                                                                .small_button(
+                                                                    RichText::new("✕")
+                                                                        .size(10.5)
+                                                                        .color(palette.muted),
+                                                                )
+                                                                .on_hover_text(
+                                                                    "Delete option from property",
+                                                                )
+                                                                .clicked()
+                                                            {
+                                                                intents.push(Intent::Action(
+                                                                    Action::RemoveDatabasePropertyOption {
+                                                                        property: property.id,
+                                                                        option: option.name.clone(),
+                                                                    },
+                                                                ));
+                                                            }
+                                                        },
+                                                    );
+                                                }
+                                            });
+                                        },
+                                    );
+                                }
+                            });
                         ui.separator();
                         let quick_opt_id =
                             egui::Id::new(("cell-new-opt", row.page.id, property.id));
@@ -243,17 +269,27 @@ pub(super) fn property_editor(
                     egui::Stroke::NONE,
                 )
             };
+            let mobile = crate::ui::mobile::is_mobile(ui.ctx());
             ui.scope(|ui| {
-                ui.spacing_mut().button_padding = egui::vec2(6.0, 2.0);
+                ui.spacing_mut().button_padding = if mobile {
+                    egui::vec2(10.0, 6.0)
+                } else {
+                    egui::vec2(6.0, 2.0)
+                };
                 ui.style_mut().visuals.widgets.inactive.weak_bg_fill = pill_fill;
                 ui.style_mut().visuals.widgets.inactive.bg_fill = pill_fill;
                 ui.style_mut().visuals.widgets.inactive.bg_stroke = pill_stroke;
                 ui.persistent_menu_button(
                     RichText::new(selected_label)
-                        .font(FontId::proportional(12.0))
+                        .font(FontId::proportional(if mobile { 13.5 } else { 12.0 }))
                         .color(text_color),
                     |ui| {
-                        ui.set_min_width(195.0);
+                        let min_w = if mobile {
+                            (ui.ctx().screen_rect().width() - 48.0).clamp(195.0, 280.0)
+                        } else {
+                            195.0
+                        };
+                        ui.set_min_width(min_w);
                         if property.options.is_empty() {
                             ui.label(
                                 RichText::new("No options yet.")
@@ -262,90 +298,104 @@ pub(super) fn property_editor(
                                     .color(palette.muted),
                             );
                         }
-                        for (opt_idx, option) in property.options.iter().enumerate() {
-                            ui.push_id(
-                                (
-                                    "cell-multi-opt",
-                                    row.page.id,
-                                    property.id,
-                                    opt_idx,
-                                    &option.name,
-                                ),
-                                |ui| {
-                                    let mut enabled = selected.contains(&option.name);
-                                    let opt_color = resolve_option_color(option.color.as_deref());
-                                    let dot_color = option_base_color(
-                                        palette,
-                                        "multi-select",
-                                        &option.name,
-                                        opt_color,
-                                    );
-                                    ui.horizontal(|ui| {
-                                        ui.persistent_menu_button(
-                                            RichText::new("●")
-                                                .font(FontId::proportional(13.0))
-                                                .color(dot_color),
-                                            |ui| {
-                                                show_color_palette_grid(
-                                                    ui,
-                                                    palette,
-                                                    opt_color,
-                                                    |new_color| {
-                                                        let mut opts = property.options.clone();
-                                                        if let Some(target) = opts
-                                                            .iter_mut()
-                                                            .find(|o| o.name == option.name)
-                                                        {
-                                                            target.color = new_color;
-                                                            intents.push(Intent::Action(
-                                                        Action::SetDatabasePropertyOptions {
-                                                            property: property.id,
-                                                            options: opts,
-                                                        },
-                                                    ));
-                                                        }
+                        egui::ScrollArea::vertical()
+                            .max_height(220.0)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                for (opt_idx, option) in property.options.iter().enumerate() {
+                                    ui.push_id(
+                                        (
+                                            "cell-multi-opt",
+                                            row.page.id,
+                                            property.id,
+                                            opt_idx,
+                                            &option.name,
+                                        ),
+                                        |ui| {
+                                            let mut enabled = selected.contains(&option.name);
+                                            let opt_color =
+                                                resolve_option_color(option.color.as_deref());
+                                            let dot_color = option_base_color(
+                                                palette,
+                                                "multi-select",
+                                                &option.name,
+                                                opt_color,
+                                            );
+                                            ui.horizontal(|ui| {
+                                                ui.persistent_menu_button(
+                                                    RichText::new("●")
+                                                        .font(FontId::proportional(13.0))
+                                                        .color(dot_color),
+                                                    |ui| {
+                                                        show_color_palette_grid(
+                                                            ui,
+                                                            palette,
+                                                            opt_color,
+                                                            |new_color| {
+                                                                let mut opts =
+                                                                    property.options.clone();
+                                                                if let Some(target) = opts
+                                                                    .iter_mut()
+                                                                    .find(|o| o.name == option.name)
+                                                                {
+                                                                    target.color = new_color;
+                                                                    intents.push(Intent::Action(
+                                                                        Action::SetDatabasePropertyOptions {
+                                                                            property: property.id,
+                                                                            options: opts,
+                                                                        },
+                                                                    ));
+                                                                }
+                                                            },
+                                                        );
                                                     },
-                                                );
-                                            },
-                                        )
-                                        .response
-                                        .on_hover_text("Change color");
+                                                )
+                                                .response
+                                                .on_hover_text("Change color");
 
-                                        if ui.checkbox(&mut enabled, &option.name).changed() {
-                                            let mut next = selected.clone();
-                                            if enabled && !next.contains(&option.name) {
-                                                next.push(option.name.clone());
-                                            } else if !enabled {
-                                                next.retain(|item| item != &option.name);
-                                            }
-                                            intents.push(action(next.join("|")));
-                                        }
-
-                                        ui.with_layout(
-                                            egui::Layout::right_to_left(egui::Align::Center),
-                                            |ui| {
-                                                if ui
-                                                    .small_button(
-                                                        RichText::new("✕")
-                                                            .size(10.5)
-                                                            .color(palette.muted),
-                                                    )
-                                                    .on_hover_text("Delete option from property")
-                                                    .clicked()
+                                                if ui.checkbox(&mut enabled, &option.name).changed()
                                                 {
-                                                    intents.push(Intent::Action(
-                                                        Action::RemoveDatabasePropertyOption {
-                                                            property: property.id,
-                                                            option: option.name.clone(),
-                                                        },
-                                                    ));
+                                                    let mut next = selected.clone();
+                                                    if enabled && !next.contains(&option.name) {
+                                                        next.push(option.name.clone());
+                                                    } else if !enabled {
+                                                        next.retain(|item| item != &option.name);
+                                                    }
+                                                    intents.push(action(next.join("|")));
                                                 }
-                                            },
-                                        );
-                                    });
-                                },
-                            );
-                        }
+
+                                                if !mobile {
+                                                    ui.with_layout(
+                                                        egui::Layout::right_to_left(
+                                                            egui::Align::Center,
+                                                        ),
+                                                        |ui| {
+                                                            if ui
+                                                                .small_button(
+                                                                    RichText::new("✕")
+                                                                        .size(10.5)
+                                                                        .color(palette.muted),
+                                                                )
+                                                                .on_hover_text(
+                                                                    "Delete option from property",
+                                                                )
+                                                                .clicked()
+                                                            {
+                                                                intents.push(Intent::Action(
+                                                                    Action::RemoveDatabasePropertyOption {
+                                                                        property: property.id,
+                                                                        option: option.name.clone(),
+                                                                    },
+                                                                ));
+                                                            }
+                                                        },
+                                                    );
+                                                }
+                                            });
+                                        },
+                                    );
+                                }
+                            });
                         ui.separator();
                         let quick_opt_id =
                             egui::Id::new(("cell-multi-new-opt", row.page.id, property.id));
@@ -500,22 +550,32 @@ pub(super) fn property_editor(
                     .margin(egui::Margin::ZERO)
                     .hint_text(hint_text),
             );
-            let number_submitted = property.kind == "number"
-                && (text.has_focus() || text.lost_focus())
+            let mobile = crate::ui::mobile::is_mobile(ui.ctx());
+            let enter_pressed = (text.has_focus() || text.lost_focus())
                 && ui.input(|input| input.key_pressed(egui::Key::Enter));
+            let number_submitted =
+                property.kind == "number" && (enter_pressed || text.lost_focus());
             if number_submitted && !edited.trim().is_empty() {
                 let Some(result) = crate::domain::number_expression::evaluate(edited) else {
-                    text.request_focus();
+                    if enter_pressed {
+                        text.request_focus();
+                    }
                     return text;
                 };
                 *edited = result;
                 ui.ctx().request_repaint();
             }
             if has_url_action
-                && ui
-                    .small_button(RichText::new("↗").color(palette.accent))
-                    .on_hover_text("Open URL")
-                    .clicked()
+                && (if mobile {
+                    ui.add_sized(
+                        [36.0, 36.0],
+                        egui::Button::new(RichText::new("↗").size(15.0).color(palette.accent)),
+                    )
+                } else {
+                    ui.small_button(RichText::new("↗").color(palette.accent))
+                        .on_hover_text("Open URL")
+                })
+                .clicked()
             {
                 let target_url = edited.trim();
                 let full_url =

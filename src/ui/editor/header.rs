@@ -52,193 +52,228 @@ pub(super) fn show(
     let mut intents = Vec::new();
     let page = &mut document.page;
     let mut page_changed = false;
-    egui::Frame::new()
-        .fill(palette.sidebar)
-        .corner_radius(10)
-        .inner_margin(egui::Margin::symmetric(8, 3))
-        .show(ui, |ui| {
-            breadcrumb(
-                ui,
-                page,
-                palette,
-                breadcrumbs,
-                &mut intents,
-                &mut page_changed,
-                history,
-            );
-        });
-    let width = ui.available_width();
-    let has_cover = page.cover != 0 || page.cover_image.is_some();
-    let cover_height = if has_cover { 180.0 } else { 24.0 };
-    ui.add_space(8.0);
-    let (cover_rect, mut cover_response) =
-        ui.allocate_exact_size(vec2(width, cover_height), Sense::click_and_drag());
-    if let Some(path) = page.cover_image.as_deref() {
-        ui.painter().rect_filled(cover_rect, 6.0, palette.code);
-        let image_size = super::media::paint_cover(
-            ui,
-            std::path::Path::new(path),
-            cover_rect,
-            egui::vec2(page.cover_x, page.cover_y),
-        );
-        if let Some(image_size) = image_size {
-            if cover_response.drag_started() {
-                ui.ctx().data_mut(|data| {
-                    data.insert_temp(
-                        egui::Id::new(("cover-focus", page.id)),
-                        [page.cover_x, page.cover_y],
-                    );
-                });
+    let mobile = crate::ui::mobile::is_mobile(ui.ctx());
+    if mobile {
+        if let Some(parent) = breadcrumbs.last() {
+            let label = if parent.icon.is_empty() {
+                format!("‹  {}", parent.title)
+            } else {
+                format!("‹  {} {}", parent.icon, parent.title)
+            };
+            if ui
+                .add(
+                    egui::Button::new(RichText::new(label).size(13.0).color(palette.muted))
+                        .corner_radius(8)
+                        .min_size(vec2(0.0, 34.0)),
+                )
+                .clicked()
+            {
+                intents.push(Intent::Open(parent.id, None));
             }
-            if cover_response.dragged() {
-                let initial = ui.ctx().data(|data| {
-                    data.get_temp::<[f32; 2]>(egui::Id::new(("cover-focus", page.id)))
-                });
-                if let Some(initial) = initial {
-                    let view_ratio = cover_rect.width() / cover_rect.height().max(1.0);
-                    let image_ratio = image_size.x / image_size.y.max(1.0);
-                    let crop_x = if image_ratio > view_ratio {
-                        view_ratio / image_ratio
-                    } else {
-                        1.0
-                    };
-                    let crop_y = if image_ratio > view_ratio {
-                        1.0
-                    } else {
-                        image_ratio / view_ratio
-                    };
-                    let delta = cover_response.drag_delta();
-                    let next_x = (initial[0] - delta.x / cover_rect.width().max(1.0) * crop_x)
-                        .clamp(0.0, 1.0);
-                    let next_y = (initial[1] - delta.y / cover_rect.height().max(1.0) * crop_y)
-                        .clamp(0.0, 1.0);
-                    page_changed |= (page.cover_x - next_x).abs() > f32::EPSILON
-                        || (page.cover_y - next_y).abs() > f32::EPSILON;
-                    page.cover_x = next_x;
-                    page.cover_y = next_y;
-                }
-            }
-        } else {
-            cover(ui, cover_rect, palette.cover(page.cover.max(1)));
-        }
-    } else if page.cover != 0 {
-        cover(ui, cover_rect, palette.cover(page.cover));
-    }
-
-    if !has_cover {
-        if cover_response.hovered() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-            ui.painter().rect_stroke(
-                cover_rect.shrink(2.0),
-                9.0,
-                egui::Stroke::new(1.0_f32, palette.border.linear_multiply(0.5)),
-                egui::StrokeKind::Inside,
-            );
-            ui.painter().text(
-                cover_rect.center(),
-                egui::Align2::CENTER_CENTER,
-                "+  Kapak ekle",
-                egui::FontId::proportional(12.0),
-                palette.muted,
-            );
-        }
-        cover_response = cover_response.on_hover_text("Kapak görseli seçmek için tıklayın");
-        if cover_response.clicked() {
-            intents.push(Intent::Action(Action::ChooseCoverImage(page.id)));
+            ui.add_space(4.0);
         }
     } else {
-        if cover_response.hovered() && !cover_response.dragged() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-            cover_response = cover_response.on_hover_text(
-                "Kapağı değiştirmek, hizalamak veya silmek için tıklayın.\nGörseli sürükleyerek de hizalayabilirsiniz.",
+        egui::Frame::new()
+            .fill(palette.sidebar)
+            .corner_radius(10)
+            .inner_margin(egui::Margin::symmetric(8, 3))
+            .show(ui, |ui| {
+                breadcrumb(
+                    ui,
+                    page,
+                    palette,
+                    breadcrumbs,
+                    &mut intents,
+                    &mut page_changed,
+                    history,
+                );
+            });
+    }
+    let width = ui.available_width();
+    let has_cover = page.cover != 0 || page.cover_image.is_some();
+    if has_cover || !mobile {
+        let cover_height = if has_cover {
+            if mobile { 130.0 } else { 180.0 }
+        } else {
+            24.0
+        };
+        ui.add_space(if mobile { 4.0 } else { 8.0 });
+        let (cover_rect, mut cover_response) =
+            ui.allocate_exact_size(vec2(width, cover_height), Sense::click_and_drag());
+        if let Some(path) = page.cover_image.as_deref() {
+            ui.painter().rect_filled(cover_rect, 6.0, palette.code);
+            let image_size = super::media::paint_cover(
+                ui,
+                std::path::Path::new(path),
+                cover_rect,
+                egui::vec2(page.cover_x, page.cover_y),
             );
-        }
-        if cover_response.clicked() {
-            ui.memory_mut(|mem| mem.toggle_popup(cover_response.id.with("__context_menu")));
-        }
-        cover_response.persistent_context_menu(|ui| {
-            ui.set_min_width(200.0);
-
-            ui.label(
-                RichText::new("DEĞİŞTİR")
-                    .font(FontId::proportional(10.5))
-                    .strong()
-                    .color(palette.muted),
-            );
-            ui.add_space(2.0);
-            if ui.button("🖼  Görsel seç…").clicked() {
-                intents.push(Intent::Action(Action::ChooseCoverImage(page.id)));
-                ui.close_menu();
-            }
-            ui.persistent_menu_button("🎨  Renk Seç", |ui| {
-                for (style, label) in [(1, "Sage"), (2, "Sand"), (3, "Sky"), (4, "Rose")] {
-                    if ui
-                        .selectable_label(page.cover == style && page.cover_image.is_none(), label)
-                        .clicked()
-                    {
-                        page.cover = style;
-                        page.cover_image = None;
-                        page_changed = true;
-                        ui.close_menu();
+            if let Some(image_size) = image_size {
+                if cover_response.drag_started() {
+                    ui.ctx().data_mut(|data| {
+                        data.insert_temp(
+                            egui::Id::new(("cover-focus", page.id)),
+                            [page.cover_x, page.cover_y],
+                        );
+                    });
+                }
+                if cover_response.dragged() {
+                    let initial = ui.ctx().data(|data| {
+                        data.get_temp::<[f32; 2]>(egui::Id::new(("cover-focus", page.id)))
+                    });
+                    if let Some(initial) = initial {
+                        let view_ratio = cover_rect.width() / cover_rect.height().max(1.0);
+                        let image_ratio = image_size.x / image_size.y.max(1.0);
+                        let crop_x = if image_ratio > view_ratio {
+                            view_ratio / image_ratio
+                        } else {
+                            1.0
+                        };
+                        let crop_y = if image_ratio > view_ratio {
+                            1.0
+                        } else {
+                            image_ratio / view_ratio
+                        };
+                        let delta = cover_response.drag_delta();
+                        let next_x = (initial[0] - delta.x / cover_rect.width().max(1.0) * crop_x)
+                            .clamp(0.0, 1.0);
+                        let next_y = (initial[1] - delta.y / cover_rect.height().max(1.0) * crop_y)
+                            .clamp(0.0, 1.0);
+                        page_changed |= (page.cover_x - next_x).abs() > f32::EPSILON
+                            || (page.cover_y - next_y).abs() > f32::EPSILON;
+                        page.cover_x = next_x;
+                        page.cover_y = next_y;
                     }
                 }
-            });
+            } else {
+                cover(ui, cover_rect, palette.cover(page.cover.max(1)));
+            }
+        } else if page.cover != 0 {
+            cover(ui, cover_rect, palette.cover(page.cover));
+        }
 
-            if page.cover_image.is_some() {
-                ui.separator();
+        if !has_cover {
+            if cover_response.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                ui.painter().rect_stroke(
+                    cover_rect.shrink(2.0),
+                    9.0,
+                    egui::Stroke::new(1.0_f32, palette.border.linear_multiply(0.5)),
+                    egui::StrokeKind::Inside,
+                );
+                ui.painter().text(
+                    cover_rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    "+  Kapak ekle",
+                    egui::FontId::proportional(12.0),
+                    palette.muted,
+                );
+            }
+            cover_response = cover_response.on_hover_text("Kapak görseli seçmek için tıklayın");
+            if cover_response.clicked() {
+                intents.push(Intent::Action(Action::ChooseCoverImage(page.id)));
+            }
+        } else {
+            if cover_response.hovered() && !cover_response.dragged() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                cover_response = cover_response.on_hover_text(
+                    "Kapağı değiştirmek, hizalamak veya silmek için tıklayın.\nGörseli sürükleyerek de hizalayabilirsiniz.",
+                );
+            }
+            if cover_response.clicked() {
+                ui.memory_mut(|mem| mem.toggle_popup(cover_response.id.with("__context_menu")));
+            }
+            cover_response.persistent_context_menu(|ui| {
+                ui.set_min_width(200.0);
+
                 ui.label(
-                    RichText::new("HİZALA")
+                    RichText::new("DEĞİŞTİR")
                         .font(FontId::proportional(10.5))
                         .strong()
                         .color(palette.muted),
                 );
-                ui.label(
-                    RichText::new("Görseli sürükleyerek de hizalayabilirsiniz.")
-                        .small()
-                        .color(palette.muted),
-                );
                 ui.add_space(2.0);
-                ui.horizontal(|ui| {
-                    if ui.button("Üst").clicked() {
-                        page.cover_y = 0.0;
-                        page_changed = true;
-                        ui.close_menu();
-                    }
-                    if ui.button("Orta").clicked() {
-                        page.cover_y = 0.5;
-                        page_changed = true;
-                        ui.close_menu();
-                    }
-                    if ui.button("Alt").clicked() {
-                        page.cover_y = 1.0;
-                        page_changed = true;
-                        ui.close_menu();
-                    }
-                    if ui.button("⟲ Sıfırla").clicked() {
-                        page.cover_x = 0.5;
-                        page.cover_y = 0.5;
-                        page_changed = true;
-                        ui.close_menu();
+                if ui.button("🖼  Görsel seç…").clicked() {
+                    intents.push(Intent::Action(Action::ChooseCoverImage(page.id)));
+                    ui.close_menu();
+                }
+                ui.persistent_menu_button("🎨  Renk Seç", |ui| {
+                    for (style, label) in [(1, "Sage"), (2, "Sand"), (3, "Sky"), (4, "Rose")] {
+                        if ui
+                            .selectable_label(
+                                page.cover == style && page.cover_image.is_none(),
+                                label,
+                            )
+                            .clicked()
+                        {
+                            page.cover = style;
+                            page.cover_image = None;
+                            page_changed = true;
+                            ui.close_menu();
+                        }
                     }
                 });
-            }
 
-            ui.separator();
-            if ui
-                .button(RichText::new("🗑  Kapağı Kaldır").color(palette.danger))
-                .clicked()
-            {
-                page.cover = 0;
-                page.cover_image = None;
-                page_changed = true;
-                ui.close_menu();
-            }
-        });
+                if page.cover_image.is_some() {
+                    ui.separator();
+                    ui.label(
+                        RichText::new("HİZALA")
+                            .font(FontId::proportional(10.5))
+                            .strong()
+                            .color(palette.muted),
+                    );
+                    ui.label(
+                        RichText::new("Görseli sürükleyerek de hizalayabilirsiniz.")
+                            .small()
+                            .color(palette.muted),
+                    );
+                    ui.add_space(2.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Üst").clicked() {
+                            page.cover_y = 0.0;
+                            page_changed = true;
+                            ui.close_menu();
+                        }
+                        if ui.button("Orta").clicked() {
+                            page.cover_y = 0.5;
+                            page_changed = true;
+                            ui.close_menu();
+                        }
+                        if ui.button("Alt").clicked() {
+                            page.cover_y = 1.0;
+                            page_changed = true;
+                            ui.close_menu();
+                        }
+                        if ui.button("⟲ Sıfırla").clicked() {
+                            page.cover_x = 0.5;
+                            page.cover_y = 0.5;
+                            page_changed = true;
+                            ui.close_menu();
+                        }
+                    });
+                }
+
+                ui.separator();
+                if ui
+                    .button(RichText::new("🗑  Kapağı Kaldır").color(palette.danger))
+                    .clicked()
+                {
+                    page.cover = 0;
+                    page.cover_image = None;
+                    page_changed = true;
+                    ui.close_menu();
+                }
+            });
+        }
     }
     if has_cover {
-        ui.add_space(12.0);
+        ui.add_space(if mobile { 8.0 } else { 12.0 });
     }
-    let (document_width, inset) = if page.full_width {
+    let (document_width, inset) = if mobile {
+        let ins = 8.0;
+        let doc_w = (width - ins * 2.0).max(160.0);
+        (doc_w, ins)
+    } else if page.full_width {
         let doc_w = (width - 48.0).max(200.0);
         let ins = 24.0;
         (doc_w, ins)
@@ -247,7 +282,11 @@ pub(super) fn show(
         let ins = ((width - doc_w) / 2.0).max(12.0);
         (doc_w, ins)
     };
-    let props_max_width = (document_width - block::HANDLE_WIDTH).max(280.0);
+    let props_max_width = if mobile {
+        document_width
+    } else {
+        (document_width - block::HANDLE_WIDTH).max(280.0)
+    };
     page_changed |= title(
         ui,
         page,
@@ -274,12 +313,17 @@ pub(super) fn show(
         }
     });
 
+    let mobile = crate::ui::mobile::is_mobile(ui.ctx());
     crate::ui::page_properties::show(
         ui,
         crate::ui::page_properties::PagePropertyTarget {
             page: page.id,
             widget_scope,
-            indent: inset + block::HANDLE_WIDTH,
+            indent: if mobile {
+                inset
+            } else {
+                inset + block::HANDLE_WIDTH
+            },
             max_width: props_max_width,
         },
         page.created_at,
@@ -514,6 +558,8 @@ fn title(
 ) -> bool {
     let mut changed = false;
 
+    let mobile = crate::ui::mobile::is_mobile(ui.ctx());
+    let has_cover = page.cover != 0 || page.cover_image.is_some();
     let title_hover_id = egui::Id::new(("title-hover-area", page.id, widget_scope));
     let was_hovered = ui
         .ctx()
@@ -531,11 +577,45 @@ fn title(
     );
     let is_pointer_over = pointer_pos.is_some_and(|pos| title_zone.contains(pos));
     let show_add_button =
-        page.icon.is_empty() && (is_pointer_over || was_hovered || was_icon_menu_open);
+        page.icon.is_empty() && (mobile || is_pointer_over || was_hovered || was_icon_menu_open);
 
     let mut add_button_hovered = false;
     let mut is_icon_menu_open = false;
-    if page.icon.is_empty() {
+    if mobile {
+        if page.icon.is_empty() || !has_cover {
+            ui.horizontal_wrapped(|ui| {
+                ui.add_space(inset);
+                if page.icon.is_empty() {
+                    let (new_icon, is_open, btn_hovered) = crate::ui::add_icon_picker_button(
+                        ui,
+                        ("add-icon-btn", page.id, widget_scope),
+                        palette,
+                    );
+                    if let Some(icon) = new_icon {
+                        page.icon = icon;
+                        changed = true;
+                    }
+                    is_icon_menu_open = is_open;
+                    add_button_hovered = btn_hovered;
+                }
+                if !has_cover
+                    && ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("🖼  Kapak ekle")
+                                    .size(12.5)
+                                    .color(palette.muted),
+                            )
+                            .min_size(vec2(0.0, 32.0)),
+                        )
+                        .clicked()
+                {
+                    intents.push(Intent::Action(Action::ChooseCoverImage(page.id)));
+                }
+            });
+            ui.add_space(4.0);
+        }
+    } else if page.icon.is_empty() {
         if show_add_button {
             ui.horizontal(|ui| {
                 ui.add_space(inset);
@@ -570,7 +650,10 @@ fn title(
             ui.add_space(4.0);
         }
         let find_clean = find_query.map(|q| q.trim()).unwrap_or("");
-        let title_font = FontId::new(34.0, egui::TextStyle::Heading.resolve(ui.style()).family);
+        let title_font = FontId::new(
+            if mobile { 26.0 } else { 34.0 },
+            egui::TextStyle::Heading.resolve(ui.style()).family,
+        );
         let mut layouter = |ui: &Ui, text: &str, wrap_width: f32| {
             if !find_clean.is_empty() {
                 block::layout_title_with_find(
@@ -615,14 +698,32 @@ fn title(
         }
         let insert_first_block = ui.memory(|mem| mem.has_focus(title_id))
             && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
-        let title_edit = egui::TextEdit::singleline(&mut page.title)
-            .id(title_id)
-            .font(title_font.clone())
-            .frame(false)
-            .hint_text(UNTITLED)
-            .margin(egui::Margin::ZERO)
-            .layouter(&mut layouter);
-        let title_resp = ui.add_sized([title_w, 51.0], title_edit);
+        let title_resp = if mobile {
+            let title_edit = egui::TextEdit::multiline(&mut page.title)
+                .id(title_id)
+                .font(title_font.clone())
+                .frame(false)
+                .hint_text(UNTITLED)
+                .desired_rows(1)
+                .desired_width(title_w)
+                .margin(egui::Margin::ZERO)
+                .layouter(&mut layouter);
+            let resp = ui.add(title_edit);
+            if page.title.contains(['\n', '\r']) {
+                page.title.retain(|c| c != '\n' && c != '\r');
+                changed = true;
+            }
+            resp
+        } else {
+            let title_edit = egui::TextEdit::singleline(&mut page.title)
+                .id(title_id)
+                .font(title_font.clone())
+                .frame(false)
+                .hint_text(UNTITLED)
+                .margin(egui::Margin::ZERO)
+                .layouter(&mut layouter);
+            ui.add_sized([title_w, 51.0], title_edit)
+        };
         title_resp_hovered = title_resp.hovered();
         changed |= title_resp.changed();
         if *title_focus {
@@ -843,14 +944,19 @@ fn format_history_timestamp(timestamp: i64) -> String {
     }
 }
 
-pub(super) fn show_history_menu(
+pub(crate) fn show_history_menu(
     ui: &mut Ui,
     page_id: crate::domain::model::PageId,
     history: &[crate::domain::model::PageHistorySummary],
     palette: Palette,
     intents: &mut Vec<Intent>,
 ) {
-    ui.set_min_width(300.0);
+    if crate::ui::mobile::is_mobile(ui.ctx()) {
+        let w = (ui.ctx().screen_rect().width() - 48.0).clamp(200.0, 320.0);
+        ui.set_min_width(w);
+    } else {
+        ui.set_min_width(300.0);
+    }
     ui.label(
         RichText::new("🕒  DEĞİŞİKLİK GEÇMİŞİ")
             .font(FontId::proportional(11.0))

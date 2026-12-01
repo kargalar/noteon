@@ -112,11 +112,14 @@ fn menu_button<R>(
         if selected {
             open = None;
         } else {
-            let position = if nested {
-                response.rect.right_top() + egui::vec2(ui.spacing().menu_spacing, 0.0)
-            } else {
-                response.rect.left_bottom() + egui::vec2(0.0, ui.spacing().menu_spacing)
-            };
+            let mobile = crate::ui::mobile::is_mobile(ui.ctx());
+            let position = mobile_menu_position(
+                ui.ctx(),
+                response.rect,
+                nested,
+                ui.spacing().menu_spacing,
+                mobile,
+            );
             open = Some(OpenMenu {
                 root: egui::menu::MenuRoot::new(position, response.id),
                 bounds: Vec::new(),
@@ -169,13 +172,34 @@ fn show_menu<R>(
     // Capture the contents directly: egui 0.31's MenuRoot::show only returns
     // its InnerResponse when the menu closes.
     let mut inner = None;
+    let mobile = crate::ui::mobile::is_mobile(context);
+    let screen = context.screen_rect();
     let (action, _) = menu.root.show(response, |ui| {
-        ui.spacing_mut().button_padding = egui::vec2(8.0, 4.0);
-        ui.spacing_mut().item_spacing.y = 4.0;
-        let focus_stroke = ui.visuals().selection.stroke;
-        ui.visuals_mut().widgets.active.bg_stroke = focus_stroke;
-        let result = add_contents(ui);
-        inner = Some(InnerResponse::new(result, ui.response()));
+        if mobile {
+            ui.spacing_mut().button_padding = egui::vec2(14.0, 10.0);
+            ui.spacing_mut().item_spacing.y = 6.0;
+            ui.spacing_mut().interact_size.y = 40.0;
+            let max_w = (screen.width() - 24.0).max(200.0);
+            let max_h = (screen.height() * 0.62).max(160.0);
+            ui.set_max_width(max_w);
+            let focus_stroke = ui.visuals().selection.stroke;
+            ui.visuals_mut().widgets.active.bg_stroke = focus_stroke;
+            egui::ScrollArea::vertical()
+                .max_height(max_h)
+                .auto_shrink([true, true])
+                .show(ui, |ui| {
+                    ui.set_max_width(max_w);
+                    let result = add_contents(ui);
+                    inner = Some(InnerResponse::new(result, ui.response()));
+                });
+        } else {
+            ui.spacing_mut().button_padding = egui::vec2(8.0, 4.0);
+            ui.spacing_mut().item_spacing.y = 4.0;
+            let focus_stroke = ui.visuals().selection.stroke;
+            ui.visuals_mut().widgets.active.bg_stroke = focus_stroke;
+            let result = add_contents(ui);
+            inner = Some(InnerResponse::new(result, ui.response()));
+        }
     });
     if let Some(inner) = &mut inner {
         inner.response.rect = menu.root.menu_state.read().rect;
@@ -227,9 +251,18 @@ impl PersistentContextMenu for Response {
             || self.long_touched()
             || requested
         {
-            let position = self
+            let mut position = self
                 .interact_pointer_pos()
                 .unwrap_or_else(|| self.rect.left_bottom());
+            if crate::ui::mobile::is_mobile(&self.ctx) {
+                let safe = self.ctx.screen_rect().shrink(12.0);
+                position.x = position
+                    .x
+                    .clamp(safe.left(), (safe.right() - 220.0).max(safe.left()));
+                position.y = position
+                    .y
+                    .clamp(safe.top(), (safe.bottom() - 220.0).max(safe.top()));
+            }
             open = Some(OpenMenu {
                 root: egui::menu::MenuRoot::new(position, self.id),
                 bounds: Vec::new(),
@@ -264,8 +297,16 @@ pub fn popup_below_widget<R>(
         .ctx()
         .data(|data| data.get_temp::<Option<OpenMenu>>(slot).flatten());
     if open.is_none() {
+        let mobile = crate::ui::mobile::is_mobile(ui.ctx());
+        let position = mobile_menu_position(
+            ui.ctx(),
+            response.rect,
+            false,
+            ui.spacing().menu_spacing,
+            mobile,
+        );
         open = Some(OpenMenu {
-            root: egui::menu::MenuRoot::new(response.rect.left_bottom(), response.id),
+            root: egui::menu::MenuRoot::new(position, response.id),
             bounds: Vec::new(),
             include_anchor: true,
         });
@@ -278,4 +319,38 @@ pub fn popup_below_widget<R>(
     }
     ui.ctx().data_mut(|data| data.insert_temp(slot, open));
     inner.map(|(inner, _)| inner)
+}
+
+fn mobile_menu_position(
+    context: &Context,
+    anchor: Rect,
+    nested: bool,
+    menu_spacing: f32,
+    mobile: bool,
+) -> egui::Pos2 {
+    if !mobile {
+        return if nested {
+            anchor.right_top() + egui::vec2(menu_spacing, 0.0)
+        } else {
+            anchor.left_bottom() + egui::vec2(0.0, menu_spacing)
+        };
+    }
+    let screen = context.screen_rect();
+    let safe_left = screen.left() + 8.0;
+    let safe_right = (screen.right() - 220.0).max(safe_left);
+    if nested {
+        let y = anchor
+            .bottom()
+            .min((screen.bottom() - 220.0).max(screen.top() + 56.0))
+            .max(screen.top() + 56.0);
+        egui::pos2(screen.left() + 12.0, y)
+    } else {
+        let x = anchor.left().clamp(safe_left, safe_right);
+        let y = if anchor.bottom() > screen.center().y + 80.0 {
+            (anchor.top() - 240.0).max(screen.top() + 56.0)
+        } else {
+            (anchor.bottom() + menu_spacing).min((screen.bottom() - 180.0).max(screen.top() + 56.0))
+        };
+        egui::pos2(x, y)
+    }
 }

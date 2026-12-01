@@ -273,6 +273,70 @@ pub fn show_record_property_rows(
     let Some(row) = data.rows.iter().find(|row| row.page.id == page_id) else {
         return;
     };
+    let mobile = crate::ui::mobile::is_mobile(ui.ctx());
+    if mobile || section_width < 360.0 {
+        let content_w = (section_width - 16.0).max(120.0);
+        for property in &data.properties {
+            let icon = property_icon(&property.kind);
+            egui::Frame::new()
+                .fill(palette.hover.linear_multiply(0.35))
+                .corner_radius(8)
+                .inner_margin(egui::Margin::symmetric(8, 6))
+                .show(ui, |ui| {
+                    ui.set_min_width(content_w);
+                    ui.push_id(("rec-prop-row-scope", page_id, property.id), |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(format!("{icon}  {}", property.name))
+                                    .font(FontId::proportional(12.5))
+                                    .color(palette.muted),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.persistent_menu_button(
+                                        RichText::new("⋯").size(15.0).color(palette.muted),
+                                        |ui| {
+                                            show_property_edit_menu(
+                                                ui, property, busy, palette, intents, drafts,
+                                            );
+                                        },
+                                    );
+                                },
+                            );
+                        });
+                        ui.add_space(2.0);
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(content_w, 34.0),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                let style = PropertyEditorStyle {
+                                    width: content_w,
+                                    busy,
+                                    palette,
+                                };
+                                if property.kind == "multi-select" {
+                                    render_record_multi_select_chips(
+                                        ui, row, property, style, intents,
+                                    );
+                                } else {
+                                    property_editor(
+                                        ui,
+                                        row,
+                                        property,
+                                        style,
+                                        intents,
+                                        drafts.values,
+                                    );
+                                }
+                            },
+                        );
+                    });
+                });
+            ui.add_space(4.0);
+        }
+        return;
+    }
     let label_w = crate::ui::page_properties::LABEL_COLUMN_WIDTH;
     let value_w = (section_width - label_w - 28.0).max(120.0);
 
@@ -409,7 +473,11 @@ pub fn show_record_properties(
         indent,
         max_width,
     } = target;
-    let section_width = max_width.clamp(300.0, 680.0);
+    let section_width = if crate::ui::mobile::is_mobile(ui.ctx()) {
+        max_width.clamp(160.0, 680.0)
+    } else {
+        max_width.clamp(300.0, 680.0)
+    };
     ui.horizontal(|ui| {
         ui.add_space(indent);
         ui.vertical(|ui| {

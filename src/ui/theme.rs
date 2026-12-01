@@ -163,11 +163,20 @@ pub fn apply(
         FontId::new(18.0, FontFamily::Name("noteon-bold".into())),
     );
     style.animation_time = animation_time();
-    style.spacing.item_spacing = egui::vec2(8.0, 7.0);
-    style.spacing.button_padding = egui::vec2(10.0, 5.0);
-    style.spacing.interact_size.y = 27.0;
-    style.spacing.window_margin = Margin::same(18);
-    style.spacing.menu_margin = Margin::same(8);
+    if super::mobile::is_mobile(context) {
+        style.spacing.item_spacing = egui::vec2(10.0, 8.0);
+        style.spacing.button_padding = egui::vec2(12.0, 9.0);
+        style.spacing.interact_size.y = 40.0;
+        style.spacing.window_margin = Margin::same(14);
+        style.spacing.menu_margin = Margin::same(10);
+        style.spacing.scroll = egui::style::ScrollStyle::floating();
+    } else {
+        style.spacing.item_spacing = egui::vec2(8.0, 7.0);
+        style.spacing.button_padding = egui::vec2(10.0, 5.0);
+        style.spacing.interact_size.y = 27.0;
+        style.spacing.window_margin = Margin::same(18);
+        style.spacing.menu_margin = Margin::same(8);
+    }
     style.visuals.panel_fill = palette.background;
     style.visuals.window_fill = palette.sidebar;
     style.visuals.window_stroke = Stroke::new(1.0_f32, palette.border);

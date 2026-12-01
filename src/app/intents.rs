@@ -18,38 +18,65 @@ impl NoteonApp {
         {
             return;
         }
-        if self.sync_open {
-            self.sync_open = false;
-        } else if self.settings_open {
-            self.settings_open = false;
-            self.restore_confirm = false;
-        } else if self.help_open {
-            self.help_open = false;
-        } else if self.search.open {
-            self.search.open = false;
-        } else if self.page_dialog.take().is_some() {
-            self.pending_dialog = None;
-        } else if self.assistant.open {
-            self.assistant.open = false;
-        } else if self
-            .selected
-            .and_then(|page| self.editors.get(&page))
-            .is_some_and(|editor| editor.find.open || !editor.selected_blocks.is_empty())
-            && !self.mobile_sidebar
-        {
-            return;
-        } else if !self.mobile_sidebar {
-            self.trash = false;
-            self.mobile_sidebar = true;
-        } else if !self.sidebar.selected_pages.is_empty() {
-            self.sidebar.selected_pages.clear();
-        } else {
-            self.closing = true;
-            self.flush(true);
+        if self.handle_mobile_back(context) {
+            context.input_mut(|input| {
+                input.consume_key(egui::Modifiers::NONE, egui::Key::Escape);
+            });
         }
-        context.input_mut(|input| {
-            input.consume_key(egui::Modifiers::NONE, egui::Key::Escape);
-        });
+    }
+
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub(super) fn handle_mobile_back(&mut self, context: &egui::Context) -> bool {
+        if self.page_dialog.take().is_some() {
+            self.pending_dialog = None;
+            return true;
+        }
+        match self.mobile_screen {
+            super::MobileScreen::Search
+            | super::MobileScreen::Sync
+            | super::MobileScreen::Assistant
+            | super::MobileScreen::Trash
+            | super::MobileScreen::Settings
+            | super::MobileScreen::Help => {
+                self.close_mobile_overlay();
+                true
+            }
+            super::MobileScreen::Document => {
+                if self
+                    .selected
+                    .and_then(|page| self.editors.get(&page))
+                    .is_some_and(|editor| editor.find.open || !editor.selected_blocks.is_empty())
+                {
+                    return false;
+                }
+                if let Some(page_id) = self.selected {
+                    let find_open_id = egui::Id::new(("database-table-find-open", page_id));
+                    if context
+                        .data(|data| data.get_temp::<bool>(find_open_id))
+                        .unwrap_or(false)
+                    {
+                        context.data_mut(|data| data.insert_temp(find_open_id, false));
+                        return true;
+                    }
+                }
+                if self.history_index > 0 {
+                    self.navigate(-1);
+                } else {
+                    self.set_mobile_screen(super::MobileScreen::Pages);
+                }
+                true
+            }
+            super::MobileScreen::Pages => {
+                if !self.sidebar.selected_pages.is_empty() {
+                    self.sidebar.selected_pages.clear();
+                    self.sidebar.touch_selecting = false;
+                } else {
+                    self.closing = true;
+                    self.flush(true);
+                }
+                true
+            }
+        }
     }
 
     pub(super) fn action(&mut self, action: Action) {
@@ -226,19 +253,21 @@ impl NoteonApp {
         for intent in edits.into_iter().chain(actions) {
             match intent {
                 Intent::Open(id, jump) => {
-                    self.mobile_sidebar = false;
+                    self.set_mobile_screen(super::MobileScreen::Document);
                     self.pending_dialog = None;
                     self.page_dialog = None;
                     self.open_page(id, jump, true);
                 }
                 Intent::OpenTitle(title) => {
                     if let Some(id) = self.sidebar.find_by_title(&title, self.selected) {
+                        self.set_mobile_screen(super::MobileScreen::Document);
                         self.pending_dialog = None;
                         self.page_dialog = None;
                         self.open_page(id, None, true);
                     }
                 }
                 Intent::OpenInTab(id) => {
+                    self.set_mobile_screen(super::MobileScreen::Document);
                     self.pending_dialog = None;
                     self.page_dialog = None;
                     self.open_page_in_tab(id);
@@ -339,8 +368,21 @@ impl NoteonApp {
                         editor.cache.pending.remove(&start);
                     }
                 }
-                Intent::Search => self.search.open(),
-                Intent::ToggleAssistant => self.assistant.toggle(),
+                Intent::Search => {
+                    self.open_mobile_screen(super::MobileScreen::Search);
+                    self.search.open();
+                }
+                Intent::ToggleAssistant => {
+                    if crate::ui::mobile::is_mobile(context) {
+                        if self.mobile_screen == super::MobileScreen::Assistant {
+                            self.close_mobile_overlay();
+                        } else {
+                            self.open_mobile_screen(super::MobileScreen::Assistant);
+                        }
+                    } else {
+                        self.assistant.toggle();
+                    }
+                }
                 Intent::FindInPage => {
                     let target_id = self.page_dialog.or(self.selected);
                     if let Some(page_id) = target_id {
@@ -431,14 +473,13 @@ impl NoteonApp {
                 }
                 Intent::SetFontScale(_) => {}
                 Intent::Trash => {
-                    self.mobile_sidebar = false;
                     self.flush(true);
-                    self.trash = true;
+                    self.open_mobile_screen(super::MobileScreen::Trash);
                 }
-                Intent::Settings => self.settings_open = true,
+                Intent::Settings => self.open_mobile_screen(super::MobileScreen::Settings),
                 Intent::Sync => {
                     self.sync_query.clear();
-                    self.sync_open = true;
+                    self.open_mobile_screen(super::MobileScreen::Sync);
                 }
                 Intent::SyncPage(id) => {
                     self.sync_query = self
@@ -446,10 +487,10 @@ impl NoteonApp {
                         .page(id)
                         .map(|page| page.display_title().to_owned())
                         .unwrap_or_default();
-                    self.sync_open = true;
+                    self.open_mobile_screen(super::MobileScreen::Sync);
                 }
                 Intent::OpenSettingsTheme(section) => {
-                    self.settings_open = true;
+                    self.open_mobile_screen(super::MobileScreen::Settings);
                     self.settings_theme_tab = true;
                     self.settings_theme_highlight = Some((section, Instant::now()));
                 }
@@ -530,7 +571,7 @@ impl NoteonApp {
                         });
                     }
                 }
-                Intent::Help => self.help_open = true,
+                Intent::Help => self.open_mobile_screen(super::MobileScreen::Help),
                 Intent::RetrySave => {
                     if self.saves.failed {
                         for editor in self.editors.values_mut() {

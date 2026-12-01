@@ -48,7 +48,12 @@ pub(super) fn show_single_option_editor(
                 .font(FontId::proportional(12.5))
                 .color(pill_text),
             |ui| {
-                ui.set_min_width(215.0);
+                let mobile = crate::ui::mobile::is_mobile(ui.ctx());
+                ui.set_min_width(if mobile {
+                    (ui.ctx().screen_rect().width() - 48.0).clamp(190.0, 270.0)
+                } else {
+                    215.0
+                });
                 if !is_empty
                     && ui
                         .selectable_label(false, RichText::new("—  Clear").color(palette.muted))
@@ -107,31 +112,36 @@ pub(super) fn show_single_option_editor(
                                 ui.close_menu();
                             }
 
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if ui
-                                        .add(
-                                            egui::Button::new(
-                                                RichText::new("✕")
-                                                    .font(FontId::proportional(11.0))
-                                                    .color(palette.danger),
+                            if !mobile {
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    RichText::new("✕")
+                                                        .font(FontId::proportional(11.0))
+                                                        .color(palette.danger),
+                                                )
+                                                .frame(false),
                                             )
-                                            .frame(false),
-                                        )
-                                        .on_hover_text(format!("Delete '{}' option", option.name))
-                                        .clicked()
-                                    {
-                                        intents.push(Intent::Action(
-                                            Action::RemovePagePropertyOption {
-                                                page,
-                                                property: property.id,
-                                                option: option.name.clone(),
-                                            },
-                                        ));
-                                    }
-                                },
-                            );
+                                            .on_hover_text(format!(
+                                                "Delete '{}' option",
+                                                option.name
+                                            ))
+                                            .clicked()
+                                        {
+                                            intents.push(Intent::Action(
+                                                Action::RemovePagePropertyOption {
+                                                    page,
+                                                    property: property.id,
+                                                    option: option.name.clone(),
+                                                },
+                                            ));
+                                        }
+                                    },
+                                );
+                            }
                         });
                     });
                 }

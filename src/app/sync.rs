@@ -105,15 +105,12 @@ impl NoteonApp {
         if !self.sync_open {
             return;
         }
-        let Some(sync) = &self.sync else {
-            return;
-        };
-        let status = sync.status();
-        let mobile = Role::current() == Role::Mobile;
+        let mobile = crate::ui::mobile::is_mobile(context);
         let width = (context.screen_rect().width() - 32.0).clamp(180.0, 520.0);
         let height = (context.screen_rect().height() - 90.0).max(120.0);
+        let mut sync_open = self.sync_open;
         egui::Window::new("Local network sync")
-            .open(&mut self.sync_open)
+            .open(&mut sync_open)
             .collapsible(false)
             .resizable(!mobile)
             .default_size([width, height.min(if mobile { 415.0 } else { 520.0 })])
@@ -121,166 +118,243 @@ impl NoteonApp {
             .max_height(height)
             .vscroll(true)
             .show(context, |ui| {
-                ui.label(&status.message);
-                if !status.pending.is_empty() {
-                    let count = status.pending.len();
-                    ui.label(if count == 1 {
-                        "1 page waiting to sync.".to_owned()
-                    } else {
-                        format!("{count} pages waiting to sync.")
-                    });
+                self.show_sync_content(ui, mobile);
+            });
+        self.sync_open = sync_open;
+    }
+
+    pub(super) fn show_sync_content(&mut self, ui: &mut egui::Ui, mobile: bool) {
+        let Some(sync) = &self.sync else {
+            ui.label("Sync service is unavailable.");
+            return;
+        };
+        let status = sync.status();
+        let role_mobile = mobile || Role::current() == Role::Mobile;
+        let width = ui.available_width().max(180.0);
+        let height = ui.ctx().screen_rect().height().max(200.0);
+
+        ui.label(&status.message);
+        if !status.pending.is_empty() {
+            let count = status.pending.len();
+            ui.label(if count == 1 {
+                "1 page waiting to sync.".to_owned()
+            } else {
+                format!("{count} pages waiting to sync.")
+            });
+        }
+        if role_mobile {
+            ui.add_space(6.0);
+            #[cfg(target_os = "android")]
+            if ui
+                .add_sized(
+                    [width, crate::ui::mobile::TOUCH_HEIGHT],
+                    egui::Button::new("📷 Scan QR code"),
+                )
+                .clicked()
+            {
+                crate::platform::android::scan();
+            }
+            if !status.peers.is_empty()
+                && ui
+                    .add_sized(
+                        [width, crate::ui::mobile::TOUCH_HEIGHT],
+                        egui::Button::new("⇄ Sync now"),
+                    )
+                    .clicked()
+            {
+                sync.sync_now();
+            }
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                let pair_w = 76.0;
+                let input_w = (ui.available_width() - pair_w - 8.0).max(85.0);
+                let input = ui.add_sized(
+                    [input_w, crate::ui::mobile::TOUCH_HEIGHT],
+                    egui::TextEdit::singleline(&mut self.sync_code)
+                        .hint_text("Paste a pairing code"),
+                );
+                if ui
+                    .add_enabled_ui(!self.sync_code.trim().is_empty(), |ui| {
+                        ui.add_sized(
+                            [pair_w, crate::ui::mobile::TOUCH_HEIGHT],
+                            egui::Button::new("Pair"),
+                        )
+                    })
+                    .inner
+                    .clicked()
+                    || input.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter))
+                {
+                    sync.pair(std::mem::take(&mut self.sync_code));
                 }
-                if mobile {
-                    ui.horizontal_wrapped(|ui| {
-                        #[cfg(target_os = "android")]
-                        if ui.button("Scan QR code").clicked() {
-                            crate::platform::android::scan();
-                        }
-                        if !status.peers.is_empty() && ui.button("Sync now").clicked() {
-                            sync.sync_now();
-                        }
-                    });
-                    ui.horizontal_wrapped(|ui| {
-                        let input = ui.add(
-                            egui::TextEdit::singleline(&mut self.sync_code)
-                                .desired_width((width - 100.0).max(85.0))
-                                .hint_text("Paste a pairing code"),
+            });
+        } else {
+            if ui
+                .button(if status.pairing_code.is_some() {
+                    "New QR code"
+                } else {
+                    "Pair a device"
+                })
+                .clicked()
+            {
+                sync.create_pair_code();
+            }
+            if let Some(code) = &status.pairing_code {
+                qr(ui, code, width.min(240.0));
+                ui.label("Scan this code in Noteon on your phone. It expires after two minutes.");
+                if ui.small_button("Copy pairing code").clicked() {
+                    ui.ctx().copy_text(code.clone());
+                }
+                ui.ctx().request_repaint_after(Duration::from_secs(1));
+            }
+        }
+        for (id, name) in &status.peers {
+            ui.push_id(id, |ui| {
+                if role_mobile {
+                    ui.horizontal(|ui| {
+                        let unpair_w = 82.0;
+                        let name_w = (ui.available_width() - unpair_w - 8.0).max(80.0);
+                        ui.add_sized(
+                            [name_w, crate::ui::mobile::TOUCH_COMPACT],
+                            egui::Label::new(name).truncate(),
                         );
                         if ui
-                            .add_enabled(
-                                !self.sync_code.trim().is_empty(),
-                                egui::Button::new("Pair"),
+                            .add_sized(
+                                [unpair_w, crate::ui::mobile::TOUCH_COMPACT],
+                                egui::Button::new("Unpair"),
                             )
                             .clicked()
-                            || input.lost_focus()
-                                && ui.input(|input| input.key_pressed(egui::Key::Enter))
                         {
-                            sync.pair(std::mem::take(&mut self.sync_code));
+                            sync.forget(id);
                         }
                     });
                 } else {
-                    if ui
-                        .button(if status.pairing_code.is_some() {
-                            "New QR code"
-                        } else {
-                            "Pair a device"
-                        })
-                        .clicked()
-                    {
-                        sync.create_pair_code();
-                    }
-                    if let Some(code) = &status.pairing_code {
-                        qr(ui, code, width.min(240.0));
-                        ui.label(
-                            "Scan this code in Noteon on your phone. It expires after two minutes.",
-                        );
-                        if ui.small_button("Copy pairing code").clicked() {
-                            ui.ctx().copy_text(code.clone());
+                    ui.horizontal(|ui| {
+                        ui.label(name);
+                        if ui.small_button("Unpair").clicked() {
+                            sync.forget(id);
                         }
-                        context.request_repaint_after(Duration::from_secs(1));
-                    }
-                }
-                for (id, name) in &status.peers {
-                    ui.push_id(id, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(name);
-                            if ui.small_button("Unpair").clicked() {
-                                sync.forget(id);
-                            }
-                        })
                     });
-                    if !mobile {
-                        ui.push_id((id, "assistant"), |ui| {
-                            let mut enabled = status.assistant_peers.contains(id);
-                            if ui.checkbox(&mut enabled, "Allow this phone to use Codex")
-                                .on_hover_text("Requests use this computer's Codex account. Note tools run on the phone's workspace.")
-                                .changed()
-                            {
-                                sync.allow_assistant(id, enabled);
-                            }
-                        });
-                    }
                 }
-                if !status.conflicts.is_empty() {
-                    ui.separator();
-                    ui.strong("Changes on both devices");
-                    for (id, title) in &status.conflicts {
-                        ui.push_id(id, |ui| {
-                            ui.label(title);
-                            ui.horizontal_wrapped(|ui| {
-                                if ui.button("Keep phone version").clicked() {
-                                    sync.resolve(id, true);
-                                }
-                                if ui.button("Keep computer version").clicked() {
-                                    sync.resolve(id, false);
-                                }
-                            });
-                        });
-                    }
-                }
-                ui.separator();
-                ui.strong(if mobile {
-                    "Share phone pages"
-                } else {
-                    "Pages to sync"
-                });
-                ui.label(if mobile {
-                    "Mark a local page to add it and its subpages to the computer."
-                } else {
-                    "Marked pages include their subpages."
-                });
-                ui.add(egui::TextEdit::singleline(&mut self.sync_query).hint_text("Find a page"));
-                let query = self.sync_query.trim().to_lowercase();
-                let pages = self
-                    .sidebar
-                    .pages
-                    .iter()
-                    .filter(|page| {
-                        page.trashed_by.is_none()
-                            && (query.is_empty()
-                                || page.display_title().to_lowercase().contains(&query))
-                    })
-                    .collect::<Vec<_>>();
-                egui::ScrollArea::vertical()
-                    .id_salt("sync-page-roots")
-                    .max_height(height.min(250.0))
-                    .show_rows(
-                        ui,
-                        ui.spacing().interact_size.y.max(28.0),
-                        pages.len(),
-                        |ui, range| {
-                            for page in &pages[range] {
-                                let mut marked = status.marks.contains(&page.id);
-                                let ancestors = self.sidebar.ancestors(page.id);
-                                let covered = ancestors.iter().any(|ancestor| {
-                                    ancestor.id != page.id && status.marks.contains(&ancestor.id)
-                                });
-                                ui.horizontal(|ui| {
-                                    ui.add_space(ancestors.len().min(4) as f32 * 10.0);
-                                    let shared = mobile && status.shared.contains(&page.id);
-                                    let managed = mobile && status.known.contains(&page.id);
-                                    if shared {
-                                        marked = true;
-                                    }
-                                    if ui
-                                        .add_enabled(
-                                            !shared && !managed,
-                                            egui::Checkbox::new(&mut marked, page.display_title()),
-                                        )
-                                        .changed()
-                                    {
-                                        sync.mark(page.id, marked);
-                                    }
-                                    if covered || shared {
-                                        ui.weak("Included");
-                                    } else if managed {
-                                        ui.weak("Select on computer");
-                                    }
-                                });
-                            }
-                        },
-                    );
             });
+            if !role_mobile {
+                ui.push_id((id, "assistant"), |ui| {
+                    let mut enabled = status.assistant_peers.contains(id);
+                    if ui
+                        .checkbox(&mut enabled, "Allow this phone to use Codex")
+                        .on_hover_text(
+                            "Requests use this computer's Codex account. Note tools run on the phone's workspace.",
+                        )
+                        .changed()
+                    {
+                        sync.allow_assistant(id, enabled);
+                    }
+                });
+            }
+        }
+        if !status.conflicts.is_empty() {
+            ui.separator();
+            ui.strong("Changes on both devices");
+            for (id, title) in &status.conflicts {
+                ui.push_id(id, |ui| {
+                    ui.label(title);
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button("Keep phone version").clicked() {
+                            sync.resolve(id, true);
+                        }
+                        if ui.button("Keep computer version").clicked() {
+                            sync.resolve(id, false);
+                        }
+                    });
+                });
+            }
+        }
+        ui.separator();
+        ui.strong(if role_mobile {
+            "Share phone pages"
+        } else {
+            "Pages to sync"
+        });
+        ui.label(if role_mobile {
+            "Mark a local page to add it and its subpages to the computer."
+        } else {
+            "Marked pages include their subpages."
+        });
+        ui.add(
+            egui::TextEdit::singleline(&mut self.sync_query)
+                .desired_width(f32::INFINITY)
+                .hint_text("Find a page"),
+        );
+        let query = self.sync_query.trim().to_lowercase();
+        let pages = self
+            .sidebar
+            .pages
+            .iter()
+            .filter(|page| {
+                page.trashed_by.is_none()
+                    && (query.is_empty() || page.display_title().to_lowercase().contains(&query))
+            })
+            .collect::<Vec<_>>();
+        let render_page_rows = |ui: &mut egui::Ui, range: std::ops::Range<usize>| {
+            for page in &pages[range] {
+                let mut marked = status.marks.contains(&page.id);
+                let ancestors = self.sidebar.ancestors(page.id);
+                let covered = ancestors
+                    .iter()
+                    .any(|ancestor| ancestor.id != page.id && status.marks.contains(&ancestor.id));
+                ui.horizontal(|ui| {
+                    let indent = if role_mobile {
+                        ancestors.len().min(3) as f32 * 10.0
+                    } else {
+                        ancestors.len().min(4) as f32 * 10.0
+                    };
+                    ui.add_space(indent);
+                    let shared = role_mobile && status.shared.contains(&page.id);
+                    let managed = role_mobile && status.known.contains(&page.id);
+                    if shared {
+                        marked = true;
+                    }
+                    let title = if role_mobile {
+                        let avail = (ui.available_width() - 95.0).max(100.0);
+                        ui.allocate_ui(egui::vec2(avail, crate::ui::mobile::TOUCH_HEIGHT), |ui| {
+                            ui.add_enabled(
+                                !shared && !managed,
+                                egui::Checkbox::new(&mut marked, page.display_title()),
+                            )
+                        })
+                        .inner
+                    } else {
+                        ui.add_enabled(
+                            !shared && !managed,
+                            egui::Checkbox::new(&mut marked, page.display_title()),
+                        )
+                    };
+                    if title.changed() {
+                        sync.mark(page.id, marked);
+                    }
+                    if covered || shared {
+                        ui.weak("Included");
+                    } else if managed {
+                        ui.weak("On computer");
+                    }
+                });
+            }
+        };
+        if mobile {
+            ui.add_space(4.0);
+            render_page_rows(ui, 0..pages.len());
+        } else {
+            egui::ScrollArea::vertical()
+                .id_salt("sync-page-roots")
+                .max_height(height.min(250.0))
+                .show_rows(
+                    ui,
+                    ui.spacing().interact_size.y.max(28.0),
+                    pages.len(),
+                    |ui, range| {
+                        render_page_rows(ui, range);
+                    },
+                );
+        }
     }
 }
 

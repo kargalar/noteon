@@ -37,7 +37,7 @@ pub(super) fn show_board(
         .find(|property| property.kind == "status" || property.kind == "select")
         .cloned();
     let Some(status) = status else {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label(
                 RichText::new("No Status or Select property found to group columns.")
                     .color(palette.muted),
@@ -125,6 +125,23 @@ pub(super) fn show_board(
         if !groups.iter().any(|candidate| candidate == group) {
             groups.push(group.to_owned());
         }
+    }
+
+    if crate::ui::mobile::is_mobile(ui.ctx()) {
+        show_mobile_board(
+            ui,
+            data,
+            &status,
+            &groups,
+            &rows_by_group,
+            &all_properties,
+            board_visible_properties.as_deref(),
+            show_board_desc,
+            busy,
+            palette,
+            intents,
+        );
+        return;
     }
 
     let embedded_cards_height = (!full_page).then(|| {
@@ -698,4 +715,321 @@ pub(super) fn show_board(
         d.insert_temp(selection_id, selected_rows);
         d.insert_temp(anchor_id, anchor_row);
     });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn show_mobile_board(
+    ui: &mut Ui,
+    data: &DatabaseData,
+    status: &crate::domain::model::DatabaseProperty,
+    groups: &[String],
+    rows_by_group: &HashMap<String, Vec<DatabaseRow>>,
+    all_properties: &[crate::domain::model::DatabaseProperty],
+    board_visible_properties: Option<&[i64]>,
+    show_board_desc: bool,
+    busy: bool,
+    palette: Palette,
+    intents: &mut Vec<Intent>,
+) {
+    let active_group_id = egui::Id::new(("mobile-board-group", data.page_id));
+    let mut active_idx = ui
+        .ctx()
+        .data(|d| d.get_temp::<usize>(active_group_id))
+        .unwrap_or_else(|| {
+            groups
+                .iter()
+                .position(|group| rows_by_group.get(group).is_some_and(|v| !v.is_empty()))
+                .unwrap_or(0)
+        });
+    if active_idx >= groups.len() {
+        active_idx = 0;
+    }
+
+    egui::ScrollArea::horizontal()
+        .id_salt(("mobile-board-groups", data.page_id))
+        .auto_shrink([false, true])
+        .drag_to_scroll(true)
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                for (idx, group) in groups.iter().enumerate() {
+                    let count = rows_by_group.get(group).map_or(0, Vec::len);
+                    let label = format!("{group} · {count}");
+                    if crate::ui::mobile::mobile_pill_button(ui, &label, idx == active_idx, palette)
+                        .clicked()
+                    {
+                        active_idx = idx;
+                        ui.ctx().data_mut(|d| d.insert_temp(active_group_id, idx));
+                    }
+                }
+                ui.persistent_menu_button(
+                    RichText::new("+ Group")
+                        .font(FontId::proportional(13.0))
+                        .color(palette.muted),
+                    |ui| {
+                        let new_grp_id =
+                            egui::Id::new(("board-new-group", data.page_id, status.id));
+                        let mut grp_name = ui
+                            .ctx()
+                            .data(|d| d.get_temp::<String>(new_grp_id))
+                            .unwrap_or_default();
+                        ui.label(RichText::new("New group name").small().color(palette.muted));
+                        let resp = ui.add(
+                            egui::TextEdit::singleline(&mut grp_name)
+                                .hint_text("e.g. Review")
+                                .desired_width(180.0),
+                        );
+                        if resp.changed() {
+                            ui.ctx()
+                                .data_mut(|d| d.insert_temp(new_grp_id, grp_name.clone()));
+                        }
+                        let enter =
+                            resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        if (enter || ui.button("+ Add group").clicked())
+                            && !grp_name.trim().is_empty()
+                        {
+                            let trimmed = grp_name.trim().to_owned();
+                            let mut opts = status.options.clone();
+                            if !opts.iter().any(|o| o.name == trimmed) {
+                                opts.push(PropertyOption::new(&trimmed));
+                                intents.push(Intent::Action(Action::SetDatabasePropertyOptions {
+                                    property: status.id,
+                                    options: opts,
+                                }));
+                            }
+                            ui.ctx().data_mut(|d| d.remove::<String>(new_grp_id));
+                            ui.close_menu();
+                        }
+                    },
+                );
+            });
+        });
+
+    ui.add_space(8.0);
+    let Some(group) = groups.get(active_idx) else {
+        return;
+    };
+    let target_value = if group == "No selection" {
+        String::new()
+    } else {
+        group.clone()
+    };
+    let rows = rows_by_group.get(group).map_or(&[][..], Vec::as_slice);
+    let col_w = ui.available_width().max(160.0);
+
+    egui::Frame::new()
+        .fill(palette.code)
+        .stroke(egui::Stroke::new(
+            1.0_f32,
+            palette.border.linear_multiply(0.4),
+        ))
+        .corner_radius(14)
+        .inner_margin(10)
+        .show(ui, |ui| {
+            ui.set_min_width((col_w - 22.0).max(140.0));
+            if rows.is_empty() {
+                ui.add_space(16.0);
+                ui.vertical_centered(|ui| {
+                    ui.label(RichText::new("No cards in this group").color(palette.muted));
+                });
+                ui.add_space(16.0);
+            } else {
+                for row in rows {
+                    let properties: Vec<_> = all_properties
+                        .iter()
+                        .filter(|property| property.id != status.id)
+                        .filter(|property| {
+                            board_visible_properties.map_or_else(
+                                || {
+                                    all_properties
+                                        .iter()
+                                        .filter(|candidate| candidate.id != status.id)
+                                        .take(2)
+                                        .any(|visible| visible.id == property.id)
+                                },
+                                |visible| visible.contains(&property.id),
+                            )
+                        })
+                        .filter_map(|property| {
+                            row.values
+                                .get(&property.id)
+                                .filter(|value| !value.is_empty())
+                                .map(|value| {
+                                    let display_val = if property.kind == "multi-select" {
+                                        value
+                                            .split('|')
+                                            .filter(|s| !s.is_empty())
+                                            .collect::<Vec<_>>()
+                                            .join(", ")
+                                    } else {
+                                        value.clone()
+                                    };
+                                    format!("{}: {display_val}", property.name)
+                                })
+                        })
+                        .collect();
+
+                    let show_desc = show_board_desc && !row.preview.trim().is_empty();
+                    let card_h = 46.0
+                        + if properties.is_empty() { 0.0 } else { 20.0 }
+                        + if show_desc { 22.0 } else { 0.0 };
+                    let (card_rect, card_resp) = ui.allocate_exact_size(
+                        egui::vec2(ui.available_width(), card_h),
+                        egui::Sense::click(),
+                    );
+                    ui.painter()
+                        .rect_filled(card_rect, 10.0, palette.board_card);
+                    ui.painter().rect_stroke(
+                        card_rect,
+                        10.0,
+                        egui::Stroke::new(1.0_f32, palette.border),
+                        egui::StrokeKind::Inside,
+                    );
+                    if card_resp.clicked() && !busy {
+                        intents.push(Intent::Open(row.page.id, None));
+                    }
+
+                    let menu_btn_rect = egui::Rect::from_center_size(
+                        egui::pos2(card_rect.right() - 22.0, card_rect.top() + 22.0),
+                        egui::vec2(36.0, 36.0),
+                    );
+                    let menu_resp = ui.interact(
+                        menu_btn_rect,
+                        ui.id().with(("mobile-board-card-menu", row.page.id)),
+                        egui::Sense::click(),
+                    );
+                    ui.painter().text(
+                        menu_btn_rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        "⋯",
+                        FontId::proportional(16.0),
+                        palette.muted,
+                    );
+                    if menu_resp.clicked() {
+                        ui.memory_mut(|m| m.open_popup(card_resp.id.with("__context_menu")));
+                    }
+
+                    card_resp.persistent_context_menu(|ui| {
+                        if ui.button("↗  Open page").clicked() {
+                            intents.push(Intent::Open(row.page.id, None));
+                            ui.close_menu();
+                        }
+                        if ui.button("🗖  Open in sheet").clicked() {
+                            intents.push(Intent::OpenInDialog(row.page.id));
+                            ui.close_menu();
+                        }
+                        if ui.button("Duplicate").clicked() {
+                            intents.push(Intent::Action(Action::Duplicate(row.page.id)));
+                            ui.close_menu();
+                        }
+                        ui.separator();
+                        ui.label(RichText::new("Move to").small().color(palette.muted));
+                        let current = row.values.get(&status.id).cloned().unwrap_or_default();
+                        if ui
+                            .selectable_label(current.is_empty(), "No selection")
+                            .clicked()
+                            && !current.is_empty()
+                        {
+                            intents.push(Intent::Action(Action::MoveDatabaseRecord {
+                                record: row.page.id,
+                                property: status.id,
+                                value: String::new(),
+                                target: None,
+                            }));
+                            ui.close_menu();
+                        }
+                        for option in &status.options {
+                            if ui
+                                .selectable_label(current == option.name, &option.name)
+                                .clicked()
+                                && current != option.name
+                            {
+                                intents.push(Intent::Action(Action::MoveDatabaseRecord {
+                                    record: row.page.id,
+                                    property: status.id,
+                                    value: option.name.clone(),
+                                    target: None,
+                                }));
+                                ui.close_menu();
+                            }
+                        }
+                        ui.separator();
+                        if ui
+                            .button(RichText::new("Move to trash").color(palette.danger))
+                            .clicked()
+                        {
+                            intents.push(Intent::Action(Action::Trash(row.page.id)));
+                            ui.close_menu();
+                        }
+                    });
+
+                    let inner = egui::Rect::from_min_max(
+                        card_rect.min + egui::vec2(12.0, 10.0),
+                        egui::pos2(menu_btn_rect.left() - 4.0, card_rect.bottom() - 8.0),
+                    );
+                    let mut card_ui = ui.new_child(
+                        egui::UiBuilder::new()
+                            .max_rect(inner)
+                            .layout(egui::Layout::top_down(egui::Align::Min)),
+                    );
+                    card_ui.set_clip_rect(card_rect.intersect(ui.clip_rect()));
+                    card_ui.style_mut().interaction.selectable_labels = false;
+                    card_ui.spacing_mut().item_spacing.y = 3.0;
+                    let icon = if row.page.icon.is_empty() {
+                        "📄"
+                    } else {
+                        &row.page.icon
+                    };
+                    card_ui.horizontal(|ui| {
+                        ui.label(RichText::new(icon).size(14.0));
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(row.page.display_title())
+                                    .size(14.0)
+                                    .color(palette.text)
+                                    .strong(),
+                            )
+                            .truncate(),
+                        );
+                    });
+                    if !properties.is_empty() {
+                        card_ui.add(
+                            egui::Label::new(
+                                RichText::new(properties.join("  ·  "))
+                                    .size(12.0)
+                                    .color(palette.muted),
+                            )
+                            .truncate(),
+                        );
+                    }
+                    if show_desc {
+                        card_ui.add(
+                            egui::Label::new(
+                                RichText::new(row.preview.trim())
+                                    .size(12.0)
+                                    .color(palette.muted),
+                            )
+                            .truncate(),
+                        );
+                    }
+                    ui.add_space(6.0);
+                }
+            }
+
+            ui.add_space(4.0);
+            if ui
+                .add_enabled(
+                    !busy,
+                    egui::Button::new(RichText::new("+ New").color(palette.accent))
+                        .min_size(egui::vec2(ui.available_width(), 44.0)),
+                )
+                .clicked()
+            {
+                intents.push(Intent::Action(Action::CreateDatabaseRecordWithProperty {
+                    database: data.page_id,
+                    property: status.id,
+                    value: target_value,
+                }));
+            }
+        });
 }

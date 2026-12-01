@@ -23,7 +23,11 @@ pub(super) fn show_text_format_toolbar(
     } else {
         anchor.bottom() + 4.0
     };
-    let position = pos2(anchor.left(), top).max(viewport.min);
+    let mut position = pos2(anchor.left(), top).max(viewport.min);
+    if crate::ui::mobile::is_mobile(ui.ctx()) {
+        let max_x = (viewport.right() - 280.0).max(viewport.left() + 8.0);
+        position.x = position.x.clamp(viewport.left() + 8.0, max_x);
+    }
     let mut changed = false;
     egui::Area::new(block_widget_id(
         "text-format-toolbar",

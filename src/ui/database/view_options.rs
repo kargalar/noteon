@@ -30,30 +30,51 @@ pub(super) fn show_view_options(ui: &mut Ui, data: &mut DatabaseData, intents: &
         .collect();
     let view = data.view;
     let settings = &mut data.view_settings;
+    let mobile = crate::ui::mobile::is_mobile(ui.ctx());
     ui.persistent_menu_button("View options", |ui| {
-        ui.set_min_width(240.0);
-        ui.horizontal(|ui| {
-            ui.label("Yeni öğe açılışı");
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                egui::ComboBox::from_id_salt(("new-record-open-mode", data.page_id))
-                    .selected_text(settings.new_record_open_mode.label())
-                    .show_ui(ui, |ui| {
-                        for mode in NewRecordOpenMode::ALL {
-                            if ui
-                                .selectable_label(
-                                    settings.new_record_open_mode == mode,
-                                    mode.label(),
-                                )
-                                .clicked()
-                                && settings.new_record_open_mode != mode
-                            {
-                                settings.new_record_open_mode = mode;
-                                changed = true;
-                            }
-                        }
-                    });
-            });
+        ui.set_min_width(if mobile {
+            (ui.ctx().screen_rect().width() - 48.0).clamp(200.0, 290.0)
+        } else {
+            240.0
         });
+        if mobile {
+            ui.label("Yeni öğe açılışı");
+            ui.horizontal_wrapped(|ui| {
+                for mode in NewRecordOpenMode::ALL {
+                    if ui
+                        .selectable_label(settings.new_record_open_mode == mode, mode.label())
+                        .clicked()
+                        && settings.new_record_open_mode != mode
+                    {
+                        settings.new_record_open_mode = mode;
+                        changed = true;
+                    }
+                }
+            });
+        } else {
+            ui.horizontal(|ui| {
+                ui.label("Yeni öğe açılışı");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    egui::ComboBox::from_id_salt(("new-record-open-mode", data.page_id))
+                        .selected_text(settings.new_record_open_mode.label())
+                        .show_ui(ui, |ui| {
+                            for mode in NewRecordOpenMode::ALL {
+                                if ui
+                                    .selectable_label(
+                                        settings.new_record_open_mode == mode,
+                                        mode.label(),
+                                    )
+                                    .clicked()
+                                    && settings.new_record_open_mode != mode
+                                {
+                                    settings.new_record_open_mode = mode;
+                                    changed = true;
+                                }
+                            }
+                        });
+                });
+            });
+        }
         ui.separator();
         match view {
             DatabaseView::Table => {
@@ -70,33 +91,55 @@ pub(super) fn show_view_options(ui: &mut Ui, data: &mut DatabaseData, intents: &
                 );
             }
             DatabaseView::Gallery => {
-                ui.horizontal(|ui| {
+                if mobile {
                     ui.label("Items per row");
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        egui::ComboBox::from_id_salt(("gallery-columns-options", data.page_id))
-                            .selected_text(format!("{} items/row", data.gallery_columns))
-                            .show_ui(ui, |ui| {
-                                for columns in 1..=6 {
-                                    if ui
-                                        .selectable_label(
-                                            data.gallery_columns == columns,
-                                            format!("{columns} items/row"),
-                                        )
-                                        .clicked()
-                                        && data.gallery_columns != columns
-                                    {
-                                        data.gallery_columns = columns;
-                                        intents.push(Intent::Action(
-                                            Action::SetDatabaseGalleryColumns {
-                                                page: data.page_id,
-                                                columns,
-                                            },
-                                        ));
-                                    }
-                                }
-                            });
+                    ui.horizontal_wrapped(|ui| {
+                        for columns in 1..=2 {
+                            if ui
+                                .selectable_label(
+                                    data.gallery_columns == columns,
+                                    format!("{columns} col"),
+                                )
+                                .clicked()
+                                && data.gallery_columns != columns
+                            {
+                                data.gallery_columns = columns;
+                                intents.push(Intent::Action(Action::SetDatabaseGalleryColumns {
+                                    page: data.page_id,
+                                    columns,
+                                }));
+                            }
+                        }
                     });
-                });
+                } else {
+                    ui.horizontal(|ui| {
+                        ui.label("Items per row");
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            egui::ComboBox::from_id_salt(("gallery-columns-options", data.page_id))
+                                .selected_text(format!("{} items/row", data.gallery_columns))
+                                .show_ui(ui, |ui| {
+                                    for columns in 1..=6 {
+                                        if ui
+                                            .selectable_label(
+                                                data.gallery_columns == columns,
+                                                format!("{columns} items/row"),
+                                            )
+                                            .clicked()
+                                            && data.gallery_columns != columns
+                                        {
+                                            data.gallery_columns = columns;
+                                            intents.push(Intent::Action(
+                                                Action::SetDatabaseGalleryColumns {
+                                                    page: data.page_id,
+                                                    columns,
+                                                },
+                                            ));
+                                        }
+                                    }
+                                });
+                        });
+                    });
+                }
                 ui.separator();
                 changed |= ui
                     .checkbox(&mut settings.gallery_show_cover, "Show cover image")

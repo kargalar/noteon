@@ -85,8 +85,14 @@ fn show_text_or_number_editor(
     intents: &mut Vec<Intent>,
 ) {
     let value_id = ("property-value", page, property.id);
+    let edit_id = ui.id().with(value_id);
+    let focus_flag_id = edit_id.with("was-focused");
+    let was_focused = ui
+        .ctx()
+        .data(|d| d.get_temp::<bool>(focus_flag_id))
+        .unwrap_or(false);
     let mut value = read_draft(ui, value_id, &property.value);
-    if !ui.ctx().memory(|m| m.has_focus(ui.id().with(value_id))) && value != property.value {
+    if !ui.ctx().memory(|m| m.has_focus(edit_id)) && !was_focused && value != property.value {
         value = property.value.clone();
     }
 
@@ -114,7 +120,6 @@ fn show_text_or_number_editor(
         (available_width - 16.0).max(80.0)
     };
 
-    let edit_id = ui.id().with(value_id);
     let mut layouter = |ui: &Ui, text: &str, wrap_width: f32| {
         layout_property_value(
             ui,
@@ -136,14 +141,18 @@ fn show_text_or_number_editor(
             .margin(egui::Margin::symmetric(4, 2))
             .desired_width(edit_w),
     );
-    let number_submitted = property.kind == "number"
-        && (response.has_focus() || response.lost_focus())
+    let has_focus = response.has_focus();
+    ui.ctx()
+        .data_mut(|d| d.insert_temp(focus_flag_id, has_focus));
+    let mobile = crate::ui::mobile::is_mobile(ui.ctx());
+    let enter_pressed = (response.has_focus() || response.lost_focus())
         && ui.input(|input| input.key_pressed(egui::Key::Enter));
+    let number_submitted = property.kind == "number" && (enter_pressed || response.lost_focus());
     if number_submitted && !value.trim().is_empty() {
         if let Some(result) = crate::domain::number_expression::evaluate(&value) {
             value = result;
             ui.ctx().request_repaint();
-        } else {
+        } else if enter_pressed {
             response.request_focus();
         }
     }
@@ -153,10 +162,16 @@ fn show_text_or_number_editor(
         && value.trim().parse::<f64>().map_or(true, |n| !n.is_finite());
 
     if has_url_action
-        && ui
-            .small_button(RichText::new("↗").color(palette.accent))
-            .on_hover_text("Open URL")
-            .clicked()
+        && (if mobile {
+            ui.add_sized(
+                [36.0, 36.0],
+                egui::Button::new(RichText::new("↗").size(15.0).color(palette.accent)),
+            )
+        } else {
+            ui.small_button(RichText::new("↗").color(palette.accent))
+                .on_hover_text("Open URL")
+        })
+        .clicked()
     {
         let target_url = value.trim();
         let full_url = if target_url.starts_with("http://") || target_url.starts_with("https://") {

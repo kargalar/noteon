@@ -4,6 +4,7 @@ mod block_clipboard;
 pub mod database;
 pub mod editor;
 pub mod menus;
+pub mod mobile;
 pub mod page_properties;
 pub mod page_transfer;
 pub mod palette;
@@ -107,6 +108,11 @@ pub struct BreadcrumbItem {
 }
 
 pub fn quiet_button(ui: &mut Ui, text: &str, color: Color32) -> Response {
+    let min_size = if mobile::is_mobile(ui.ctx()) {
+        Vec2::new(40.0, 40.0)
+    } else {
+        Vec2::new(28.0, 28.0)
+    };
     ui.scope(|ui| {
         let inactive = &mut ui.visuals_mut().widgets.inactive;
         inactive.weak_bg_fill = Color32::TRANSPARENT;
@@ -114,7 +120,7 @@ pub fn quiet_button(ui: &mut Ui, text: &str, color: Color32) -> Response {
         ui.add(
             egui::Button::new(RichText::new(text).color(color))
                 .frame(true)
-                .min_size(Vec2::new(28.0, 28.0)),
+                .min_size(min_size),
         )
     })
     .inner
@@ -173,7 +179,14 @@ pub fn show_icon_picker_content(
     current_icon: &str,
     selected_icon: &mut Option<String>,
 ) {
-    ui.set_min_width(280.0);
+    let mobile = mobile::is_mobile(ui.ctx());
+    let screen = ui.ctx().screen_rect();
+    if mobile {
+        let picker_w = (screen.width() - 36.0).clamp(240.0, 340.0);
+        ui.set_min_width(picker_w);
+    } else {
+        ui.set_min_width(280.0);
+    }
 
     let tab_id = egui::Id::new(("icon-picker-tab", id_salt));
     let mut active_tab = ui
@@ -234,26 +247,46 @@ pub fn show_icon_picker_content(
         ui.add_space(8.0);
         ui.label(RichText::new("İkon bulunamadı").color(ui.visuals().weak_text_color()));
     } else {
+        let columns = if mobile { 6 } else { 8 };
+        let btn_size = if mobile { 40.0 } else { 30.0 };
+        let img_size = if mobile { 26.0 } else { 22.0 };
+        let max_scroll_h = if mobile {
+            (screen.height() * 0.45).clamp(180.0, 300.0)
+        } else {
+            280.0
+        };
         egui::ScrollArea::vertical()
-            .max_height(280.0)
+            .max_height(max_scroll_h)
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 egui::Grid::new(("icon-picker-grid", id_salt))
-                    .num_columns(8)
-                    .spacing([3.0, 3.0])
+                    .num_columns(columns)
+                    .spacing(if mobile { [4.0, 4.0] } else { [3.0, 3.0] })
                     .show(ui, |ui| {
                         for (index, (name, icon)) in matching_icons.iter().enumerate() {
                             let button_resp = if let Some(source) = emoji_image_source(icon) {
                                 let img = egui::Image::new(source)
-                                    .fit_to_exact_size(egui::vec2(22.0, 22.0));
-                                ui.add_sized([30.0, 30.0], egui::Button::image(img))
+                                    .fit_to_exact_size(egui::vec2(img_size, img_size));
+                                ui.add_sized([btn_size, btn_size], egui::Button::image(img))
                             } else {
                                 let icon_font_size = match active_tab {
-                                    IconTab::Color => 19.0,
-                                    IconTab::Monochrome => 17.0,
+                                    IconTab::Color => {
+                                        if mobile {
+                                            22.0
+                                        } else {
+                                            19.0
+                                        }
+                                    }
+                                    IconTab::Monochrome => {
+                                        if mobile {
+                                            20.0
+                                        } else {
+                                            17.0
+                                        }
+                                    }
                                 };
                                 ui.add_sized(
-                                    [30.0, 30.0],
+                                    [btn_size, btn_size],
                                     egui::Button::new(RichText::new(*icon).size(icon_font_size)),
                                 )
                             };
@@ -264,7 +297,7 @@ pub fn show_icon_picker_content(
                                 });
                                 ui.close_menu();
                             }
-                            if (index + 1) % 8 == 0 {
+                            if (index + 1) % columns == 0 {
                                 ui.end_row();
                             }
                         }

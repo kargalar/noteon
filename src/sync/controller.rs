@@ -1893,11 +1893,7 @@ mod tests {
         );
         let phone_db_id = page(&phone, "Inventory");
         let phone_record_id = phone.database(phone_db_id).unwrap().rows[0].page.id;
-        let phone_cover = phone
-            .page(phone_record_id)
-            .unwrap()
-            .cover_image
-            .unwrap();
+        let phone_cover = phone.page(phone_record_id).unwrap().cover_image.unwrap();
         let expected_record_dir = phone
             .attachment_directory(phone_record_id, &mobile_dir)
             .unwrap();

@@ -335,7 +335,8 @@ pub(super) fn show_text(
                                         });
                                         let is_dragging =
                                             ui.input(|i| i.pointer.is_decidedly_dragging());
-                                        if clicked && !is_dragging {
+                                        let allow_mobile_tap = !crate::ui::mobile::is_mobile(ui.ctx()) || !was_focused;
+                                        if clicked && !is_dragging && allow_mobile_tap {
                                             match &link.link_type {
                                                 crate::ui::editor::links::LinkType::Web { url } => {
                                                     intents.push(Intent::OpenUrl(url.clone()));
@@ -357,8 +358,9 @@ pub(super) fn show_text(
                         for link in &context_links {
                             match &link.link_type {
                                 crate::ui::editor::links::LinkType::Web { url } => {
-                                    let label = if url.len() > 30 {
-                                        format!("🌐  {}...", &url[..27])
+                                    let label = if url.chars().count() > 30 {
+                                        let prefix: String = url.chars().take(27).collect();
+                                        format!("🌐  {prefix}...")
                                     } else {
                                         format!("🌐  {url}")
                                     };

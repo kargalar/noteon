@@ -67,7 +67,12 @@ pub fn show(
         max_width,
     } = target;
     let scope_id = widget_scope.unwrap_or_default();
-    let section_width = max_width.clamp(300.0, 680.0);
+    let mobile = super::mobile::is_mobile(ui.ctx());
+    let section_width = if mobile {
+        max_width.clamp(160.0, 680.0)
+    } else {
+        max_width.clamp(300.0, 680.0)
+    };
     let collapse_id = egui::Id::new(("page-properties-collapsed", page));
     let mut collapsed = ui
         .ctx()
@@ -230,7 +235,7 @@ pub fn show(
                     .data(|d| d.get_temp::<bool>(add_menu_open_id))
                     .unwrap_or(false);
 
-                let is_visible = was_section_hovered || was_hovered || was_menu_open;
+                let is_visible = mobile || was_section_hovered || was_hovered || was_menu_open;
                 let is_highlighted = was_hovered || was_menu_open;
                 let row_bg = if is_highlighted {
                     blend_color(palette.background, palette.hover, 0.55)
@@ -428,6 +433,30 @@ fn show_section_context_menu(
 }
 
 fn show_created_row(ui: &mut Ui, created_at: i64, section_width: f32, palette: Palette) {
+    let mobile = super::mobile::is_mobile(ui.ctx());
+    if mobile || section_width < 360.0 {
+        egui::Frame::new()
+            .fill(Color32::TRANSPARENT)
+            .inner_margin(egui::Margin::symmetric(4, 3))
+            .show(ui, |ui| {
+                ui.set_min_width((section_width - 8.0).max(120.0));
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("🕒  Created")
+                            .font(FontId::proportional(12.0))
+                            .color(palette.muted),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(crate::ui::database::format_date(created_at))
+                                .font(FontId::proportional(13.0))
+                                .color(palette.muted),
+                        );
+                    });
+                });
+            });
+        return;
+    }
     let created_row_id = ui.id().with("created-row-hover");
     let was_hovered = ui
         .ctx()
@@ -516,6 +545,50 @@ fn show_property_row(
     palette: Palette,
     intents: &mut Vec<Intent>,
 ) {
+    let mobile = super::mobile::is_mobile(ui.ctx());
+    if mobile || section_width < 360.0 {
+        let icon = property_icon(&property.kind);
+        let content_w = (section_width - 16.0).max(120.0);
+        egui::Frame::new()
+            .fill(blend_color(palette.background, palette.hover, 0.25))
+            .corner_radius(8)
+            .inner_margin(egui::Margin::symmetric(8, 6))
+            .show(ui, |ui| {
+                ui.set_min_width(content_w);
+                ui.push_id(("page-prop-row-scope", property.id), |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!("{icon}  {}", property.name))
+                                .font(FontId::proportional(12.5))
+                                .color(palette.muted),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.persistent_menu_button(
+                                RichText::new("⋯").size(15.0).color(palette.muted),
+                                |ui| {
+                                    show_property_edit_panel(
+                                        ui, page, property, index, total, busy, palette, intents,
+                                    );
+                                },
+                            );
+                        });
+                    });
+                    ui.add_space(2.0);
+                    ui.allocate_ui_with_layout(
+                        vec2(content_w, 34.0),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            property_value_editor(
+                                ui, page, created_at, property, content_w, busy, palette, intents,
+                            );
+                        },
+                    );
+                });
+            });
+        ui.add_space(4.0);
+        return;
+    }
+
     let row_id = ui.id().with(("prop-row", page, scope_id, property.id));
     let is_row_hovered = ui
         .ctx()

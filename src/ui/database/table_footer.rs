@@ -13,12 +13,12 @@ pub(super) const TABLE_FOOTER_HEIGHT: f32 = 24.0;
 pub(super) fn table_footer_cell(
     ui: &mut Ui,
     width: f32,
+    height: f32,
     palette: Palette,
     _is_first_col: bool,
     add_contents: impl FnOnce(&mut Ui),
 ) {
-    let (rect, response) =
-        ui.allocate_exact_size(egui::vec2(width, TABLE_FOOTER_HEIGHT), egui::Sense::hover());
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
     let hovered = response.hovered() || ui.rect_contains_pointer(rect);
     let fill = if hovered {
         palette.hover
@@ -50,6 +50,7 @@ pub(super) fn table_footer_cell(
     add_contents(&mut child_ui);
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn table_number_footer_cell(
     ui: &mut Ui,
     settings: &mut DatabaseViewSettings,
@@ -57,9 +58,11 @@ pub(super) fn table_number_footer_cell(
     rows: &[&DatabaseRow],
     value_drafts: &HashMap<(i64, i64), String>,
     width: f32,
+    height: f32,
     palette: Palette,
 ) -> bool {
     let mut changed = false;
+    let mobile = crate::ui::mobile::is_mobile(ui.ctx());
     let (database, property) = cell;
     let current_calc = settings
         .table_column_calculations
@@ -67,8 +70,7 @@ pub(super) fn table_number_footer_cell(
         .copied()
         .unwrap_or_default();
 
-    let (rect, response) =
-        ui.allocate_exact_size(egui::vec2(width, TABLE_FOOTER_HEIGHT), egui::Sense::click());
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::click());
     let popup_id = ui.id().with(("table-num-calc-popup", database, property));
     let popup_open = ui.memory(|mem| mem.is_popup_open(popup_id));
     let hovered = response.hovered() || ui.rect_contains_pointer(rect) || popup_open;
@@ -133,7 +135,7 @@ pub(super) fn table_number_footer_cell(
                 .color(palette.text)
                 .strong(),
         );
-    } else if hovered {
+    } else if hovered || mobile {
         child_ui.label(
             RichText::new("Hesapla ▾")
                 .font(FontId::proportional(11.0))

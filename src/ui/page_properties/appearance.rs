@@ -442,23 +442,30 @@ pub fn show_color_palette_grid<F>(
     );
     ui.add_space(3.0);
 
+    let swatch_size = if crate::ui::mobile::is_mobile(ui.ctx()) {
+        30.0
+    } else {
+        22.0
+    };
+    let radius = swatch_size * 0.4;
     egui::Grid::new(ui.id().with("color_palette_grid"))
         .spacing(vec2(6.0, 6.0))
         .show(ui, |ui| {
             for (idx, (name, color)) in PRESET_OPTION_COLORS.iter().enumerate() {
                 let is_selected = current_color == Some(*color);
-                let (rect, resp) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::click());
-                ui.painter().circle_filled(rect.center(), 8.5, *color);
+                let (rect, resp) =
+                    ui.allocate_exact_size(vec2(swatch_size, swatch_size), Sense::click());
+                ui.painter().circle_filled(rect.center(), radius, *color);
                 if is_selected {
                     ui.painter().circle_stroke(
                         rect.center(),
-                        10.0,
+                        radius + 1.5,
                         Stroke::new(2.0_f32, palette.text),
                     );
                 } else if resp.hovered() {
                     ui.painter().circle_stroke(
                         rect.center(),
-                        10.0,
+                        radius + 1.5,
                         Stroke::new(1.5_f32, palette.accent),
                     );
                 }

@@ -159,9 +159,20 @@ pub(super) fn show_table(
         .table_created_width
         .unwrap_or(TABLE_CREATED_WIDTH);
 
+    let mobile = crate::ui::mobile::is_mobile(ui.ctx());
+    let row_h = if mobile { 48.0 } else { TABLE_ROW_HEIGHT };
+    let header_h = if mobile { 42.0 } else { TABLE_HEADER_HEIGHT };
+    let footer_h = if mobile { 36.0 } else { TABLE_FOOTER_HEIGHT };
+    let touch_selecting = mobile
+        && ui
+            .ctx()
+            .data(|d| d.get_temp::<bool>(egui::Id::new(("database-touch-select", data.page_id))))
+            .unwrap_or(false);
+
     ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
 
     let settings = egui::ScrollArea::horizontal()
+        .drag_to_scroll(mobile)
         .auto_shrink([false, false])
         .show(ui, |ui| {
             let name_w = live_column_width(ui, ("name", data.page_id), base_name_w);
@@ -204,6 +215,7 @@ pub(super) fn show_table(
                     created: show_created_at.then_some(created_w),
                     properties: &property_columns,
                 },
+                header_h,
                 busy,
                 palette,
                 intents,
@@ -277,14 +289,14 @@ pub(super) fn show_table(
                 }
             }
 
-            let natural_rows_h = (rows.len() as f32 * TABLE_ROW_HEIGHT).max(TABLE_ROW_HEIGHT);
+            let natural_rows_h = (rows.len() as f32 * row_h).max(row_h);
             let (active_rows_h, fixed_height) = if full_page {
-                let mut footer_height = TABLE_ROW_HEIGHT + TABLE_FOOTER_HEIGHT;
+                let mut footer_height = row_h + footer_h;
                 if !selected_rows.is_empty() {
                     footer_height += selection_actions_height(ui);
                 }
                 (
-                    (ui.available_height() - footer_height).max(TABLE_ROW_HEIGHT),
+                    (ui.available_height() - footer_height).max(row_h),
                     true,
                 )
             } else {
@@ -293,7 +305,7 @@ pub(super) fn show_table(
                     data,
                     natural_rows_h,
                     DEFAULT_TABLE_MAX_ROWS_HEIGHT,
-                    TABLE_ROW_HEIGHT,
+                    row_h,
                 )
             };
 
@@ -307,7 +319,8 @@ pub(super) fn show_table(
                 egui::vec2(table_width, natural_rows_h.min(active_rows_h)),
             );
 
-            if primary_pressed
+            if !mobile
+                && primary_pressed
                 && let Some(pos) = pointer_pos
                 && ui.rect_contains_pointer(rows_area)
                 && !rows_content.contains(pos)
@@ -321,7 +334,7 @@ pub(super) fn show_table(
                 };
             }
 
-            if primary_down && let (Some(anchor), Some(pos)) = (marquee_anchor, pointer_pos) {
+            if !mobile && primary_down && let (Some(anchor), Some(pos)) = (marquee_anchor, pointer_pos) {
                 let delta = (pos - anchor).length();
                 if !marquee_active && delta > 6.0 {
                     marquee_active = true;
@@ -373,29 +386,43 @@ pub(super) fn show_table(
             let focus_record_key = egui::Id::new(("pending-table-focus-record", data.page_id));
             let pending_focus_record: Option<crate::domain::model::PageId> =
                 ui.ctx().data(|d| d.get_temp(focus_record_key));
+            let rename_record_key = egui::Id::new(("mobile-table-rename-record", data.page_id));
+            let mut mobile_renaming: Option<crate::domain::model::PageId> = if mobile {
+                ui.ctx().data(|d| d.get_temp(rename_record_key)).flatten()
+            } else {
+                None
+            };
+            if mobile && let Some(pending_id) = pending_focus_record {
+                mobile_renaming = Some(pending_id);
+                ui.ctx().data_mut(|d| {
+                    d.insert_temp(rename_record_key, Some(pending_id));
+                });
+            }
             let pending_focus_row_idx = pending_focus_record
                 .or(navigation.pending_record())
                 .and_then(|target_id| rows.iter().position(|r| r.page.id == target_id));
 
             let mut vscroll = egui::ScrollArea::vertical()
                 .id_salt(("table-rows-vscroll", data.page_id))
+                .drag_to_scroll(mobile)
                 .max_height(active_rows_h)
                 .min_scrolled_height(active_rows_h)
                 .auto_shrink([false, !fixed_height]);
             if let Some(focus_idx) = pending_focus_row_idx {
-                let target_bottom = (focus_idx + 1) as f32 * TABLE_ROW_HEIGHT;
+                let target_bottom = (focus_idx + 1) as f32 * row_h;
                 let offset = (target_bottom - active_rows_h).max(0.0);
                 vscroll = vscroll.vertical_scroll_offset(offset);
             }
             let mut row_hit_areas = Vec::new();
-            let rows_scroll = vscroll.show_rows(ui, TABLE_ROW_HEIGHT, rows.len(), |ui, visible| {
+            let rows_scroll = vscroll.show_rows(ui, row_h, rows.len(), |ui, visible| {
                 ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
-                for row in &rows[visible] {
+                for row_pos in visible {
+                    let row = rows[row_pos];
                     let row_id = row.page.id;
                     let row_cursor = ui.cursor().min;
                     let row_rect = egui::Rect::from_min_size(
                         row_cursor,
-                        egui::vec2(table_width, TABLE_ROW_HEIGHT),
+                        egui::vec2(table_width, row_h),
                     );
                     row_hit_areas.push((row_id, row_rect.intersect(ui.clip_rect())));
                     if let Some(sel_rect) = selection_rect {
@@ -412,7 +439,8 @@ pub(super) fn show_table(
                         egui::vec2(14.0, 14.0),
                     );
 
-                    if primary_clicked
+                    if !mobile
+                        && primary_clicked
                         && !marquee_active
                         && let Some(pos) = pointer_pos
                         && row_rect.contains(pos)
@@ -460,7 +488,7 @@ pub(super) fn show_table(
                         table_cell(
                             ui,
                             name_w,
-                            TABLE_ROW_HEIGHT,
+                            row_h,
                             palette,
                             true,
                             is_row_selected,
@@ -468,8 +496,267 @@ pub(super) fn show_table(
                                 let hovered = row_hovered || cell_hovered;
                                 let name_cell_rect = egui::Rect::from_min_size(
                                     row_cursor,
-                                    egui::vec2(name_w, TABLE_ROW_HEIGHT),
+                                    egui::vec2(name_w, row_h),
                                 );
+
+                                if mobile {
+                                    let icon = if row.page.icon.is_empty() {
+                                        "📄"
+                                    } else {
+                                        &row.page.icon
+                                    };
+                                    if touch_selecting {
+                                        let mut checked = is_row_selected;
+                                        if ui
+                                            .add_sized(
+                                                [32.0, 32.0],
+                                                egui::Checkbox::without_text(&mut checked),
+                                            )
+                                            .changed()
+                                        {
+                                            if checked {
+                                                selected_rows.insert(row_id);
+                                                anchor_row = Some(row_id);
+                                            } else {
+                                                selected_rows.remove(&row_id);
+                                            }
+                                        }
+                                        ui.add_space(4.0);
+                                    }
+                                    let new_icon = ui
+                                        .allocate_ui_with_layout(
+                                            egui::vec2(28.0, row_h),
+                                            egui::Layout::left_to_right(egui::Align::Center),
+                                            |ui| {
+                                                crate::ui::icon_picker_button(
+                                                    ui,
+                                                    ("table-row-icon", row.page.id),
+                                                    icon,
+                                                    16.0,
+                                                    None,
+                                                )
+                                            },
+                                        )
+                                        .inner;
+                                    if let Some(new_icon) = new_icon {
+                                        intents.push(Intent::Action(
+                                            Action::SetDatabaseRecordIcon {
+                                                page: row.page.id,
+                                                icon: new_icon,
+                                            },
+                                        ));
+                                    }
+                                    ui.add_space(4.0);
+                                    let title = drafts
+                                        .titles
+                                        .entry(row.page.id)
+                                        .or_insert_with(|| row.page.title.clone());
+                                    let title_edit_id =
+                                        egui::Id::new(("table-row-title-edit", row.page.id));
+                                    let actions_w = if touch_selecting { 0.0 } else { 76.0 };
+                                    let avail_title_w = (name_cell_rect.right()
+                                        - ui.cursor().min.x
+                                        - actions_w
+                                        - 6.0)
+                                        .max(40.0);
+
+                                    if mobile_renaming == Some(row.page.id) {
+                                        let edit_w = (avail_title_w - 36.0).max(30.0);
+                                        let resp = ui.add_enabled(
+                                            !busy,
+                                            egui::TextEdit::singleline(title)
+                                                .id(title_edit_id)
+                                                .hint_text(
+                                                    RichText::new(EMPTY_RECORD_NAME)
+                                                        .color(palette.muted),
+                                                )
+                                                .desired_width(edit_w)
+                                                .font(FontId::proportional(14.0)),
+                                        );
+                                        if pending_focus_record == Some(row.page.id) && !busy {
+                                            resp.request_focus();
+                                            ui.ctx().data_mut(|d| {
+                                                d.remove::<crate::domain::model::PageId>(
+                                                    focus_record_key,
+                                                );
+                                            });
+                                        }
+                                        if resp.changed() {
+                                            intents.push(Intent::PageTitleChanged(
+                                                row.page.id,
+                                                title.clone(),
+                                            ));
+                                        }
+                                        let done_btn = ui.add_sized(
+                                            [34.0, 34.0],
+                                            egui::Button::new("✓"),
+                                        );
+                                        let finished = done_btn.clicked()
+                                            || resp.lost_focus()
+                                            || ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                        if finished {
+                                            mobile_renaming = None;
+                                            ui.ctx().data_mut(|d| {
+                                                d.insert_temp::<Option<crate::domain::model::PageId>>(
+                                                    rename_record_key,
+                                                    None,
+                                                );
+                                            });
+                                        }
+                                    } else {
+                                        let display_text = if title.is_empty() {
+                                            EMPTY_RECORD_NAME
+                                        } else {
+                                            title.as_str()
+                                        };
+                                        let text_color = if title.is_empty() {
+                                            palette.muted
+                                        } else {
+                                            palette.text
+                                        };
+                                        let tap_resp = ui.add_sized(
+                                            [avail_title_w, row_h - 4.0],
+                                            egui::Button::new(
+                                                RichText::new(display_text)
+                                                    .size(14.0)
+                                                    .color(text_color),
+                                            )
+                                            .frame(false)
+                                            .wrap_mode(egui::TextWrapMode::Truncate),
+                                        );
+                                        if tap_resp.clicked() && !busy {
+                                            if touch_selecting {
+                                                if is_row_selected {
+                                                    selected_rows.remove(&row_id);
+                                                } else {
+                                                    selected_rows.insert(row_id);
+                                                    anchor_row = Some(row_id);
+                                                }
+                                            } else {
+                                                intents.push(Intent::Open(row.page.id, None));
+                                            }
+                                        }
+                                    }
+
+                                    if !touch_selecting {
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                ui.spacing_mut().item_spacing.x = 4.0;
+                                                ui.push_id(("table-row-menu", row.page.id), |ui| {
+                                                    ui.persistent_menu_button(
+                                                        RichText::new("⋯")
+                                                            .size(16.0)
+                                                            .color(palette.muted),
+                                                        |ui| {
+                                                            if ui.button("↗  Open page").clicked() {
+                                                                intents.push(Intent::Open(
+                                                                    row.page.id,
+                                                                    None,
+                                                                ));
+                                                                ui.close_menu();
+                                                            }
+                                                            if ui.button("✎  Rename").clicked() {
+                                                                ui.ctx().data_mut(|d| {
+                                                                    d.insert_temp(
+                                                                        rename_record_key,
+                                                                        Some(row.page.id),
+                                                                    );
+                                                                });
+                                                                ui.memory_mut(|m| {
+                                                                    m.request_focus(title_edit_id)
+                                                                });
+                                                                ui.close_menu();
+                                                            }
+                                                            if ui
+                                                                .button("🗖  Open in sheet")
+                                                                .clicked()
+                                                            {
+                                                                intents.push(Intent::OpenInDialog(
+                                                                    row.page.id,
+                                                                ));
+                                                                ui.close_menu();
+                                                            }
+                                                            if ui.button("Duplicate").clicked() {
+                                                                intents.push(Intent::Action(
+                                                                    Action::Duplicate(row.page.id),
+                                                                ));
+                                                                ui.close_menu();
+                                                            }
+                                                            if data.sort_key == "manual"
+                                                                && rows.len() > 1
+                                                            {
+                                                                if row_pos > 0
+                                                                    && ui
+                                                                        .button("▲  Move up")
+                                                                        .clicked()
+                                                                {
+                                                                    intents.push(Intent::Action(
+                                                                        Action::ReorderDatabaseRecords {
+                                                                            database: data.page_id,
+                                                                            records: vec![row.page.id],
+                                                                            target: rows[row_pos - 1].page.id,
+                                                                            after: false,
+                                                                        },
+                                                                    ));
+                                                                    ui.close_menu();
+                                                                }
+                                                                if row_pos + 1 < rows.len()
+                                                                    && ui
+                                                                        .button("▼  Move down")
+                                                                        .clicked()
+                                                                {
+                                                                    intents.push(Intent::Action(
+                                                                        Action::ReorderDatabaseRecords {
+                                                                            database: data.page_id,
+                                                                            records: vec![row.page.id],
+                                                                            target: rows[row_pos + 1].page.id,
+                                                                            after: true,
+                                                                        },
+                                                                    ));
+                                                                    ui.close_menu();
+                                                                }
+                                                            }
+                                                            ui.separator();
+                                                            if ui
+                                                                .button(
+                                                                    RichText::new("Move to trash")
+                                                                        .color(palette.danger),
+                                                                )
+                                                                .clicked()
+                                                            {
+                                                                intents.push(Intent::Action(
+                                                                    Action::Trash(row.page.id),
+                                                                ));
+                                                                ui.close_menu();
+                                                            }
+                                                        },
+                                                    );
+                                                });
+                                                let open_resp = ui
+                                                    .push_id(
+                                                        ("table-row-open-page", row.page.id),
+                                                        |ui| {
+                                                            ui.add_sized(
+                                                                [36.0, 34.0],
+                                                                egui::Button::new(
+                                                                    RichText::new("↗")
+                                                                        .size(14.0)
+                                                                        .color(palette.accent),
+                                                                )
+                                                                .corner_radius(8),
+                                                            )
+                                                        },
+                                                    )
+                                                    .inner;
+                                                if open_resp.clicked() {
+                                                    intents.push(Intent::Open(row.page.id, None));
+                                                }
+                                            },
+                                        );
+                                    }
+                                    return;
+                                }
 
                                 let mut sel_box_hit: Option<egui::Rect> = None;
                                 if hovered || is_row_selected {
@@ -668,9 +955,10 @@ pub(super) fn show_table(
                                 }
 
                                 response.persistent_context_menu(|ui| {
-                                    let rows_to_copy: Vec<_> =
+                                    let rows_to_copy: Vec<&DatabaseRow> =
                                         if selected_rows.contains(&row.page.id) {
                                             rows.iter()
+                                                .copied()
                                                 .filter(|row| selected_rows.contains(&row.page.id))
                                                 .collect()
                                         } else {
@@ -820,7 +1108,7 @@ pub(super) fn show_table(
                             table_cell(
                                 ui,
                                 created_w,
-                                TABLE_ROW_HEIGHT,
+                                row_h,
                                 palette,
                                 false,
                                 is_row_selected,
@@ -838,7 +1126,7 @@ pub(super) fn show_table(
                             let (cell_rect, response) = table_cell(
                                 ui,
                                 col_w,
-                                TABLE_ROW_HEIGHT,
+                                row_h,
                                 palette,
                                 false,
                                 is_row_selected,
@@ -942,7 +1230,7 @@ pub(super) fn show_table(
                 }
             });
 
-            let empty_top = (rows_scroll.inner_rect.top() + rows.len() as f32 * TABLE_ROW_HEIGHT
+            let empty_top = (rows_scroll.inner_rect.top() + rows.len() as f32 * row_h
                 - rows_scroll.state.offset.y)
                 .max(rows_scroll.inner_rect.top());
             let empty_bottom = rows_scroll.inner_rect.bottom();
@@ -971,7 +1259,7 @@ pub(super) fn show_table(
                 table_cell(
                     ui,
                     name_w,
-                    TABLE_ROW_HEIGHT,
+                    row_h,
                     palette,
                     true,
                     false,
@@ -982,7 +1270,7 @@ pub(super) fn show_table(
                             palette.muted
                         };
                         let resp = ui.add_sized(
-                            [ui.available_width(), TABLE_ROW_HEIGHT],
+                            [ui.available_width(), row_h],
                             egui::Button::new(
                                 RichText::new("+ New")
                                     .font(FontId::proportional(13.0))
@@ -1001,7 +1289,7 @@ pub(super) fn show_table(
                     table_cell(
                         ui,
                         created_w,
-                        TABLE_ROW_HEIGHT,
+                        row_h,
                         palette,
                         false,
                         false,
@@ -1012,7 +1300,7 @@ pub(super) fn show_table(
                     table_cell(
                         ui,
                         col_w,
-                        TABLE_ROW_HEIGHT,
+                        row_h,
                         palette,
                         false,
                         false,
@@ -1028,13 +1316,14 @@ pub(super) fn show_table(
                 palette,
             );
 
-            if primary_clicked
+            if !mobile
+                && primary_clicked
                 && !is_ctrl
                 && !is_shift
                 && !marquee_active
                 && let Some(pos) = pointer_pos
                 && rows_area.contains(pos)
-                && pos.y > rows_start_cursor.y + (rows.len() as f32 * TABLE_ROW_HEIGHT)
+                && pos.y > rows_start_cursor.y + (rows.len() as f32 * row_h)
             {
                 selected_rows.clear();
                 anchor_row = None;
@@ -1046,7 +1335,7 @@ pub(super) fn show_table(
                 marquee_base.clear();
             }
 
-            if !selected_rows.is_empty() {
+            if !mobile && !selected_rows.is_empty() {
                 let count = selected_rows.len();
                 ui.add_space(SELECTION_ACTIONS_GAP);
                 ui.horizontal(|ui| {
@@ -1098,7 +1387,7 @@ pub(super) fn show_table(
             let mut calc_settings_changed = false;
             let footer = ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
-                table_footer_cell(ui, name_w, palette, true, |ui| {
+                table_footer_cell(ui, name_w, footer_h, palette, true, |ui| {
                     ui.label(
                         RichText::new(format!("Count {}", rows.len()))
                             .font(FontId::proportional(11.0))
@@ -1106,7 +1395,7 @@ pub(super) fn show_table(
                     );
                 });
                 if show_created_at {
-                    table_footer_cell(ui, created_w, palette, false, |_ui| {});
+                    table_footer_cell(ui, created_w, footer_h, palette, false, |_ui| {});
                 }
                 for &(property, col_w) in &property_columns {
                     if property.kind == "number" {
@@ -1117,10 +1406,11 @@ pub(super) fn show_table(
                             &rows,
                             drafts.values,
                             col_w,
+                            footer_h,
                             palette,
                         );
                     } else {
-                        table_footer_cell(ui, col_w, palette, false, |_ui| {});
+                        table_footer_cell(ui, col_w, footer_h, palette, false, |_ui| {});
                     }
                 }
             });
@@ -1133,78 +1423,132 @@ pub(super) fn show_table(
             );
 
             let table_bottom = ui.cursor().min.y;
-            let total_h = (table_bottom - table_top).max(TABLE_HEADER_HEIGHT);
+            let total_h = (table_bottom - table_top).max(header_h);
             let height_changed = !full_page
+                && !mobile
                 && show_vertical_resize_handle(
                     ui,
                     data.page_id,
                     &mut settings.table_height,
                     data_columns_width,
                     active_rows_h,
-                    TABLE_ROW_HEIGHT,
+                    row_h,
                     palette,
                 );
             let mut settings_changed = calc_settings_changed || height_changed;
 
-            let mut boundary_x = table_left + name_w;
+            if !mobile {
+                let mut boundary_x = table_left + name_w;
 
-            if let Some(new_w) = handle_column_resize(
-                ui,
-                ("name", data.page_id),
-                ColumnResize {
-                    x: boundary_x,
-                    vertical_range: table_top..(table_top + total_h),
-                    width: name_w,
-                    minimum_width: TABLE_NAME_MIN_WIDTH,
-                },
-                palette,
-                |ui| auto_fit_name_column(ui, &rows),
-            ) {
-                settings.table_name_width = Some(new_w);
-                settings_changed = true;
-            }
-
-            if show_created_at {
-                boundary_x += created_w;
                 if let Some(new_w) = handle_column_resize(
                     ui,
-                    ("created", data.page_id),
+                    ("name", data.page_id),
                     ColumnResize {
                         x: boundary_x,
                         vertical_range: table_top..(table_top + total_h),
-                        width: created_w,
-                        minimum_width: 80.0,
+                        width: name_w,
+                        minimum_width: TABLE_NAME_MIN_WIDTH,
                     },
                     palette,
-                    |ui| auto_fit_created_column(ui, &rows),
+                    |ui| auto_fit_name_column(ui, &rows),
                 ) {
-                    settings.table_created_width = Some(new_w);
+                    settings.table_name_width = Some(new_w);
                     settings_changed = true;
                 }
-            }
 
-            for &(prop, col_w) in &property_columns {
-                boundary_x += col_w;
-                if let Some(new_w) = handle_column_resize(
-                    ui,
-                    ("prop", data.page_id, prop.id),
-                    ColumnResize {
-                        x: boundary_x,
-                        vertical_range: table_top..(table_top + total_h),
-                        width: col_w,
-                        minimum_width: 64.0,
-                    },
-                    palette,
-                    |ui| auto_fit_property_column(ui, prop, &rows),
-                ) {
-                    settings.table_column_widths.insert(prop.id, new_w);
-                    settings_changed = true;
+                if show_created_at {
+                    boundary_x += created_w;
+                    if let Some(new_w) = handle_column_resize(
+                        ui,
+                        ("created", data.page_id),
+                        ColumnResize {
+                            x: boundary_x,
+                            vertical_range: table_top..(table_top + total_h),
+                            width: created_w,
+                            minimum_width: 80.0,
+                        },
+                        palette,
+                        |ui| auto_fit_created_column(ui, &rows),
+                    ) {
+                        settings.table_created_width = Some(new_w);
+                        settings_changed = true;
+                    }
+                }
+
+                for &(prop, col_w) in &property_columns {
+                    boundary_x += col_w;
+                    if let Some(new_w) = handle_column_resize(
+                        ui,
+                        ("prop", data.page_id, prop.id),
+                        ColumnResize {
+                            x: boundary_x,
+                            vertical_range: table_top..(table_top + total_h),
+                            width: col_w,
+                            minimum_width: 64.0,
+                        },
+                        palette,
+                        |ui| auto_fit_property_column(ui, prop, &rows),
+                    ) {
+                        settings.table_column_widths.insert(prop.id, new_w);
+                        settings_changed = true;
+                    }
                 }
             }
 
             settings_changed.then_some(settings)
         })
         .inner;
+
+    if mobile {
+        let mut selected_rows: std::collections::HashSet<crate::domain::model::PageId> = ui
+            .ctx()
+            .data(|d| d.get_temp(egui::Id::new(("database-selected-rows", data.page_id))))
+            .unwrap_or_default();
+        if !selected_rows.is_empty() {
+            let count = selected_rows.len();
+            ui.add_space(SELECTION_ACTIONS_GAP);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+                ui.label(
+                    RichText::new(format!("{count} selected"))
+                        .strong()
+                        .color(palette.accent),
+                );
+                if ui
+                    .add(egui::Button::new("Duplicate").min_size(egui::vec2(0.0, 38.0)))
+                    .clicked()
+                {
+                    for id in &selected_rows {
+                        intents.push(Intent::Action(Action::Duplicate(*id)));
+                    }
+                }
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new("Delete").color(palette.danger))
+                            .min_size(egui::vec2(0.0, 38.0)),
+                    )
+                    .clicked()
+                {
+                    for id in &selected_rows {
+                        intents.push(Intent::Action(Action::Trash(*id)));
+                    }
+                    selected_rows.clear();
+                }
+                if ui
+                    .add(egui::Button::new("Clear").min_size(egui::vec2(0.0, 38.0)))
+                    .clicked()
+                {
+                    selected_rows.clear();
+                }
+            });
+            ui.ctx().data_mut(|d| {
+                d.insert_temp(
+                    egui::Id::new(("database-selected-rows", data.page_id)),
+                    selected_rows,
+                );
+            });
+        }
+    }
 
     if let Some(settings) = settings {
         data.view_settings = settings.clone();
@@ -1222,10 +1566,12 @@ struct HeaderColumns<'a> {
     properties: &'a [(&'a DatabaseProperty, f32)],
 }
 
+#[allow(clippy::too_many_arguments)]
 fn show_table_header(
     ui: &mut Ui,
     data: &DatabaseData,
     columns: HeaderColumns<'_>,
+    header_h: f32,
     busy: bool,
     palette: Palette,
     intents: &mut Vec<Intent>,
@@ -1233,56 +1579,40 @@ fn show_table_header(
 ) -> egui::Rect {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
-        table_cell(
-            ui,
-            columns.name,
-            TABLE_HEADER_HEIGHT,
-            palette,
-            true,
-            false,
-            |ui, _| {
-                show_sort_header(ui, data, "title", "Aa  Name", palette, intents);
-            },
-        );
+        table_cell(ui, columns.name, header_h, palette, true, false, |ui, _| {
+            show_sort_header(ui, data, "title", "Aa  Name", header_h, palette, intents);
+        });
         if let Some(width) = columns.created {
-            table_cell(
-                ui,
-                width,
-                TABLE_HEADER_HEIGHT,
-                palette,
-                false,
-                false,
-                |ui, _| {
-                    show_sort_header(ui, data, "created_at", "🕒  Created", palette, intents);
-                },
-            );
+            table_cell(ui, width, header_h, palette, false, false, |ui, _| {
+                show_sort_header(
+                    ui,
+                    data,
+                    "created_at",
+                    "🕒  Created",
+                    header_h,
+                    palette,
+                    intents,
+                );
+            });
         }
         for &(property, width) in columns.properties {
-            table_cell(
-                ui,
-                width,
-                TABLE_HEADER_HEIGHT,
-                palette,
-                false,
-                false,
-                |ui, hovered| {
-                    show_property_header(
-                        ui,
-                        data,
-                        property,
-                        PropertyEditorStyle {
-                            width,
-                            busy,
-                            palette,
-                        },
-                        hovered,
-                        intents,
-                        drafts,
-                    );
-                },
-            );
+            table_cell(ui, width, header_h, palette, false, false, |ui, hovered| {
+                show_property_header(
+                    ui,
+                    data,
+                    property,
+                    PropertyEditorStyle {
+                        width,
+                        busy,
+                        palette,
+                    },
+                    hovered,
+                    intents,
+                    drafts,
+                );
+            });
         }
-        show_add_property_header(ui, data, palette, intents);
+        show_add_property_header(ui, data, header_h, palette, intents);
     })
     .response
     .rect
@@ -1293,6 +1623,7 @@ fn show_sort_header(
     data: &DatabaseData,
     key: &str,
     label: &str,
+    header_h: f32,
     palette: Palette,
     intents: &mut Vec<Intent>,
 ) {
@@ -1302,7 +1633,7 @@ fn show_sort_header(
         ("", palette.muted)
     };
     let response = ui.add_sized(
-        [ui.available_width(), TABLE_HEADER_HEIGHT],
+        [ui.available_width(), header_h],
         egui::Button::new(
             RichText::new(format!("{label}{arrow}"))
                 .font(FontId::proportional(12.5))
@@ -1319,12 +1650,14 @@ fn show_sort_header(
 fn show_add_property_header(
     ui: &mut Ui,
     data: &DatabaseData,
+    header_h: f32,
     palette: Palette,
     intents: &mut Vec<Intent>,
 ) {
-    // Hover-only "+ Property" cell on the right of the header
+    let mobile = crate::ui::mobile::is_mobile(ui.ctx());
+    // Hover-only "+ Property" cell on the right of the header on desktop; always visible on mobile.
     let (add_rect, add_resp) = ui.allocate_exact_size(
-        egui::vec2(TABLE_ADD_PROP_WIDTH, TABLE_HEADER_HEIGHT),
+        egui::vec2(TABLE_ADD_PROP_WIDTH, header_h),
         egui::Sense::hover(),
     );
     let popup_open_id = ui.id().with(("add-prop-popup-open", data.page_id));
@@ -1332,7 +1665,8 @@ fn show_add_property_header(
         .ctx()
         .data(|d| d.get_temp::<bool>(popup_open_id))
         .unwrap_or(false);
-    let show_add = add_resp.hovered()
+    let show_add = mobile
+        || add_resp.hovered()
         || was_open
         || ui.rect_contains_pointer(add_rect.expand2(egui::vec2(18.0, 12.0)));
     let stroke = egui::Stroke::new(1.0_f32, table_border_color(palette));

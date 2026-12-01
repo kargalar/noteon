@@ -14,9 +14,14 @@ pub fn show_property_type_picker(
     busy: bool,
     palette: Palette,
 ) -> Option<&'static str> {
-    let col_w = 148.0;
+    let mobile = crate::ui::mobile::is_mobile(ui.ctx());
     let col_gap = 6.0;
-    let total_w = col_w * 2.0 + col_gap;
+    let total_w = if mobile {
+        (ui.ctx().screen_rect().width() - 48.0).clamp(210.0, 302.0)
+    } else {
+        148.0 * 2.0 + col_gap
+    };
+    let col_w = if mobile { total_w - 8.0 } else { 148.0 };
     ui.set_min_width(total_w);
     ui.set_max_width(total_w);
 
@@ -27,7 +32,7 @@ pub fn show_property_type_picker(
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
         ui.add_space(4.0);
-        let edit_w = if query.is_empty() { 265.0 } else { 248.0 };
+        let edit_w = (total_w - if query.is_empty() { 30.0 } else { 46.0 }).max(100.0);
         let resp = ui.add_enabled(
             !busy,
             egui::TextEdit::singleline(&mut query)
@@ -78,6 +83,7 @@ pub fn show_property_type_picker(
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing = vec2(col_gap, 2.0);
 
+            let row_h = if mobile { 40.0 } else { 28.0 };
             let render_pair =
                 |ui: &mut Ui,
                  pair: &[(&'static str, &'static str)],
@@ -87,7 +93,7 @@ pub fn show_property_type_picker(
                         for &(kind, label) in pair {
                             let is_selected = current_kind == Some(kind);
                             let (rect, resp) =
-                                ui.allocate_exact_size(vec2(col_w, 28.0), Sense::click());
+                                ui.allocate_exact_size(vec2(col_w, row_h), Sense::click());
                             let hovered = !busy && resp.hovered();
                             if hovered {
                                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -147,6 +153,7 @@ pub fn show_property_type_picker(
                     });
                 };
 
+            let chunk = if mobile { 1 } else { 2 };
             if query_lower.is_empty() {
                 for (group_idx, group) in PROPERTY_TYPE_GROUPS.iter().enumerate() {
                     if group_idx > 0 {
@@ -154,7 +161,7 @@ pub fn show_property_type_picker(
                         ui.separator();
                         ui.add_space(4.0);
                     }
-                    for pair in group.chunks(2) {
+                    for pair in group.chunks(chunk) {
                         render_pair(ui, pair, &mut selected_kind);
                     }
                 }
@@ -174,7 +181,7 @@ pub fn show_property_type_picker(
                             .color(palette.muted),
                     );
                 } else {
-                    for pair in matches.chunks(2) {
+                    for pair in matches.chunks(chunk) {
                         render_pair(ui, pair, &mut selected_kind);
                     }
                 }

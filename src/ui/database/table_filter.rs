@@ -20,14 +20,20 @@ pub(super) fn show_table_find_bar(ui: &mut Ui, data: &DatabaseData, palette: Pal
         .data(|state| state.get_temp::<String>(query_id))
         .unwrap_or_default();
     let mut close = false;
+    let mobile = crate::ui::mobile::is_mobile(ui.ctx());
 
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.label(RichText::new("⌕").color(palette.muted));
+        let input_w = if mobile {
+            (ui.available_width() - 96.0).max(110.0)
+        } else {
+            240.0
+        };
         let response = ui.add(
             egui::TextEdit::singleline(&mut query)
                 .id(query_id)
                 .hint_text("Tabloda ara…")
-                .desired_width(240.0),
+                .desired_width(input_w),
         );
         if ui
             .ctx()
@@ -53,11 +59,16 @@ pub(super) fn show_table_find_bar(ui: &mut Ui, data: &DatabaseData, palette: Pal
                     .color(palette.muted),
             );
         }
-        if ui
-            .add(egui::Button::new(RichText::new("×").color(palette.muted)).frame(false))
-            .on_hover_text("Kapat (Esc)")
-            .clicked()
-        {
+        let close_btn = if mobile {
+            ui.add_sized(
+                [38.0, 38.0],
+                egui::Button::new(RichText::new("×").size(18.0).color(palette.muted)),
+            )
+        } else {
+            ui.add(egui::Button::new(RichText::new("×").color(palette.muted)).frame(false))
+                .on_hover_text("Kapat (Esc)")
+        };
+        if close_btn.clicked() {
             close = true;
         }
     });

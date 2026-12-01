@@ -20,7 +20,13 @@ pub fn show_property_edit_menu(
     intents: &mut Vec<Intent>,
     drafts: &mut Drafts<'_>,
 ) {
-    ui.set_min_width(245.0);
+    let mobile = crate::ui::mobile::is_mobile(ui.ctx());
+    let menu_w = if mobile {
+        (ui.ctx().screen_rect().width() - 48.0).clamp(200.0, 260.0)
+    } else {
+        245.0
+    };
+    ui.set_min_width(menu_w);
     let draft = drafts
         .properties
         .entry(property.id)
@@ -292,10 +298,16 @@ pub fn add_property_menu(ui: &mut Ui, data: &DatabaseData, intents: &mut Vec<Int
         .data(|d| d.get_temp::<String>(name_id))
         .unwrap_or_default();
 
+    let mobile = crate::ui::mobile::is_mobile(ui.ctx());
+    let name_w = if mobile {
+        (ui.ctx().screen_rect().width() - 56.0).clamp(180.0, 280.0)
+    } else {
+        296.0
+    };
     let name_resp = ui.add(
         egui::TextEdit::singleline(&mut name)
             .hint_text("Type a property name…")
-            .desired_width(296.0),
+            .desired_width(name_w),
     );
     if name_resp.changed() {
         ui.ctx().data_mut(|d| d.insert_temp(name_id, name.clone()));

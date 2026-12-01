@@ -8,8 +8,14 @@ use crate::ui::palette::Palette;
 
 use super::board::DEFAULT_BOARD_MAX_CARDS_HEIGHT;
 use super::table_columns::{DEFAULT_TABLE_MAX_ROWS_HEIGHT, TABLE_HEADER_HEIGHT, TABLE_ROW_HEIGHT};
+use super::table_footer::TABLE_FOOTER_HEIGHT;
 
 pub(super) const DEFAULT_GALLERY_MAX_HEIGHT: f32 = 760.0;
+pub(super) const SELECTION_ACTIONS_GAP: f32 = 6.0;
+
+pub(super) fn selection_actions_height(ui: &Ui) -> f32 {
+    SELECTION_ACTIONS_GAP + ui.spacing().interact_size.y + ui.spacing().item_spacing.y
+}
 
 pub(super) fn resolve_vertical_height(
     ui: &Ui,
@@ -170,7 +176,8 @@ pub fn desired_embedded_height(ui: &Ui, data: &DatabaseData) -> f32 {
                 DEFAULT_TABLE_MAX_ROWS_HEIGHT,
                 TABLE_ROW_HEIGHT,
             );
-            let table_total = TABLE_HEADER_HEIGHT + rows_h + TABLE_ROW_HEIGHT + 24.0 + 24.0;
+            let table_total =
+                TABLE_HEADER_HEIGHT + rows_h + TABLE_ROW_HEIGHT + TABLE_FOOTER_HEIGHT + 24.0;
             (chrome_height + table_total).clamp(180.0, 2600.0)
         }
         DatabaseView::Gallery => {

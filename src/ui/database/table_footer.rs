@@ -8,6 +8,8 @@ use crate::ui::palette::Palette;
 
 use super::shared::table_border_color;
 
+pub(super) const TABLE_FOOTER_HEIGHT: f32 = 24.0;
+
 pub(super) fn table_footer_cell(
     ui: &mut Ui,
     width: f32,
@@ -15,7 +17,8 @@ pub(super) fn table_footer_cell(
     _is_first_col: bool,
     add_contents: impl FnOnce(&mut Ui),
 ) {
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 24.0), egui::Sense::hover());
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(width, TABLE_FOOTER_HEIGHT), egui::Sense::hover());
     let hovered = response.hovered() || ui.rect_contains_pointer(rect);
     let fill = if hovered {
         palette.hover
@@ -64,7 +67,8 @@ pub(super) fn table_number_footer_cell(
         .copied()
         .unwrap_or_default();
 
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 24.0), egui::Sense::click());
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(width, TABLE_FOOTER_HEIGHT), egui::Sense::click());
     let popup_id = ui.id().with(("table-num-calc-popup", database, property));
     let popup_open = ui.memory(|mem| mem.is_popup_open(popup_id));
     let hovered = response.hovered() || ui.rect_contains_pointer(rect) || popup_open;

@@ -165,7 +165,6 @@ fn show_inner(
             ui.add_space(20.0);
             if !breadcrumbs.is_empty() {
                 ui.horizontal(|ui| {
-                    ui.add_space(44.0);
                     for item in breadcrumbs {
                         let label = if !item.icon.is_empty() {
                             format!("{}  {}", item.icon, item.title)
@@ -204,7 +203,6 @@ fn show_inner(
             }
 
             ui.horizontal(|ui| {
-                ui.add_space(44.0);
                 let current_icon = if !data.icon.is_empty() {
                     &data.icon
                 } else {
@@ -224,7 +222,7 @@ fn show_inner(
                     }));
                 }
                 ui.add_space(10.0);
-                let title_width = (ui.available_width() - 88.0).max(120.0);
+                let title_width = ui.available_width().max(0.0);
                 show_title(ui, data, busy, 30.0, title_width, intents);
             });
             ui.add_space(16.0);
@@ -268,184 +266,165 @@ fn show_inner(
             ui.add_space(6.0);
         }
 
-        let horizontal_margin = if full_page { 44 } else { 0 };
-        egui::Frame::NONE
-            .inner_margin(egui::Margin::symmetric(horizontal_margin, 0))
-            .show(ui, |ui| {
-                ui.vertical(|ui| {
-                    ui.horizontal(|ui| {
-                        for view in [
-                            DatabaseView::Table,
-                            DatabaseView::Board,
-                            DatabaseView::Gallery,
-                        ] {
-                            let selected = data.view == view;
-                            let icon = match view {
-                                DatabaseView::Table => "⊞",
-                                DatabaseView::Board => "☷",
-                                DatabaseView::Gallery => "🗂",
-                            };
-                            let tab_text = format!("{icon}  {}", view.label());
-                            let fill = if selected {
-                                palette.accent_soft
-                            } else {
-                                Color32::TRANSPARENT
-                            };
-                            let stroke = if selected {
-                                egui::Stroke::new(1.0_f32, palette.accent.linear_multiply(0.4))
-                            } else {
-                                egui::Stroke::NONE
-                            };
-                            let text_color = if selected {
-                                palette.text
-                            } else {
-                                palette.muted
-                            };
-                            let button = egui::Button::new(
-                                RichText::new(tab_text)
-                                    .font(FontId::proportional(13.0))
-                                    .color(text_color)
-                                    .strong(),
-                            )
-                            .fill(fill)
-                            .stroke(stroke)
-                            .corner_radius(5);
-                            if ui.add(button).clicked() && !selected {
-                                intents.push(Intent::Action(Action::SetDatabaseView {
-                                    page: data.page_id,
-                                    view,
-                                }));
-                            }
-                        }
+        ui.vertical(|ui| {
+            ui.horizontal(|ui| {
+                for view in [
+                    DatabaseView::Table,
+                    DatabaseView::Board,
+                    DatabaseView::Gallery,
+                ] {
+                    let selected = data.view == view;
+                    let icon = match view {
+                        DatabaseView::Table => "⊞",
+                        DatabaseView::Board => "☷",
+                        DatabaseView::Gallery => "🗂",
+                    };
+                    let tab_text = format!("{icon}  {}", view.label());
+                    let fill = if selected {
+                        palette.accent_soft
+                    } else {
+                        Color32::TRANSPARENT
+                    };
+                    let stroke = if selected {
+                        egui::Stroke::new(1.0_f32, palette.accent.linear_multiply(0.4))
+                    } else {
+                        egui::Stroke::NONE
+                    };
+                    let text_color = if selected {
+                        palette.text
+                    } else {
+                        palette.muted
+                    };
+                    let button = egui::Button::new(
+                        RichText::new(tab_text)
+                            .font(FontId::proportional(13.0))
+                            .color(text_color)
+                            .strong(),
+                    )
+                    .fill(fill)
+                    .stroke(stroke)
+                    .corner_radius(5);
+                    if ui.add(button).clicked() && !selected {
+                        intents.push(Intent::Action(Action::SetDatabaseView {
+                            page: data.page_id,
+                            view,
+                        }));
+                    }
+                }
 
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let new_btn = primary_button("+ New record", palette);
-                            let new_clicked = ui.add_enabled(!busy, new_btn).clicked();
-                            if new_clicked {
-                                intents.push(Intent::Action(Action::CreateDatabaseRecord(
-                                    data.page_id,
-                                )));
-                            }
-
-                            if data.view != DatabaseView::Table {
-                                ui.persistent_menu_button(
-                                    RichText::new("+ Property")
-                                        .font(FontId::proportional(13.0))
-                                        .color(palette.muted),
-                                    |ui| {
-                                        add_property_menu(ui, data, intents);
-                                    },
-                                );
-                            }
-
-                            show_view_options(ui, data, intents);
-
-                            let sort_name = sort_key_label(data);
-                            let direction_arrow = if data.sort_key == "manual" {
-                                ""
-                            } else if data.sort_descending {
-                                " ▼"
-                            } else {
-                                " ▲"
-                            };
-                            ui.persistent_menu_button(
-                                RichText::new(format!("⇅ Sort: {sort_name}{direction_arrow}"))
-                                    .font(FontId::proportional(12.5))
-                                    .color(palette.muted),
-                                |ui| {
-                                    ui.label(RichText::new("Sort by").small().color(palette.muted));
-                                    for (label, key) in [
-                                        ("Custom", "manual"),
-                                        ("Name", "title"),
-                                        ("Created", "created_at"),
-                                    ] {
-                                        let is_selected = data.sort_key == key;
-                                        if ui.selectable_label(is_selected, label).clicked() {
-                                            if key == "manual" {
-                                                intents.push(Intent::Action(
-                                                    Action::SetDatabaseSort {
-                                                        page: data.page_id,
-                                                        key: "manual".into(),
-                                                        descending: false,
-                                                    },
-                                                ));
-                                            } else {
-                                                toggle_sort(data, key, intents);
-                                            }
-                                        }
-                                    }
-                                    for property in &data.properties {
-                                        let key = property.id.to_string();
-                                        let is_selected = data.sort_key == key;
-                                        if ui
-                                            .selectable_label(is_selected, &property.name)
-                                            .clicked()
-                                        {
-                                            toggle_sort(data, &key, intents);
-                                        }
-                                    }
-                                    if data.sort_key != "manual" {
-                                        ui.separator();
-                                        ui.label(
-                                            RichText::new("Direction").small().color(palette.muted),
-                                        );
-                                        if ui
-                                            .selectable_label(
-                                                !data.sort_descending,
-                                                "Ascending (▲)",
-                                            )
-                                            .clicked()
-                                            && data.sort_descending
-                                        {
-                                            intents.push(Intent::Action(Action::SetDatabaseSort {
-                                                page: data.page_id,
-                                                key: data.sort_key.clone(),
-                                                descending: false,
-                                            }));
-                                        }
-                                        if ui
-                                            .selectable_label(
-                                                data.sort_descending,
-                                                "Descending (▼)",
-                                            )
-                                            .clicked()
-                                            && !data.sort_descending
-                                        {
-                                            intents.push(Intent::Action(Action::SetDatabaseSort {
-                                                page: data.page_id,
-                                                key: data.sort_key.clone(),
-                                                descending: true,
-                                            }));
-                                        }
-                                    }
-                                },
-                            );
-                        });
-                    });
-
-                    if data.view == DatabaseView::Table {
-                        show_table_find_bar(ui, data, palette);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let new_btn = primary_button("+ New record", palette);
+                    let new_clicked = ui.add_enabled(!busy, new_btn).clicked();
+                    if new_clicked {
+                        intents.push(Intent::Action(Action::CreateDatabaseRecord(data.page_id)));
                     }
 
-                    ui.add_space(8.0);
-                    let divider_stroke =
-                        egui::Stroke::new(1.0_f32, palette.border.linear_multiply(0.4));
-                    let avail_w = ui.available_width();
-                    let (divider_rect, _) =
-                        ui.allocate_exact_size(egui::vec2(avail_w, 1.0), egui::Sense::hover());
-                    ui.painter().line_segment(
-                        [divider_rect.left_top(), divider_rect.right_top()],
-                        divider_stroke,
+                    if data.view != DatabaseView::Table {
+                        ui.persistent_menu_button(
+                            RichText::new("+ Property")
+                                .font(FontId::proportional(13.0))
+                                .color(palette.muted),
+                            |ui| {
+                                add_property_menu(ui, data, intents);
+                            },
+                        );
+                    }
+
+                    show_view_options(ui, data, intents);
+
+                    let sort_name = sort_key_label(data);
+                    let direction_arrow = if data.sort_key == "manual" {
+                        ""
+                    } else if data.sort_descending {
+                        " ▼"
+                    } else {
+                        " ▲"
+                    };
+                    ui.persistent_menu_button(
+                        RichText::new(format!("⇅ Sort: {sort_name}{direction_arrow}"))
+                            .font(FontId::proportional(12.5))
+                            .color(palette.muted),
+                        |ui| {
+                            ui.label(RichText::new("Sort by").small().color(palette.muted));
+                            for (label, key) in [
+                                ("Custom", "manual"),
+                                ("Name", "title"),
+                                ("Created", "created_at"),
+                            ] {
+                                let is_selected = data.sort_key == key;
+                                if ui.selectable_label(is_selected, label).clicked() {
+                                    if key == "manual" {
+                                        intents.push(Intent::Action(Action::SetDatabaseSort {
+                                            page: data.page_id,
+                                            key: "manual".into(),
+                                            descending: false,
+                                        }));
+                                    } else {
+                                        toggle_sort(data, key, intents);
+                                    }
+                                }
+                            }
+                            for property in &data.properties {
+                                let key = property.id.to_string();
+                                let is_selected = data.sort_key == key;
+                                if ui.selectable_label(is_selected, &property.name).clicked() {
+                                    toggle_sort(data, &key, intents);
+                                }
+                            }
+                            if data.sort_key != "manual" {
+                                ui.separator();
+                                ui.label(RichText::new("Direction").small().color(palette.muted));
+                                if ui
+                                    .selectable_label(!data.sort_descending, "Ascending (▲)")
+                                    .clicked()
+                                    && data.sort_descending
+                                {
+                                    intents.push(Intent::Action(Action::SetDatabaseSort {
+                                        page: data.page_id,
+                                        key: data.sort_key.clone(),
+                                        descending: false,
+                                    }));
+                                }
+                                if ui
+                                    .selectable_label(data.sort_descending, "Descending (▼)")
+                                    .clicked()
+                                    && !data.sort_descending
+                                {
+                                    intents.push(Intent::Action(Action::SetDatabaseSort {
+                                        page: data.page_id,
+                                        key: data.sort_key.clone(),
+                                        descending: true,
+                                    }));
+                                }
+                            }
+                        },
                     );
-                    ui.add_space(8.0);
-
-                    match data.view {
-                        DatabaseView::Table => show_table(ui, data, busy, palette, intents, drafts),
-                        DatabaseView::Gallery => show_gallery(ui, data, busy, palette, intents),
-                        DatabaseView::Board => show_board(ui, data, busy, palette, intents),
-                    }
                 });
             });
+
+            if data.view == DatabaseView::Table {
+                show_table_find_bar(ui, data, palette);
+            }
+
+            ui.add_space(8.0);
+            let divider_stroke = egui::Stroke::new(1.0_f32, palette.border.linear_multiply(0.4));
+            let avail_w = ui.available_width();
+            let (divider_rect, _) =
+                ui.allocate_exact_size(egui::vec2(avail_w, 1.0), egui::Sense::hover());
+            ui.painter().line_segment(
+                [divider_rect.left_top(), divider_rect.right_top()],
+                divider_stroke,
+            );
+            ui.add_space(8.0);
+
+            match data.view {
+                DatabaseView::Table => {
+                    show_table(ui, data, busy, palette, intents, drafts, full_page)
+                }
+                DatabaseView::Gallery => show_gallery(ui, data, busy, palette, intents, full_page),
+                DatabaseView::Board => show_board(ui, data, busy, palette, intents, full_page),
+            }
+        });
     });
     if let Some(payload) =
         egui::DragAndDrop::payload::<crate::ui::page_transfer::PageDragPayload>(ui.ctx())

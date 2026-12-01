@@ -11,7 +11,10 @@ use crate::worker::Action;
 
 use crate::ui::{Intent, ThemeSection, palette::Palette};
 
-use super::layout::{resolve_vertical_height, show_vertical_resize_handle};
+use super::layout::{
+    SELECTION_ACTIONS_GAP, resolve_vertical_height, selection_actions_height,
+    show_vertical_resize_handle,
+};
 use super::property_menu::add_property_menu;
 use super::property_value::{PropertyEditorStyle, property_editor};
 use super::shared::{EMPTY_RECORD_NAME, format_date, table_border_color};
@@ -23,7 +26,7 @@ use super::table_columns::{
     auto_fit_property_column, handle_column_resize, live_column_width, show_property_header,
 };
 use super::table_filter::table_row_matches;
-use super::table_footer::{table_footer_cell, table_number_footer_cell};
+use super::table_footer::{TABLE_FOOTER_HEIGHT, table_footer_cell, table_number_footer_cell};
 use super::{Drafts, toggle_sort};
 
 pub(super) fn delete_selected_table_rows(ui: &Ui, data: &DatabaseData, intents: &mut Vec<Intent>) {
@@ -107,6 +110,7 @@ pub(super) fn show_table(
     palette: Palette,
     intents: &mut Vec<Intent>,
     drafts: &mut Drafts<'_>,
+    full_page: bool,
 ) {
     let query = ui
         .ctx()
@@ -274,13 +278,24 @@ pub(super) fn show_table(
             }
 
             let natural_rows_h = (rows.len() as f32 * TABLE_ROW_HEIGHT).max(TABLE_ROW_HEIGHT);
-            let (active_rows_h, has_custom_height) = resolve_vertical_height(
-                ui,
-                data,
-                natural_rows_h,
-                DEFAULT_TABLE_MAX_ROWS_HEIGHT,
-                TABLE_ROW_HEIGHT,
-            );
+            let (active_rows_h, fixed_height) = if full_page {
+                let mut footer_height = TABLE_ROW_HEIGHT + TABLE_FOOTER_HEIGHT;
+                if !selected_rows.is_empty() {
+                    footer_height += selection_actions_height(ui);
+                }
+                (
+                    (ui.available_height() - footer_height).max(TABLE_ROW_HEIGHT),
+                    true,
+                )
+            } else {
+                resolve_vertical_height(
+                    ui,
+                    data,
+                    natural_rows_h,
+                    DEFAULT_TABLE_MAX_ROWS_HEIGHT,
+                    TABLE_ROW_HEIGHT,
+                )
+            };
 
             let rows_start_cursor = ui.cursor().min;
             let rows_area = egui::Rect::from_min_size(
@@ -366,7 +381,7 @@ pub(super) fn show_table(
                 .id_salt(("table-rows-vscroll", data.page_id))
                 .max_height(active_rows_h)
                 .min_scrolled_height(active_rows_h)
-                .auto_shrink([false, !has_custom_height]);
+                .auto_shrink([false, !fixed_height]);
             if let Some(focus_idx) = pending_focus_row_idx {
                 let target_bottom = (focus_idx + 1) as f32 * TABLE_ROW_HEIGHT;
                 let offset = (target_bottom - active_rows_h).max(0.0);
@@ -1035,7 +1050,7 @@ pub(super) fn show_table(
 
             if !selected_rows.is_empty() {
                 let count = selected_rows.len();
-                ui.add_space(6.0);
+                ui.add_space(SELECTION_ACTIONS_GAP);
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new(format!(
@@ -1121,15 +1136,16 @@ pub(super) fn show_table(
 
             let table_bottom = ui.cursor().min.y;
             let total_h = (table_bottom - table_top).max(TABLE_HEADER_HEIGHT);
-            let height_changed = show_vertical_resize_handle(
-                ui,
-                data.page_id,
-                &mut settings.table_height,
-                data_columns_width,
-                active_rows_h,
-                TABLE_ROW_HEIGHT,
-                palette,
-            );
+            let height_changed = !full_page
+                && show_vertical_resize_handle(
+                    ui,
+                    data.page_id,
+                    &mut settings.table_height,
+                    data_columns_width,
+                    active_rows_h,
+                    TABLE_ROW_HEIGHT,
+                    palette,
+                );
             let mut settings_changed = calc_settings_changed || height_changed;
 
             let mut boundary_x = table_left + name_w;

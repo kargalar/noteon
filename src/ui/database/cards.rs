@@ -8,8 +8,8 @@ use crate::worker::Action;
 use crate::ui::{Intent, ThemeSection, palette::Palette, primary_button};
 
 use super::layout::{
-    DEFAULT_GALLERY_MAX_HEIGHT, gallery_card_metrics, resolve_vertical_height,
-    show_vertical_resize_handle,
+    DEFAULT_GALLERY_MAX_HEIGHT, SELECTION_ACTIONS_GAP, gallery_card_metrics,
+    resolve_vertical_height, selection_actions_height, show_vertical_resize_handle,
 };
 use super::shared::format_date;
 
@@ -19,9 +19,10 @@ pub(super) fn show_gallery(
     busy: bool,
     palette: Palette,
     intents: &mut Vec<Intent>,
+    full_page: bool,
 ) {
     let cols = usize::from(data.gallery_columns);
-    show_cards(ui, data, busy, palette, intents, cols);
+    show_cards(ui, data, busy, palette, intents, cols, full_page);
 }
 
 pub(super) fn show_cards(
@@ -31,6 +32,7 @@ pub(super) fn show_cards(
     palette: Palette,
     intents: &mut Vec<Intent>,
     columns: usize,
+    full_page: bool,
 ) {
     let rows = &data.rows;
     let selection_id = egui::Id::new(("database-selected-rows", data.page_id));
@@ -90,8 +92,6 @@ pub(super) fn show_cards(
         }
     }
 
-    let columns = columns.max(1);
-    let row_count = rows.len().div_ceil(columns);
     let gallery = data.view == DatabaseView::Gallery;
     let settings = &data.view_settings;
     let show_cover = gallery && settings.gallery_show_cover;
@@ -109,17 +109,48 @@ pub(super) fn show_cards(
     };
     let (card_height, row_gap) = gallery_card_metrics(data, gallery);
     let col_gap = 12.0;
-    let total_width = (ui.available_width() - 12.0).max(200.0);
-    let card_width =
-        ((total_width - col_gap * columns.saturating_sub(1) as f32) / columns as f32).max(110.0);
+    let min_card_width = 110.0;
+    let columns = columns.max(1);
+    let available_width = ui.available_width() - col_gap;
+    let (total_width, columns) = if full_page {
+        let width = available_width.max(1.0);
+        let fitting_columns = ((width + col_gap) / (min_card_width + col_gap)) as usize;
+        (width, columns.min(fitting_columns.max(1)))
+    } else {
+        (available_width.max(200.0), columns)
+    };
+    let card_width = (total_width - col_gap * (columns - 1) as f32) / columns as f32;
+    let card_width = if full_page {
+        card_width
+    } else {
+        card_width.max(min_card_width)
+    };
+    let row_count = rows.len().div_ceil(columns);
 
     let natural_h = if row_count == 0 {
         card_height
     } else {
         row_count as f32 * card_height + row_count.saturating_sub(1) as f32 * row_gap
     };
-    let (active_h, has_custom_height) =
-        resolve_vertical_height(ui, data, natural_h, DEFAULT_GALLERY_MAX_HEIGHT, card_height);
+    let new_record_height = 34.0;
+    let new_record_gap = 6.0;
+    let (active_h, fixed_height) = if full_page {
+        let list_spacing = if row_count == 0 {
+            ui.spacing().item_spacing.y
+        } else {
+            row_gap
+        };
+        let mut footer_height = new_record_height + new_record_gap + list_spacing;
+        if !selected_rows.is_empty() {
+            footer_height += selection_actions_height(ui);
+        }
+        (
+            (ui.available_height() - footer_height).max(card_height),
+            true,
+        )
+    } else {
+        resolve_vertical_height(ui, data, natural_h, DEFAULT_GALLERY_MAX_HEIGHT, card_height)
+    };
 
     let cards_start_cursor = ui.cursor().min;
     let cards_area =
@@ -202,13 +233,14 @@ pub(super) fn show_cards(
             palette.muted,
         );
     } else {
+        let original_spacing = ui.spacing().item_spacing.y;
+        ui.spacing_mut().item_spacing.y = row_gap;
         egui::ScrollArea::vertical()
             .id_salt(("database-gallery-scroll", data.page_id))
             .max_height(active_h)
             .min_scrolled_height(active_h)
-            .auto_shrink([false, !has_custom_height])
+            .auto_shrink([false, !fixed_height])
             .show_rows(ui, card_height, row_count, |ui, visible| {
-                ui.spacing_mut().item_spacing.y = row_gap;
                 for row_index in visible {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = col_gap;
@@ -578,6 +610,7 @@ pub(super) fn show_cards(
                     });
                 }
             });
+        ui.spacing_mut().item_spacing.y = original_spacing;
     }
 
     if primary_clicked
@@ -600,7 +633,7 @@ pub(super) fn show_cards(
 
     if !selected_rows.is_empty() {
         let count = selected_rows.len();
-        ui.add_space(6.0);
+        ui.add_space(SELECTION_ACTIONS_GAP);
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new(format!(
@@ -632,25 +665,29 @@ pub(super) fn show_cards(
         });
     }
 
-    ui.add_space(6.0);
+    ui.add_space(new_record_gap);
     let new_btn = primary_button("+ New record", palette);
     if ui
-        .add_enabled_ui(!busy, |ui| ui.add_sized([total_width, 34.0], new_btn))
+        .add_enabled_ui(!busy, |ui| {
+            ui.add_sized([total_width, new_record_height], new_btn)
+        })
         .inner
         .clicked()
     {
         intents.push(Intent::Action(Action::CreateDatabaseRecord(data.page_id)));
     }
 
-    if show_vertical_resize_handle(
-        ui,
-        data.page_id,
-        &mut data.view_settings.table_height,
-        total_width,
-        active_h,
-        card_height,
-        palette,
-    ) {
+    if !full_page
+        && show_vertical_resize_handle(
+            ui,
+            data.page_id,
+            &mut data.view_settings.table_height,
+            total_width,
+            active_h,
+            card_height,
+            palette,
+        )
+    {
         intents.push(Intent::Action(Action::SetDatabaseViewSettings {
             page: data.page_id,
             settings: data.view_settings.clone(),

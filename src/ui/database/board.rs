@@ -15,6 +15,7 @@ use super::layout::{
 };
 
 pub(super) const DEFAULT_BOARD_MAX_CARDS_HEIGHT: f32 = 648.0;
+const MIN_BOARD_CARDS_HEIGHT: f32 = 96.0;
 
 #[derive(Clone, Copy)]
 struct BoardDragPayload {
@@ -28,6 +29,7 @@ pub(super) fn show_board(
     busy: bool,
     palette: Palette,
     intents: &mut Vec<Intent>,
+    full_page: bool,
 ) {
     let status = data
         .properties
@@ -57,7 +59,7 @@ pub(super) fn show_board(
             }
         });
         ui.add_space(6.0);
-        show_cards(ui, data, busy, palette, intents, 1);
+        show_cards(ui, data, busy, palette, intents, 1, full_page);
         return;
     };
 
@@ -125,25 +127,46 @@ pub(super) fn show_board(
         }
     }
 
-    let natural_cards_h = board_max_column_cards_height(data, status.id);
-    let (active_cards_h, _has_custom_height) = resolve_vertical_height(
-        ui,
-        data,
-        natural_cards_h,
-        DEFAULT_BOARD_MAX_CARDS_HEIGHT,
-        96.0,
-    );
+    let embedded_cards_height = (!full_page).then(|| {
+        resolve_vertical_height(
+            ui,
+            data,
+            board_max_column_cards_height(data, status.id),
+            DEFAULT_BOARD_MAX_CARDS_HEIGHT,
+            MIN_BOARD_CARDS_HEIGHT,
+        )
+        .0
+    });
 
-    let board_col_width = 250.0;
-    let total_board_w =
-        ((groups.len() + 1) as f32 * (board_col_width + 12.0)).min(ui.available_width().max(320.0));
+    let min_col_width = 250.0;
+    let col_padding = 16;
+    let col_gap = 12.0;
+    let col_stroke = 1.0;
+    let add_card_gap = 6.0;
+    let add_card_height: f32 = 26.0;
+    let group_label = "+ Group";
+    let group_font = FontId::proportional(12.5);
+    let board_col_width = if full_page {
+        let group_button_width = ui
+            .painter()
+            .layout_no_wrap(group_label.into(), group_font.clone(), palette.muted)
+            .size()
+            .x
+            + 2.0 * ui.spacing().button_padding.x;
+        let column_outer_width = (ui.available_width() - group_button_width) / groups.len() as f32;
+        (column_outer_width - col_gap - 2.0 * (f32::from(col_padding) + col_stroke))
+            .floor()
+            .max(min_col_width)
+    } else {
+        min_col_width
+    };
 
     egui::ScrollArea::horizontal()
         .id_salt(("database-board-hscroll", data.page_id))
         .auto_shrink([false, true])
         .show(ui, |ui| {
             ui.horizontal_top(|ui| {
-                ui.spacing_mut().item_spacing.x = 12.0;
+                ui.spacing_mut().item_spacing.x = col_gap;
                 for group in &groups {
                     let target_value = if group == "No selection" {
                         String::new()
@@ -155,11 +178,11 @@ pub(super) fn show_board(
                     let col_frame = egui::Frame::new()
                         .fill(palette.code)
                         .stroke(egui::Stroke::new(
-                            1.0_f32,
+                            col_stroke,
                             palette.border.linear_multiply(0.4),
                         ))
                         .corner_radius(16)
-                        .inner_margin(16);
+                        .inner_margin(col_padding);
 
                     let col_inner = col_frame.show(ui, |ui| {
                         ui.set_min_width(board_col_width);
@@ -228,6 +251,13 @@ pub(super) fn show_board(
                             ui.add_space(8.0);
 
                             // Cards vertical list
+                            let active_cards_h = embedded_cards_height.unwrap_or_else(|| {
+                                let footer_height = add_card_height
+                                    .max(ui.spacing().interact_size.y)
+                                    + add_card_gap
+                                    + ui.spacing().item_spacing.y;
+                                (ui.available_height() - footer_height).max(MIN_BOARD_CARDS_HEIGHT)
+                            });
                             egui::ScrollArea::vertical()
                                 .id_salt(("database-board-column", data.page_id, group))
                                 .max_height(active_cards_h)
@@ -544,7 +574,7 @@ pub(super) fn show_board(
                                     }
                                 });
 
-                            ui.add_space(6.0);
+                            ui.add_space(add_card_gap);
                             let add_card_btn = egui::Button::new(
                                 RichText::new("+ New")
                                     .font(FontId::proportional(12.5))
@@ -552,7 +582,7 @@ pub(super) fn show_board(
                             )
                             .frame(false);
                             if ui
-                                .add_sized([board_col_width - 8.0, 26.0], add_card_btn)
+                                .add_sized([board_col_width - 8.0, add_card_height], add_card_btn)
                                 .clicked()
                                 && !busy
                             {
@@ -603,8 +633,8 @@ pub(super) fn show_board(
 
                 // "+ Add group" column button on the right of the board
                 ui.persistent_menu_button(
-                    RichText::new("+ Group")
-                        .font(FontId::proportional(12.5))
+                    RichText::new(group_label)
+                        .font(group_font)
                         .color(palette.muted),
                     |ui| {
                         let new_grp_id =
@@ -645,15 +675,19 @@ pub(super) fn show_board(
             });
         });
 
-    if show_vertical_resize_handle(
-        ui,
-        data.page_id,
-        &mut data.view_settings.table_height,
-        total_board_w,
-        active_cards_h,
-        96.0,
-        palette,
-    ) {
+    let total_board_w = ((groups.len() + 1) as f32 * (board_col_width + col_gap))
+        .min(ui.available_width().max(320.0));
+    if let Some(active_cards_h) = embedded_cards_height
+        && show_vertical_resize_handle(
+            ui,
+            data.page_id,
+            &mut data.view_settings.table_height,
+            total_board_w,
+            active_cards_h,
+            MIN_BOARD_CARDS_HEIGHT,
+            palette,
+        )
+    {
         intents.push(Intent::Action(Action::SetDatabaseViewSettings {
             page: data.page_id,
             settings: data.view_settings.clone(),

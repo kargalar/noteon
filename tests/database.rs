@@ -107,6 +107,91 @@ fn frame_database_view(
 }
 
 #[test]
+fn full_page_views_fill_the_tab_after_resizing() {
+    let mut data = test_database();
+    data.gallery_columns = 6;
+    data.properties
+        .push(noteon::domain::model::DatabaseProperty {
+            id: 1,
+            name: "Status".into(),
+            kind: "status".into(),
+            options: vec!["Todo".into(), "Done".into()],
+        });
+    data.view_settings.table_height = Some(120.0);
+    let mut drafts = Drafts {
+        properties: &mut HashMap::new(),
+        titles: &mut HashMap::new(),
+        values: &mut HashMap::new(),
+    };
+    let palette = Palette::new(false);
+    let context = egui::Context::default();
+    noteon::ui::theme::configure(&context);
+
+    for view in [
+        DatabaseView::Table,
+        DatabaseView::Gallery,
+        DatabaseView::Board,
+    ] {
+        data.view = view;
+        for size in [egui::vec2(1320.0, 1180.0), egui::vec2(620.0, 520.0)] {
+            let mut tab_rect = egui::Rect::NOTHING;
+            let output = context.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                    ..Default::default()
+                },
+                |context| {
+                    egui::CentralPanel::default().show(context, |ui| {
+                        tab_rect = ui.available_rect_before_wrap();
+                        show(
+                            ui,
+                            &mut data,
+                            None,
+                            &[],
+                            false,
+                            palette,
+                            &mut Vec::new(),
+                            &mut drafts,
+                        );
+                    });
+                },
+            );
+            let footer_label = match view {
+                DatabaseView::Table => "Count 4",
+                DatabaseView::Gallery => "+ New record",
+                DatabaseView::Board => "+ New",
+            };
+            let footer = output
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.text() == footer_label => {
+                        Some(text.pos.y)
+                    }
+                    _ => None,
+                })
+                .fold(f32::NEG_INFINITY, f32::max);
+            assert!(
+                (0.0..40.0).contains(&(tab_rect.bottom() - footer)),
+                "{view:?} footer at {footer}, tab bottom at {}",
+                tab_rect.bottom()
+            );
+            assert!(
+                output.shapes.iter().any(|shape| {
+                    matches!(&shape.shape, egui::Shape::LineSegment { points, stroke }
+                    if stroke.color == palette.border.linear_multiply(0.4)
+                        && points[0].y == points[1].y
+                        && (points[0].x - tab_rect.left()).abs() < 1.0
+                        && (points[1].x - tab_rect.right()).abs() < 1.0)
+                }),
+                "{view:?} divider should span the tab"
+            );
+        }
+    }
+    assert_eq!(data.view_settings.table_height, Some(120.0));
+}
+
+#[test]
 fn database_title_saves_after_typing_and_leaving_the_field() {
     for full_page in [false, true] {
         for original_title in ["Test Database", ""] {

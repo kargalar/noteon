@@ -3,7 +3,8 @@
     <uses-permission android:name="android.permission.CAMERA" />
     <uses-feature android:name="android.hardware.camera" android:required="false" />
 
-    <application android:label="Noteon" android:icon="@drawable/noteon"
+    <application android:label="Noteon" android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher_round"
         android:theme="@style/NoteonTheme" android:allowBackup="false">
         <activity android:name=".NoteonActivity" android:exported="true"
             android:configChanges="keyboard|keyboardHidden|orientation|screenSize|screenLayout|density|uiMode"

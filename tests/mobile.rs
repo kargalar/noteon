@@ -28,6 +28,15 @@ fn mobile_input(events: Vec<Event>) -> RawInput {
     }
 }
 
+fn mobile_input_at(events: Vec<Event>, time: f64) -> RawInput {
+    RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(390.0, 844.0))),
+        time: Some(time),
+        events,
+        ..Default::default()
+    }
+}
+
 fn collect_text_rects(output: &egui::FullOutput, needle: &str) -> Vec<Rect> {
     fn walk(shapes: &[egui::epaint::ClippedShape], needle: &str, out: &mut Vec<Rect>) {
         for clipped in shapes {
@@ -187,9 +196,34 @@ fn run_database_frame(
     title_drafts: &mut HashMap<i64, String>,
     value_drafts: &mut HashMap<(i64, i64), String>,
 ) -> (egui::FullOutput, Vec<Intent>) {
+    run_database_frame_at(
+        context,
+        events,
+        None,
+        data,
+        prop_drafts,
+        title_drafts,
+        value_drafts,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_database_frame_at(
+    context: &egui::Context,
+    events: Vec<Event>,
+    time: Option<f64>,
+    data: &mut DatabaseData,
+    prop_drafts: &mut HashMap<i64, (String, String)>,
+    title_drafts: &mut HashMap<i64, String>,
+    value_drafts: &mut HashMap<(i64, i64), String>,
+) -> (egui::FullOutput, Vec<Intent>) {
     let mut intents = Vec::new();
     let palette = Palette::new(false);
-    let output = context.run(mobile_input(events), |ctx| {
+    let raw = match time {
+        Some(t) => mobile_input_at(events, t),
+        None => mobile_input(events),
+    };
+    let output = context.run(raw, |ctx| {
         egui::CentralPanel::default().show(ctx, |ui| {
             let mut drafts = database::Drafts {
                 properties: prop_drafts,
@@ -233,12 +267,24 @@ fn mobile_table_opens_record_on_single_tap_and_exposes_touch_controls() {
     }
     let output = output.expect("warm-up frame");
 
-    // Touch controls and record open affordance must be visible with zero hover.
-    let open_buttons = collect_text_rects(&output, "↗");
+    // Mobile table rows must not render per-row ↗ open buttons or ⋯ row edit buttons.
     assert!(
-        open_buttons.len() >= 3,
-        "expected always-visible ↗ buttons on mobile table rows, found {}",
-        open_buttons.len()
+        collect_text_rects(&output, "↗").is_empty(),
+        "mobile table rows must not show ↗ open-page icons"
+    );
+    let alpha_rect = *collect_text_rects(&output, "Alpha Task")
+        .first()
+        .expect("Alpha Task label");
+    let gamma_rect = *collect_text_rects(&output, "Gamma Task")
+        .first()
+        .expect("Gamma Task label");
+    let row_menu_dots: Vec<_> = collect_text_rects(&output, "⋯")
+        .into_iter()
+        .filter(|r| r.center().y >= alpha_rect.min.y - 12.0 && r.center().y <= gamma_rect.max.y + 12.0)
+        .collect();
+    assert!(
+        row_menu_dots.is_empty(),
+        "mobile table rows must not show per-row ⋯ buttons, found {row_menu_dots:?}"
     );
     assert!(
         !collect_text_rects(&output, "+ Prop").is_empty(),
@@ -250,9 +296,9 @@ fn mobile_table_opens_record_on_single_tap_and_exposes_touch_controls() {
         "expected always-visible 🔍 Filter button in mobile database toolbar"
     );
 
-    // Single tap on the first always-visible ↗ button opens row 10 without hover.
+    // Single tap on row 10 ("Alpha Task") opens page 10 directly.
     let mut intents = Vec::new();
-    for event in click_events(open_buttons[0].center()) {
+    for event in click_events(alpha_rect.center()) {
         let (_, frame_intents) = run_database_frame(
             &context,
             vec![event],
@@ -267,10 +313,10 @@ fn mobile_table_opens_record_on_single_tap_and_exposes_touch_controls() {
         intents
             .iter()
             .any(|intent| matches!(intent, Intent::Open(10, None))),
-        "tapping mobile table ↗ button must open page 10"
+        "single-tapping mobile table row title must open page 10"
     );
 
-    // Single tap on a row title ("Beta Task") opens page 11 directly.
+    // Single tap on row 11 ("Beta Task") opens page 11 directly.
     let (latest_output, _) = run_database_frame(
         &context,
         Vec::new(),
@@ -336,6 +382,414 @@ fn mobile_table_opens_record_on_single_tap_and_exposes_touch_controls() {
     assert!(
         has_text_containing(&find_output, "Tabloda ara"),
         "tapping 🔍 Filter must display the table search bar"
+    );
+}
+
+#[test]
+fn mobile_table_long_press_release_opens_rename_and_delete_menu_without_opening_page() {
+    let context = mobile_context();
+    let mut data = sample_database(DatabaseView::Table);
+    let mut prop_drafts = HashMap::new();
+    let mut title_drafts = HashMap::new();
+    let mut value_drafts = HashMap::new();
+
+    let mut output = None;
+    for i in 0..3 {
+        let (frame_output, _) = run_database_frame_at(
+            &context,
+            Vec::new(),
+            Some(i as f64 * 0.05),
+            &mut data,
+            &mut prop_drafts,
+            &mut title_drafts,
+            &mut value_drafts,
+        );
+        output = Some(frame_output);
+    }
+    let output = output.expect("warm-up frame");
+    let alpha_pos = collect_text_rects(&output, "Alpha Task")
+        .first()
+        .expect("Alpha Task")
+        .center();
+
+    let mut hold_intents = Vec::new();
+    let (_, i1) = run_database_frame_at(
+        &context,
+        vec![
+            Event::PointerMoved(alpha_pos),
+            Event::PointerButton {
+                pos: alpha_pos,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+        ],
+        Some(1.0),
+        &mut data,
+        &mut prop_drafts,
+        &mut title_drafts,
+        &mut value_drafts,
+    );
+    hold_intents.extend(i1);
+    let (_, i2) = run_database_frame_at(
+        &context,
+        vec![Event::PointerMoved(alpha_pos)],
+        Some(1.45),
+        &mut data,
+        &mut prop_drafts,
+        &mut title_drafts,
+        &mut value_drafts,
+    );
+    hold_intents.extend(i2);
+    let (release_out, i3) = run_database_frame_at(
+        &context,
+        vec![Event::PointerButton {
+            pos: alpha_pos,
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        }],
+        Some(1.50),
+        &mut data,
+        &mut prop_drafts,
+        &mut title_drafts,
+        &mut value_drafts,
+    );
+    hold_intents.extend(i3);
+    assert!(
+        !hold_intents
+            .iter()
+            .any(|intent| matches!(intent, Intent::Open(_, _))),
+        "long-press release must not open the row page (emitted {} intents)",
+        hold_intents.len()
+    );
+    assert!(
+        !collect_text_rects(&release_out, "✎  Rename").is_empty(),
+        "long-press release menu must show ✎  Rename"
+    );
+    assert!(
+        !collect_text_rects(&release_out, "🗑  Delete").is_empty(),
+        "long-press release menu must show 🗑  Delete"
+    );
+
+    // Tap Rename and type text -> emits PageTitleChanged(10, ...).
+    let rename_pos = collect_text_rects(&release_out, "✎  Rename")
+        .first()
+        .expect("Rename button")
+        .center();
+    for event in click_events(rename_pos) {
+        run_database_frame_at(
+            &context,
+            vec![event],
+            Some(1.60),
+            &mut data,
+            &mut prop_drafts,
+            &mut title_drafts,
+            &mut value_drafts,
+        );
+    }
+    run_database_frame_at(
+        &context,
+        Vec::new(),
+        Some(1.65),
+        &mut data,
+        &mut prop_drafts,
+        &mut title_drafts,
+        &mut value_drafts,
+    );
+    let (_, rename_intents) = run_database_frame_at(
+        &context,
+        vec![Event::Text(" v2".to_owned())],
+        Some(1.70),
+        &mut data,
+        &mut prop_drafts,
+        &mut title_drafts,
+        &mut value_drafts,
+    );
+    assert!(
+        rename_intents
+            .iter()
+            .any(|intent| matches!(intent, Intent::PageTitleChanged(10, t) if t.contains("v2"))),
+        "tapping Rename and typing must emit PageTitleChanged for row 10 (got {} intents)",
+        rename_intents.len()
+    );
+
+    // Finish inline rename by tapping ✓.
+    let (renaming_out, _) = run_database_frame_at(
+        &context,
+        Vec::new(),
+        Some(1.75),
+        &mut data,
+        &mut prop_drafts,
+        &mut title_drafts,
+        &mut value_drafts,
+    );
+    if let Some(done_rect) = collect_text_rects(&renaming_out, "✓").first() {
+        for event in click_events(done_rect.center()) {
+            run_database_frame_at(
+                &context,
+                vec![event],
+                Some(1.80),
+                &mut data,
+                &mut prop_drafts,
+                &mut title_drafts,
+                &mut value_drafts,
+            );
+        }
+    }
+
+    // Long-press Beta Task and tap Delete -> emits Action::Trash(11).
+    let (latest_out, _) = run_database_frame_at(
+        &context,
+        Vec::new(),
+        Some(2.0),
+        &mut data,
+        &mut prop_drafts,
+        &mut title_drafts,
+        &mut value_drafts,
+    );
+    let beta_pos = collect_text_rects(&latest_out, "Beta Task")
+        .first()
+        .expect("Beta Task")
+        .center();
+    run_database_frame_at(
+        &context,
+        vec![
+            Event::PointerMoved(beta_pos),
+            Event::PointerButton {
+                pos: beta_pos,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+        ],
+        Some(2.1),
+        &mut data,
+        &mut prop_drafts,
+        &mut title_drafts,
+        &mut value_drafts,
+    );
+    run_database_frame_at(
+        &context,
+        vec![Event::PointerMoved(beta_pos)],
+        Some(2.55),
+        &mut data,
+        &mut prop_drafts,
+        &mut title_drafts,
+        &mut value_drafts,
+    );
+    let (beta_menu_out, _) = run_database_frame_at(
+        &context,
+        vec![Event::PointerButton {
+            pos: beta_pos,
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        }],
+        Some(2.60),
+        &mut data,
+        &mut prop_drafts,
+        &mut title_drafts,
+        &mut value_drafts,
+    );
+    let delete_pos = collect_text_rects(&beta_menu_out, "🗑  Delete")
+        .first()
+        .expect("Delete button")
+        .center();
+    let mut delete_intents = Vec::new();
+    for event in click_events(delete_pos) {
+        let (_, fi) = run_database_frame_at(
+            &context,
+            vec![event],
+            Some(2.70),
+            &mut data,
+            &mut prop_drafts,
+            &mut title_drafts,
+            &mut value_drafts,
+        );
+        delete_intents.extend(fi);
+    }
+    assert!(
+        delete_intents
+            .iter()
+            .any(|intent| matches!(intent, Intent::Action(Action::Trash(11)))),
+        "tapping Delete in long-press menu must emit Action::Trash(11) (got {} intents)",
+        delete_intents.len()
+    );
+}
+
+#[test]
+fn mobile_table_long_press_drag_reorders_only_in_custom_order() {
+    let context = mobile_context();
+    let mut data = sample_database(DatabaseView::Table);
+    let mut prop_drafts = HashMap::new();
+    let mut title_drafts = HashMap::new();
+    let mut value_drafts = HashMap::new();
+
+    let mut output = None;
+    for i in 0..3 {
+        let (frame_output, _) = run_database_frame_at(
+            &context,
+            Vec::new(),
+            Some(i as f64 * 0.05),
+            &mut data,
+            &mut prop_drafts,
+            &mut title_drafts,
+            &mut value_drafts,
+        );
+        output = Some(frame_output);
+    }
+    let output = output.expect("warm-up frame");
+    let alpha_pos = collect_text_rects(&output, "Alpha Task")
+        .first()
+        .expect("Alpha Task")
+        .center();
+    let gamma_rect = *collect_text_rects(&output, "Gamma Task")
+        .first()
+        .expect("Gamma Task");
+    let drop_pos = Pos2::new(alpha_pos.x, gamma_rect.bottom() + 4.0);
+
+    let mut manual_intents = Vec::new();
+    let (_, i1) = run_database_frame_at(
+        &context,
+        vec![
+            Event::PointerMoved(alpha_pos),
+            Event::PointerButton {
+                pos: alpha_pos,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+        ],
+        Some(1.0),
+        &mut data,
+        &mut prop_drafts,
+        &mut title_drafts,
+        &mut value_drafts,
+    );
+    manual_intents.extend(i1);
+    let (_, i2) = run_database_frame_at(
+        &context,
+        vec![Event::PointerMoved(alpha_pos)],
+        Some(1.45),
+        &mut data,
+        &mut prop_drafts,
+        &mut title_drafts,
+        &mut value_drafts,
+    );
+    manual_intents.extend(i2);
+    let (_, i3) = run_database_frame_at(
+        &context,
+        vec![Event::PointerMoved(drop_pos)],
+        Some(1.55),
+        &mut data,
+        &mut prop_drafts,
+        &mut title_drafts,
+        &mut value_drafts,
+    );
+    manual_intents.extend(i3);
+    let (release_out, i4) = run_database_frame_at(
+        &context,
+        vec![Event::PointerButton {
+            pos: drop_pos,
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        }],
+        Some(1.60),
+        &mut data,
+        &mut prop_drafts,
+        &mut title_drafts,
+        &mut value_drafts,
+    );
+    manual_intents.extend(i4);
+
+    assert!(
+        manual_intents.iter().any(|intent| matches!(
+            intent,
+            Intent::Action(Action::ReorderDatabaseRecords {
+                database: 1,
+                records,
+                target: 12,
+                after: true,
+            }) if records == &vec![10]
+        )),
+        "long-press drag in custom order must emit ReorderDatabaseRecords (got {} intents)",
+        manual_intents.len()
+    );
+    assert!(
+        !manual_intents
+            .iter()
+            .any(|intent| matches!(intent, Intent::Open(_, _))),
+        "long-press drag reorder must not open the record"
+    );
+    assert!(
+        collect_text_rects(&release_out, "✎  Rename").is_empty(),
+        "long-press drag reorder must not open the rename/delete menu"
+    );
+
+    // In non-custom sort order ("title"), dragging must NOT reorder records.
+    data.sort_key = "title".to_owned();
+    let mut non_manual_intents = Vec::new();
+    let (_, s1) = run_database_frame_at(
+        &context,
+        vec![
+            Event::PointerMoved(alpha_pos),
+            Event::PointerButton {
+                pos: alpha_pos,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+        ],
+        Some(3.0),
+        &mut data,
+        &mut prop_drafts,
+        &mut title_drafts,
+        &mut value_drafts,
+    );
+    non_manual_intents.extend(s1);
+    let (_, s2) = run_database_frame_at(
+        &context,
+        vec![Event::PointerMoved(alpha_pos)],
+        Some(3.45),
+        &mut data,
+        &mut prop_drafts,
+        &mut title_drafts,
+        &mut value_drafts,
+    );
+    non_manual_intents.extend(s2);
+    let (_, s3) = run_database_frame_at(
+        &context,
+        vec![Event::PointerMoved(drop_pos)],
+        Some(3.55),
+        &mut data,
+        &mut prop_drafts,
+        &mut title_drafts,
+        &mut value_drafts,
+    );
+    non_manual_intents.extend(s3);
+    let (_, s4) = run_database_frame_at(
+        &context,
+        vec![Event::PointerButton {
+            pos: drop_pos,
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        }],
+        Some(3.60),
+        &mut data,
+        &mut prop_drafts,
+        &mut title_drafts,
+        &mut value_drafts,
+    );
+    non_manual_intents.extend(s4);
+    assert!(
+        !non_manual_intents
+            .iter()
+            .any(|intent| matches!(intent, Intent::Action(Action::ReorderDatabaseRecords { .. }))),
+        "drag in non-custom sort order must not emit ReorderDatabaseRecords (got {} intents)",
+        non_manual_intents.len()
     );
 }
 
@@ -741,5 +1195,213 @@ fn mobile_sidebar_uses_touch_row_height_and_move_into_menu() {
     assert!(
         !collect_text_rects(&menu_output, "📁  Move into page…").is_empty(),
         "mobile sidebar page menu must expose 📁  Move into page…"
+    );
+}
+
+#[test]
+fn mobile_page_properties_stay_compact_and_whole_page_scrolls() {
+    let context = mobile_context();
+    let mut page = make_page(1, None, "Scrollable Mobile Page", 0);
+    page.block_count = 20;
+    let properties = vec![
+        PageProperty {
+            id: 1,
+            name: "Status".to_owned(),
+            kind: "status".to_owned(),
+            options: vec![PropertyOption::new("Todo")],
+            value: "Todo".to_owned(),
+        },
+        PageProperty {
+            id: 2,
+            name: "Priority".to_owned(),
+            kind: "select".to_owned(),
+            options: vec![PropertyOption::new("High")],
+            value: "High".to_owned(),
+        },
+        PageProperty {
+            id: 3,
+            name: "Owner".to_owned(),
+            kind: "text".to_owned(),
+            options: Vec::new(),
+            value: "Alice".to_owned(),
+        },
+        PageProperty {
+            id: 4,
+            name: "Due".to_owned(),
+            kind: "date".to_owned(),
+            options: Vec::new(),
+            value: "2026-12-10".to_owned(),
+        },
+        PageProperty {
+            id: 5,
+            name: "Notes".to_owned(),
+            kind: "text".to_owned(),
+            options: Vec::new(),
+            value: "Compact row".to_owned(),
+        },
+    ];
+    let mut outline = Vec::new();
+    let mut blocks = Vec::new();
+    for idx in 0..20 {
+        let content = format!("Block {idx}");
+        outline.push(BlockStub {
+            id: (idx + 1) as i64,
+            kind: BlockKind::Text,
+            chars: content.len(),
+            lines: 1,
+            column_group: None,
+            column_index: 0,
+            column_width: 1.0,
+            media_width: 1.0,
+        });
+        blocks.push(Block {
+            id: (idx + 1) as i64,
+            page_id: 1,
+            position: idx,
+            kind: BlockKind::Text,
+            content,
+            text_styles: Vec::new(),
+            checked: false,
+            column_group: None,
+            column_index: 0,
+            media_width: 1.0,
+        });
+    }
+
+    let mut editor = Editor::default();
+    editor.bind(
+        Document {
+            page,
+            outline,
+            properties,
+        },
+        1,
+        None,
+    );
+    editor.cache.insert(0, blocks);
+
+    let mut output = None;
+    for _ in 0..3 {
+        let (frame_output, _) = run_editor_frame(&context, Vec::new(), &mut editor);
+        output = Some(frame_output);
+    }
+    let output = output.expect("warm-up frame");
+
+    let title_y_before = collect_text_rects(&output, "Scrollable Mobile Page")
+        .first()
+        .expect("page title")
+        .min
+        .y;
+    let props_header_y = collect_text_rects(&output, "▾  PROPERTIES  ·  5")
+        .first()
+        .expect("properties header")
+        .min
+        .y;
+    let first_block_rect = *collect_text_rects(&output, "Block 0")
+        .first()
+        .expect("Block 0");
+    assert!(
+        first_block_rect.min.y - props_header_y < 300.0,
+        "5 mobile properties + Created + Add must stay compact (<300px), got {}",
+        first_block_rect.min.y - props_header_y
+    );
+    assert!(
+        first_block_rect.min.y < 844.0,
+        "first blocks must remain visible below properties on an 844px mobile screen, got y={}",
+        first_block_rect.min.y
+    );
+
+    // Swipe upward starting over the properties area to scroll the whole page.
+    let swipe_x = 180.0;
+    run_editor_frame(
+        &context,
+        vec![
+            Event::PointerMoved(Pos2::new(swipe_x, props_header_y + 40.0)),
+            Event::PointerButton {
+                pos: Pos2::new(swipe_x, props_header_y + 40.0),
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+        ],
+        &mut editor,
+    );
+    for y in [props_header_y, props_header_y - 80.0, props_header_y - 160.0] {
+        run_editor_frame(
+            &context,
+            vec![Event::PointerMoved(Pos2::new(swipe_x, y))],
+            &mut editor,
+        );
+    }
+    run_editor_frame(
+        &context,
+        vec![Event::PointerButton {
+            pos: Pos2::new(swipe_x, props_header_y - 160.0),
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        }],
+        &mut editor,
+    );
+    let (scrolled_output, _) = run_editor_frame(&context, Vec::new(), &mut editor);
+    let title_moved_up = collect_text_rects(&scrolled_output, "Scrollable Mobile Page")
+        .first()
+        .is_none_or(|r| r.min.y < title_y_before - 100.0);
+    assert!(
+        title_moved_up,
+        "swiping vertically over mobile page properties must scroll the whole page upward (before={title_y_before})"
+    );
+
+    // Focus a block TextEdit and swipe vertically over it to confirm focused TextEdit doesn't block scrolling.
+    let block_pos = collect_text_rects(&scrolled_output, "Block 4")
+        .first()
+        .expect("Block 4")
+        .center();
+    for event in click_events(block_pos) {
+        run_editor_frame(&context, vec![event], &mut editor);
+    }
+    let (focused_out, _) = run_editor_frame(&context, Vec::new(), &mut editor);
+    let block4_y_before = collect_text_rects(&focused_out, "Block 4")
+        .first()
+        .expect("Block 4 before focused swipe")
+        .min
+        .y;
+    run_editor_frame(
+        &context,
+        vec![
+            Event::PointerMoved(block_pos),
+            Event::PointerButton {
+                pos: block_pos,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+        ],
+        &mut editor,
+    );
+    for y in [block_pos.y - 60.0, block_pos.y - 140.0, block_pos.y - 220.0] {
+        run_editor_frame(
+            &context,
+            vec![Event::PointerMoved(Pos2::new(block_pos.x, y))],
+            &mut editor,
+        );
+    }
+    run_editor_frame(
+        &context,
+        vec![Event::PointerButton {
+            pos: Pos2::new(block_pos.x, block_pos.y - 220.0),
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        }],
+        &mut editor,
+    );
+    let (after_focused_swipe, _) = run_editor_frame(&context, Vec::new(), &mut editor);
+    let block4_moved_up = collect_text_rects(&after_focused_swipe, "Block 4")
+        .first()
+        .is_none_or(|r| r.min.y < block4_y_before - 100.0);
+    assert!(
+        block4_moved_up,
+        "swiping vertically over a focused block TextEdit must still scroll the mobile page (before={block4_y_before})"
     );
 }

@@ -98,8 +98,14 @@ pub(super) fn show(
             24.0
         };
         ui.add_space(if mobile { 4.0 } else { 8.0 });
-        let (cover_rect, mut cover_response) =
-            ui.allocate_exact_size(vec2(width, cover_height), Sense::click_and_drag());
+        let (cover_rect, mut cover_response) = ui.allocate_exact_size(
+            vec2(width, cover_height),
+            if mobile {
+                Sense::click()
+            } else {
+                Sense::click_and_drag()
+            },
+        );
         if let Some(path) = page.cover_image.as_deref() {
             ui.painter().rect_filled(cover_rect, 6.0, palette.code);
             let image_size = super::media::paint_cover(
@@ -336,7 +342,11 @@ pub(super) fn show(
     ui.add_space(4.0);
     let line_y = ui.cursor().min.y;
     let canvas_left = ui.max_rect().left() + inset;
-    let line_left = canvas_left + block::HANDLE_WIDTH;
+    let line_left = if mobile {
+        canvas_left
+    } else {
+        canvas_left + block::HANDLE_WIDTH
+    };
     let line_right = canvas_left + document_width - 4.0;
     ui.painter().line_segment(
         [

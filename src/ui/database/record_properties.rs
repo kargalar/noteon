@@ -275,65 +275,84 @@ pub fn show_record_property_rows(
     };
     let mobile = crate::ui::mobile::is_mobile(ui.ctx());
     if mobile || section_width < 360.0 {
-        let content_w = (section_width - 16.0).max(120.0);
+        let (label_w, value_w) = crate::ui::page_properties::mobile_column_widths(section_width);
         for property in &data.properties {
             let icon = property_icon(&property.kind);
-            egui::Frame::new()
-                .fill(palette.hover.linear_multiply(0.35))
-                .corner_radius(8)
-                .inner_margin(egui::Margin::symmetric(8, 6))
+            let row_resp = egui::Frame::new()
+                .fill(Color32::TRANSPARENT)
+                .inner_margin(egui::Margin::symmetric(4, 2))
                 .show(ui, |ui| {
-                    ui.set_min_width(content_w);
+                    ui.set_min_width((section_width - 8.0).max(120.0));
+                    ui.spacing_mut().interact_size.y = 28.0;
+                    ui.spacing_mut().button_padding = egui::vec2(6.0, 3.0);
                     ui.push_id(("rec-prop-row-scope", page_id, property.id), |ui| {
                         ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new(format!("{icon}  {}", property.name))
-                                    .font(FontId::proportional(12.5))
-                                    .color(palette.muted),
-                            );
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(label_w, 28.0),
+                                egui::Layout::left_to_right(egui::Align::Center),
                                 |ui| {
-                                    ui.persistent_menu_button(
-                                        RichText::new("⋯").size(15.0).color(palette.muted),
-                                        |ui| {
-                                            show_property_edit_menu(
-                                                ui, property, busy, palette, intents, drafts,
-                                            );
-                                        },
-                                    );
+                                    ui.set_max_width(label_w);
+                                    ui.scope(|ui| {
+                                        ui.style_mut().wrap_mode =
+                                            Some(egui::TextWrapMode::Truncate);
+                                        ui.style_mut().visuals.widgets.inactive.weak_bg_fill =
+                                            Color32::TRANSPARENT;
+                                        ui.style_mut().visuals.widgets.inactive.bg_fill =
+                                            Color32::TRANSPARENT;
+                                        ui.style_mut().visuals.widgets.inactive.bg_stroke =
+                                            egui::Stroke::NONE;
+                                        ui.spacing_mut().button_padding = egui::vec2(2.0, 3.0);
+                                        ui.persistent_menu_button(
+                                            RichText::new(format!("{icon}  {}", property.name))
+                                                .font(FontId::proportional(12.5))
+                                                .color(palette.muted),
+                                            |ui| {
+                                                show_property_edit_menu(
+                                                    ui, property, busy, palette, intents, drafts,
+                                                );
+                                            },
+                                        );
+                                    });
+                                },
+                            );
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(value_w, 28.0),
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    let style = PropertyEditorStyle {
+                                        width: value_w,
+                                        busy,
+                                        palette,
+                                    };
+                                    if property.kind == "multi-select" {
+                                        render_record_multi_select_chips(
+                                            ui, row, property, style, intents,
+                                        );
+                                    } else {
+                                        property_editor(
+                                            ui,
+                                            row,
+                                            property,
+                                            style,
+                                            intents,
+                                            drafts.values,
+                                        );
+                                    }
                                 },
                             );
                         });
-                        ui.add_space(2.0);
-                        ui.allocate_ui_with_layout(
-                            egui::vec2(content_w, 34.0),
-                            egui::Layout::left_to_right(egui::Align::Center),
-                            |ui| {
-                                let style = PropertyEditorStyle {
-                                    width: content_w,
-                                    busy,
-                                    palette,
-                                };
-                                if property.kind == "multi-select" {
-                                    render_record_multi_select_chips(
-                                        ui, row, property, style, intents,
-                                    );
-                                } else {
-                                    property_editor(
-                                        ui,
-                                        row,
-                                        property,
-                                        style,
-                                        intents,
-                                        drafts.values,
-                                    );
-                                }
-                            },
-                        );
                     });
                 });
-            ui.add_space(4.0);
+            let r = row_resp.response.rect;
+            ui.painter().line_segment(
+                [
+                    egui::pos2(r.left() + 4.0, r.bottom()),
+                    egui::pos2(r.right() - 4.0, r.bottom()),
+                ],
+                egui::Stroke::new(1.0_f32, palette.border.linear_multiply(0.35)),
+            );
+            ui.add_space(2.0);
         }
         return;
     }

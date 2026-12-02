@@ -29,6 +29,96 @@ use super::table_filter::table_row_matches;
 use super::table_footer::{TABLE_FOOTER_HEIGHT, table_footer_cell, table_number_footer_cell};
 use super::{Drafts, toggle_sort};
 
+const MOBILE_LONG_PRESS_SECS: f64 = 0.35;
+const MOBILE_MOVE_SLOP_PX: f32 = 10.0;
+const MOBILE_REORDER_START_PX: f32 = 8.0;
+const MOBILE_ROW_DRAG_GLOBAL_ID: &str = "noteon-mobile-table-row-drag-active";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MobileRowGesturePhase {
+    Pending,
+    LongPressed,
+    Reordering,
+}
+
+#[derive(Clone, Copy)]
+struct MobileRowGesture {
+    row_id: crate::domain::model::PageId,
+    press_pos: egui::Pos2,
+    press_time: f64,
+    phase: MobileRowGesturePhase,
+}
+
+#[derive(Clone, Copy)]
+struct MobileRowMenu {
+    row_id: crate::domain::model::PageId,
+    anchor: egui::Pos2,
+    opened_pass: u64,
+}
+
+pub(crate) fn is_mobile_row_drag_active_for(
+    ctx: &egui::Context,
+    database_id: crate::domain::model::PageId,
+) -> bool {
+    ctx.data(|d| {
+        d.get_temp::<MobileRowGesture>(egui::Id::new(("mobile-table-row-gesture", database_id)))
+            .is_some_and(|g| {
+                matches!(
+                    g.phase,
+                    MobileRowGesturePhase::LongPressed | MobileRowGesturePhase::Reordering
+                )
+            })
+    })
+}
+
+pub(crate) fn is_mobile_row_drag_active(ctx: &egui::Context) -> bool {
+    let pass = ctx.cumulative_pass_nr();
+    ctx.data(|d| {
+        d.get_temp::<(u64, crate::domain::model::PageId, bool)>(egui::Id::new(
+            MOBILE_ROW_DRAG_GLOBAL_ID,
+        ))
+        .is_some_and(|(recorded_pass, _, active)| active && recorded_pass + 1 >= pass)
+    })
+}
+
+fn update_global_mobile_row_drag(
+    ctx: &egui::Context,
+    database_id: crate::domain::model::PageId,
+    pass: u64,
+    active: bool,
+) {
+    let id = egui::Id::new(MOBILE_ROW_DRAG_GLOBAL_ID);
+    ctx.data_mut(|d| {
+        if active {
+            d.insert_temp(id, (pass, database_id, true));
+        } else if d
+            .get_temp::<(u64, crate::domain::model::PageId, bool)>(id)
+            .is_some_and(|(_, owner, _)| owner == database_id)
+        {
+            d.remove::<(u64, crate::domain::model::PageId, bool)>(id);
+        }
+    });
+}
+
+fn mobile_reorder_target(
+    row_hit_areas: &[(crate::domain::model::PageId, egui::Rect)],
+    pos: egui::Pos2,
+) -> Option<(crate::domain::model::PageId, bool, f32)> {
+    let first = row_hit_areas.first()?;
+    if pos.y < first.1.top() {
+        return Some((first.0, false, first.1.top()));
+    }
+    for &(id, rect) in row_hit_areas {
+        if pos.y >= rect.top() && pos.y <= rect.bottom() {
+            let after = pos.y >= rect.center().y;
+            let line_y = if after { rect.bottom() } else { rect.top() };
+            return Some((id, after, line_y));
+        }
+    }
+    let last = row_hit_areas.last()?;
+    Some((last.0, true, last.1.bottom()))
+}
+
 pub(super) fn delete_selected_table_rows(ui: &Ui, data: &DatabaseData, intents: &mut Vec<Intent>) {
     if data.view != DatabaseView::Table {
         return;
@@ -169,10 +259,107 @@ pub(super) fn show_table(
             .data(|d| d.get_temp::<bool>(egui::Id::new(("database-touch-select", data.page_id))))
             .unwrap_or(false);
 
+    let gesture_id = egui::Id::new(("mobile-table-row-gesture", data.page_id));
+    let menu_id = egui::Id::new(("mobile-table-row-menu", data.page_id));
+    let focus_record_key = egui::Id::new(("pending-table-focus-record", data.page_id));
+    let rename_record_key = egui::Id::new(("mobile-table-rename-record", data.page_id));
+    let mut gesture: Option<MobileRowGesture> = if mobile {
+        ui.ctx().data(|d| d.get_temp(gesture_id))
+    } else {
+        None
+    };
+    let mut row_menu: Option<MobileRowMenu> = if mobile {
+        ui.ctx().data(|d| d.get_temp(menu_id))
+    } else {
+        None
+    };
+    let menu_was_open_at_start = row_menu.is_some();
+    let mut long_press_consumed = false;
+    let now = ui.input(|i| i.time);
+    let pass_nr = ui.ctx().cumulative_pass_nr();
+    let primary_pressed_top = mobile && ui.input(|i| i.pointer.primary_pressed());
+    let primary_down_top = mobile && ui.input(|i| i.pointer.primary_down());
+    let primary_released_top =
+        mobile && ui.input(|i| i.pointer.button_released(egui::PointerButton::Primary));
+    let pointer_pos_top = ui.input(|i| i.pointer.interact_pos().or(i.pointer.hover_pos()));
+
+    if mobile {
+        let rename_active = ui
+            .ctx()
+            .data(|d| d.get_temp::<Option<crate::domain::model::PageId>>(rename_record_key).flatten());
+        if let Some(mut g) = gesture {
+            if primary_released_top || !primary_down_top {
+                if g.phase == MobileRowGesturePhase::Pending
+                    && now - g.press_time >= MOBILE_LONG_PRESS_SECS
+                    && pointer_pos_top
+                        .is_none_or(|p| (p - g.press_pos).length() <= MOBILE_MOVE_SLOP_PX)
+                {
+                    g.phase = MobileRowGesturePhase::LongPressed;
+                }
+                if matches!(
+                    g.phase,
+                    MobileRowGesturePhase::LongPressed | MobileRowGesturePhase::Reordering
+                ) {
+                    long_press_consumed = true;
+                }
+                gesture = Some(g);
+            } else if busy || touch_selecting || rename_active == Some(g.row_id) {
+                gesture = None;
+            } else {
+                match g.phase {
+                    MobileRowGesturePhase::Pending => {
+                        if pointer_pos_top
+                            .is_some_and(|p| (p - g.press_pos).length() > MOBILE_MOVE_SLOP_PX)
+                        {
+                            gesture = None;
+                        } else if now - g.press_time >= MOBILE_LONG_PRESS_SECS {
+                            g.phase = MobileRowGesturePhase::LongPressed;
+                            gesture = Some(g);
+                            ui.ctx().request_repaint();
+                        } else {
+                            let rem = (MOBILE_LONG_PRESS_SECS - (now - g.press_time)).max(0.016);
+                            ui.ctx()
+                                .request_repaint_after(std::time::Duration::from_secs_f64(rem));
+                            gesture = Some(g);
+                        }
+                    }
+                    MobileRowGesturePhase::LongPressed => {
+                        if data.sort_key == "manual"
+                            && pointer_pos_top
+                                .is_some_and(|p| (p.y - g.press_pos.y).abs() >= MOBILE_REORDER_START_PX)
+                        {
+                            g.phase = MobileRowGesturePhase::Reordering;
+                            gesture = Some(g);
+                            ui.ctx().request_repaint();
+                        } else if data.sort_key != "manual"
+                            && pointer_pos_top.is_some_and(|p| (p - g.press_pos).length() > 24.0)
+                        {
+                            gesture = None;
+                        } else {
+                            gesture = Some(g);
+                        }
+                    }
+                    MobileRowGesturePhase::Reordering => {
+                        gesture = Some(g);
+                    }
+                }
+            }
+        }
+    }
+
+    let reorder_drag_active = mobile
+        && gesture.is_some_and(|g| {
+            matches!(
+                g.phase,
+                MobileRowGesturePhase::LongPressed | MobileRowGesturePhase::Reordering
+            )
+        });
+    update_global_mobile_row_drag(ui.ctx(), data.page_id, pass_nr, reorder_drag_active);
+
     ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
 
     let settings = egui::ScrollArea::horizontal()
-        .drag_to_scroll(mobile)
+        .drag_to_scroll(mobile && !reorder_drag_active)
         .auto_shrink([false, false])
         .show(ui, |ui| {
             let name_w = live_column_width(ui, ("name", data.page_id), base_name_w);
@@ -383,10 +570,8 @@ pub(super) fn show_table(
                 None
             };
 
-            let focus_record_key = egui::Id::new(("pending-table-focus-record", data.page_id));
             let pending_focus_record: Option<crate::domain::model::PageId> =
                 ui.ctx().data(|d| d.get_temp(focus_record_key));
-            let rename_record_key = egui::Id::new(("mobile-table-rename-record", data.page_id));
             let mut mobile_renaming: Option<crate::domain::model::PageId> = if mobile {
                 ui.ctx().data(|d| d.get_temp(rename_record_key)).flatten()
             } else {
@@ -404,7 +589,7 @@ pub(super) fn show_table(
 
             let mut vscroll = egui::ScrollArea::vertical()
                 .id_salt(("table-rows-vscroll", data.page_id))
-                .drag_to_scroll(mobile)
+                .drag_to_scroll(mobile && !reorder_drag_active)
                 .max_height(active_rows_h)
                 .min_scrolled_height(active_rows_h)
                 .auto_shrink([false, !fixed_height]);
@@ -482,6 +667,15 @@ pub(super) fn show_table(
                         anchor_row = Some(row_id);
                     }
 
+                    let is_gesture_target = mobile
+                        && gesture.is_some_and(|g| {
+                            g.row_id == row_id
+                                && matches!(
+                                    g.phase,
+                                    MobileRowGesturePhase::LongPressed
+                                        | MobileRowGesturePhase::Reordering
+                                )
+                        });
                     let focused_before = ui.memory(|memory| memory.focused());
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
@@ -491,7 +685,7 @@ pub(super) fn show_table(
                             row_h,
                             palette,
                             true,
-                            is_row_selected,
+                            is_row_selected || is_gesture_target,
                             |ui, cell_hovered| {
                                 let hovered = row_hovered || cell_hovered;
                                 let name_cell_rect = egui::Rect::from_min_size(
@@ -553,15 +747,12 @@ pub(super) fn show_table(
                                         .or_insert_with(|| row.page.title.clone());
                                     let title_edit_id =
                                         egui::Id::new(("table-row-title-edit", row.page.id));
-                                    let actions_w = if touch_selecting { 0.0 } else { 76.0 };
-                                    let avail_title_w = (name_cell_rect.right()
-                                        - ui.cursor().min.x
-                                        - actions_w
-                                        - 6.0)
-                                        .max(40.0);
+                                    let avail_title_w =
+                                        (name_cell_rect.right() - ui.cursor().min.x - 6.0)
+                                            .max(40.0);
 
                                     if mobile_renaming == Some(row.page.id) {
-                                        let edit_w = (avail_title_w - 36.0).max(30.0);
+                                        let edit_w = (avail_title_w - 38.0).max(30.0);
                                         let resp = ui.add_enabled(
                                             !busy,
                                             egui::TextEdit::singleline(title)
@@ -573,13 +764,26 @@ pub(super) fn show_table(
                                                 .desired_width(edit_w)
                                                 .font(FontId::proportional(14.0)),
                                         );
-                                        if pending_focus_record == Some(row.page.id) && !busy {
+                                        let just_focused = pending_focus_record == Some(row.page.id);
+                                        if just_focused && !busy {
                                             resp.request_focus();
+                                            let mut state = egui::text_edit::TextEditState::load(
+                                                ui.ctx(),
+                                                resp.id,
+                                            )
+                                            .unwrap_or_default();
+                                            let char_count = title.chars().count();
+                                            state.cursor.set_char_range(Some(CCursorRange::two(
+                                                CCursor::new(0),
+                                                CCursor::new(char_count),
+                                            )));
+                                            state.store(ui.ctx(), resp.id);
                                             ui.ctx().data_mut(|d| {
                                                 d.remove::<crate::domain::model::PageId>(
                                                     focus_record_key,
                                                 );
                                             });
+                                            ui.ctx().request_repaint();
                                         }
                                         if resp.changed() {
                                             intents.push(Intent::PageTitleChanged(
@@ -592,8 +796,9 @@ pub(super) fn show_table(
                                             egui::Button::new("✓"),
                                         );
                                         let finished = done_btn.clicked()
-                                            || resp.lost_focus()
-                                            || ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                            || (!just_focused && resp.lost_focus())
+                                            || (!just_focused
+                                                && ui.input(|i| i.key_pressed(egui::Key::Enter)));
                                         if finished {
                                             mobile_renaming = None;
                                             ui.ctx().data_mut(|d| {
@@ -614,17 +819,52 @@ pub(super) fn show_table(
                                         } else {
                                             palette.text
                                         };
-                                        let tap_resp = ui.add_sized(
-                                            [avail_title_w, row_h - 4.0],
-                                            egui::Button::new(
-                                                RichText::new(display_text)
-                                                    .size(14.0)
-                                                    .color(text_color),
-                                            )
-                                            .frame(false)
-                                            .wrap_mode(egui::TextWrapMode::Truncate),
+                                        let (title_rect, tap_resp) = ui.allocate_exact_size(
+                                            egui::vec2(avail_title_w, row_h - 4.0),
+                                            egui::Sense::click(),
                                         );
-                                        if tap_resp.clicked() && !busy {
+                                        let mut job = egui::text::LayoutJob::simple_singleline(
+                                            display_text.to_owned(),
+                                            FontId::proportional(14.0),
+                                            text_color,
+                                        );
+                                        job.wrap.max_width = (title_rect.width() - 4.0).max(1.0);
+                                        job.wrap.max_rows = 1;
+                                        job.wrap.break_anywhere = true;
+                                        let galley = ui.fonts(|f| f.layout_job(job));
+                                        let text_pos = egui::pos2(
+                                            title_rect.left() + 2.0,
+                                            title_rect.center().y - galley.size().y * 0.5,
+                                        );
+                                        ui.painter()
+                                            .with_clip_rect(title_rect.intersect(ui.clip_rect()))
+                                            .galley(text_pos, galley, text_color);
+
+                                        if !busy
+                                            && !touch_selecting
+                                            && !menu_was_open_at_start
+                                            && gesture.is_none()
+                                            && primary_pressed_top
+                                            && pointer_pos_top.is_some_and(|p| title_rect.contains(p))
+                                        {
+                                            gesture = Some(MobileRowGesture {
+                                                row_id,
+                                                press_pos: pointer_pos_top.unwrap(),
+                                                press_time: now,
+                                                phase: MobileRowGesturePhase::Pending,
+                                            });
+                                            ui.ctx().request_repaint_after(
+                                                std::time::Duration::from_secs_f64(
+                                                    MOBILE_LONG_PRESS_SECS,
+                                                ),
+                                            );
+                                        }
+
+                                        if tap_resp.clicked()
+                                            && !busy
+                                            && !long_press_consumed
+                                            && !menu_was_open_at_start
+                                        {
                                             if touch_selecting {
                                                 if is_row_selected {
                                                     selected_rows.remove(&row_id);
@@ -636,124 +876,6 @@ pub(super) fn show_table(
                                                 intents.push(Intent::Open(row.page.id, None));
                                             }
                                         }
-                                    }
-
-                                    if !touch_selecting {
-                                        ui.with_layout(
-                                            egui::Layout::right_to_left(egui::Align::Center),
-                                            |ui| {
-                                                ui.spacing_mut().item_spacing.x = 4.0;
-                                                ui.push_id(("table-row-menu", row.page.id), |ui| {
-                                                    ui.persistent_menu_button(
-                                                        RichText::new("⋯")
-                                                            .size(16.0)
-                                                            .color(palette.muted),
-                                                        |ui| {
-                                                            if ui.button("↗  Open page").clicked() {
-                                                                intents.push(Intent::Open(
-                                                                    row.page.id,
-                                                                    None,
-                                                                ));
-                                                                ui.close_menu();
-                                                            }
-                                                            if ui.button("✎  Rename").clicked() {
-                                                                ui.ctx().data_mut(|d| {
-                                                                    d.insert_temp(
-                                                                        rename_record_key,
-                                                                        Some(row.page.id),
-                                                                    );
-                                                                });
-                                                                ui.memory_mut(|m| {
-                                                                    m.request_focus(title_edit_id)
-                                                                });
-                                                                ui.close_menu();
-                                                            }
-                                                            if ui
-                                                                .button("🗖  Open in sheet")
-                                                                .clicked()
-                                                            {
-                                                                intents.push(Intent::OpenInDialog(
-                                                                    row.page.id,
-                                                                ));
-                                                                ui.close_menu();
-                                                            }
-                                                            if ui.button("Duplicate").clicked() {
-                                                                intents.push(Intent::Action(
-                                                                    Action::Duplicate(row.page.id),
-                                                                ));
-                                                                ui.close_menu();
-                                                            }
-                                                            if data.sort_key == "manual"
-                                                                && rows.len() > 1
-                                                            {
-                                                                if row_pos > 0
-                                                                    && ui
-                                                                        .button("▲  Move up")
-                                                                        .clicked()
-                                                                {
-                                                                    intents.push(Intent::Action(
-                                                                        Action::ReorderDatabaseRecords {
-                                                                            database: data.page_id,
-                                                                            records: vec![row.page.id],
-                                                                            target: rows[row_pos - 1].page.id,
-                                                                            after: false,
-                                                                        },
-                                                                    ));
-                                                                    ui.close_menu();
-                                                                }
-                                                                if row_pos + 1 < rows.len()
-                                                                    && ui
-                                                                        .button("▼  Move down")
-                                                                        .clicked()
-                                                                {
-                                                                    intents.push(Intent::Action(
-                                                                        Action::ReorderDatabaseRecords {
-                                                                            database: data.page_id,
-                                                                            records: vec![row.page.id],
-                                                                            target: rows[row_pos + 1].page.id,
-                                                                            after: true,
-                                                                        },
-                                                                    ));
-                                                                    ui.close_menu();
-                                                                }
-                                                            }
-                                                            ui.separator();
-                                                            if ui
-                                                                .button(
-                                                                    RichText::new("Move to trash")
-                                                                        .color(palette.danger),
-                                                                )
-                                                                .clicked()
-                                                            {
-                                                                intents.push(Intent::Action(
-                                                                    Action::Trash(row.page.id),
-                                                                ));
-                                                                ui.close_menu();
-                                                            }
-                                                        },
-                                                    );
-                                                });
-                                                let open_resp = ui
-                                                    .push_id(
-                                                        ("table-row-open-page", row.page.id),
-                                                        |ui| {
-                                                            ui.add_sized(
-                                                                [36.0, 34.0],
-                                                                egui::Button::new(
-                                                                    RichText::new("↗")
-                                                                        .size(14.0)
-                                                                        .color(palette.accent),
-                                                                )
-                                                                .corner_radius(8),
-                                                            )
-                                                        },
-                                                    )
-                                                    .inner;
-                                                if open_resp.clicked() {
-                                                    intents.push(Intent::Open(row.page.id, None));
-                                                }
-                                            },
-                                        );
                                     }
                                     return;
                                 }
@@ -1228,7 +1350,110 @@ pub(super) fn show_table(
                         palette,
                     );
                 }
+                if mobile
+                    && let Some(g) = gesture
+                    && g.phase == MobileRowGesturePhase::Reordering
+                    && primary_down_top
+                    && let Some(pos) = pointer_pos_top
+                {
+                    if pos.y < rows_area.top() + 28.0 {
+                        ui.scroll_with_delta(egui::vec2(0.0, 8.0));
+                        ui.ctx().request_repaint();
+                    } else if pos.y > rows_area.bottom() - 28.0 {
+                        ui.scroll_with_delta(egui::vec2(0.0, -8.0));
+                        ui.ctx().request_repaint();
+                    }
+                }
             });
+
+            if mobile && let Some(g) = gesture {
+                if primary_released_top || !primary_down_top {
+                    match g.phase {
+                        MobileRowGesturePhase::Pending => {}
+                        MobileRowGesturePhase::LongPressed => {
+                            row_menu = Some(MobileRowMenu {
+                                row_id: g.row_id,
+                                anchor: pointer_pos_top.unwrap_or(g.press_pos),
+                                opened_pass: pass_nr,
+                            });
+                        }
+                        MobileRowGesturePhase::Reordering => {
+                            if data.sort_key == "manual"
+                                && let Some((target, after, _)) = mobile_reorder_target(
+                                    &row_hit_areas,
+                                    pointer_pos_top.unwrap_or(g.press_pos),
+                                )
+                                && target != g.row_id
+                            {
+                                intents.push(Intent::Action(Action::ReorderDatabaseRecords {
+                                    database: data.page_id,
+                                    records: vec![g.row_id],
+                                    target,
+                                    after,
+                                }));
+                            }
+                        }
+                    }
+                    gesture = None;
+                } else if g.phase == MobileRowGesturePhase::Reordering
+                    && let Some(pos) = pointer_pos_top
+                {
+                    let clamped_x_left = rows_area.left().max(ui.clip_rect().left());
+                    let clamped_x_right = rows_area.right().min(ui.clip_rect().right());
+                    let painter = ui.ctx().layer_painter(egui::LayerId::new(
+                        egui::Order::Foreground,
+                        egui::Id::new(("mobile-table-reorder-overlay", data.page_id)),
+                    ));
+                    if let Some((_, _, line_y)) = mobile_reorder_target(&row_hit_areas, pos) {
+                        let y = line_y.clamp(rows_area.top(), rows_area.bottom());
+                        painter.line_segment(
+                            [egui::pos2(clamped_x_left, y), egui::pos2(clamped_x_right, y)],
+                            egui::Stroke::new(2.5_f32, palette.accent),
+                        );
+                    }
+                    if let Some(dragged_row) = rows.iter().find(|r| r.page.id == g.row_id) {
+                        let icon = if dragged_row.page.icon.is_empty() {
+                            "📄"
+                        } else {
+                            &dragged_row.page.icon
+                        };
+                        let label = if dragged_row.page.title.is_empty() {
+                            EMPTY_RECORD_NAME
+                        } else {
+                            dragged_row.page.title.as_str()
+                        };
+                        let galley = ui.fonts(|f| {
+                            f.layout_no_wrap(
+                                format!("{icon}  {label}"),
+                                FontId::proportional(13.5),
+                                palette.text,
+                            )
+                        });
+                        let pill_size = galley.size() + egui::vec2(20.0, 12.0);
+                        let pill_pos = egui::pos2(
+                            (pos.x + 12.0).min(
+                                (ui.ctx().screen_rect().right() - pill_size.x - 8.0).max(8.0),
+                            ),
+                            (pos.y - pill_size.y - 8.0)
+                                .max(ui.ctx().screen_rect().top() + 8.0),
+                        );
+                        let pill_rect = egui::Rect::from_min_size(pill_pos, pill_size);
+                        painter.rect_filled(pill_rect, 8.0, palette.sidebar);
+                        painter.rect_stroke(
+                            pill_rect,
+                            8.0,
+                            egui::Stroke::new(1.2_f32, palette.accent),
+                            egui::StrokeKind::Inside,
+                        );
+                        painter.galley(
+                            pill_rect.min + egui::vec2(10.0, 6.0),
+                            galley,
+                            palette.text,
+                        );
+                    }
+                    ui.ctx().request_repaint();
+                }
+            }
 
             let empty_top = (rows_scroll.inner_rect.top() + rows.len() as f32 * row_h
                 - rows_scroll.state.offset.y)
@@ -1500,6 +1725,93 @@ pub(super) fn show_table(
         .inner;
 
     if mobile {
+        if let Some(menu) = row_menu {
+            if let Some(target_row) = data.rows.iter().find(|r| r.page.id == menu.row_id) {
+                let screen = ui.ctx().screen_rect();
+                let menu_pos = egui::pos2(
+                    menu.anchor
+                        .x
+                        .clamp(screen.left() + 8.0, (screen.right() - 196.0).max(screen.left() + 8.0)),
+                    menu.anchor
+                        .y
+                        .clamp(screen.top() + 56.0, (screen.bottom() - 150.0).max(screen.top() + 56.0)),
+                );
+                let area_resp = egui::Area::new(egui::Id::new((
+                    "mobile-table-row-menu-area",
+                    data.page_id,
+                )))
+                .order(egui::Order::Foreground)
+                .fixed_pos(menu_pos)
+                .show(ui.ctx(), |ui| {
+                    egui::Frame::popup(ui.style()).show(ui, |ui| {
+                        ui.set_min_width(176.0);
+                        let display_title = if target_row.page.title.is_empty() {
+                            EMPTY_RECORD_NAME
+                        } else {
+                            target_row.page.title.as_str()
+                        };
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(display_title).small().color(palette.muted),
+                            )
+                            .truncate(),
+                        );
+                        ui.separator();
+                        if ui
+                            .add_sized([170.0, 40.0], egui::Button::new("✎  Rename"))
+                            .clicked()
+                        {
+                            ui.ctx().data_mut(|d| {
+                                d.insert_temp(rename_record_key, Some(menu.row_id));
+                                d.insert_temp(focus_record_key, menu.row_id);
+                            });
+                            row_menu = None;
+                        }
+                        if ui
+                            .add_sized(
+                                [170.0, 40.0],
+                                egui::Button::new(
+                                    RichText::new("🗑  Delete").color(palette.danger),
+                                ),
+                            )
+                            .clicked()
+                        {
+                            intents.push(Intent::Action(Action::Trash(menu.row_id)));
+                            row_menu = None;
+                        }
+                    });
+                });
+                let outside_tap = menu.opened_pass != pass_nr
+                    && primary_pressed_top
+                    && pointer_pos_top.is_some_and(|p| !area_resp.response.rect.contains(p));
+                let escape_pressed = ui.input(|i| i.key_pressed(egui::Key::Escape));
+                if outside_tap || escape_pressed {
+                    row_menu = None;
+                }
+            } else {
+                row_menu = None;
+            }
+        }
+        let next_active = gesture.is_some_and(|g| {
+            matches!(
+                g.phase,
+                MobileRowGesturePhase::LongPressed | MobileRowGesturePhase::Reordering
+            )
+        });
+        update_global_mobile_row_drag(ui.ctx(), data.page_id, pass_nr, next_active);
+        ui.ctx().data_mut(|d| {
+            if let Some(g) = gesture {
+                d.insert_temp(gesture_id, g);
+            } else {
+                d.remove::<MobileRowGesture>(gesture_id);
+            }
+            if let Some(m) = row_menu {
+                d.insert_temp(menu_id, m);
+            } else {
+                d.remove::<MobileRowMenu>(menu_id);
+            }
+        });
+
         let mut selected_rows: std::collections::HashSet<crate::domain::model::PageId> = ui
             .ctx()
             .data(|d| d.get_temp(egui::Id::new(("database-selected-rows", data.page_id))))

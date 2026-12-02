@@ -54,7 +54,7 @@ pub(super) fn property_editor(
             let mobile = crate::ui::mobile::is_mobile(ui.ctx());
             ui.scope(|ui| {
                 ui.spacing_mut().button_padding = if mobile {
-                    egui::vec2(10.0, 6.0)
+                    egui::vec2(8.0, 4.0)
                 } else {
                     egui::vec2(6.0, 2.0)
                 };
@@ -272,7 +272,7 @@ pub(super) fn property_editor(
             let mobile = crate::ui::mobile::is_mobile(ui.ctx());
             ui.scope(|ui| {
                 ui.spacing_mut().button_padding = if mobile {
-                    egui::vec2(10.0, 6.0)
+                    egui::vec2(8.0, 4.0)
                 } else {
                     egui::vec2(6.0, 2.0)
                 };
@@ -568,8 +568,8 @@ pub(super) fn property_editor(
             if has_url_action
                 && (if mobile {
                     ui.add_sized(
-                        [36.0, 36.0],
-                        egui::Button::new(RichText::new("↗").size(15.0).color(palette.accent)),
+                        [30.0, 30.0],
+                        egui::Button::new(RichText::new("↗").size(14.0).color(palette.accent)),
                     )
                 } else {
                     ui.small_button(RichText::new("↗").color(palette.accent))

@@ -29,6 +29,7 @@ pub use record_properties::{
     RecordPropertiesTarget, show_record_properties, show_record_property_rows,
 };
 pub(crate) use shared::format_date;
+pub(crate) use table::{is_mobile_row_drag_active, is_mobile_row_drag_active_for};
 use table::{delete_selected_table_rows, show_table};
 use table_filter::show_table_find_bar;
 use view_options::{show_view_options, sort_key_label};
@@ -56,7 +57,7 @@ pub fn show(
     let mobile = super::mobile::is_mobile(ui.ctx());
     egui::ScrollArea::vertical()
         .id_salt(("database-full-page-scroll", data.page_id))
-        .drag_to_scroll(mobile)
+        .drag_to_scroll(mobile && !is_mobile_row_drag_active_for(ui.ctx(), data.page_id))
         .auto_shrink([false, false])
         .show(ui, |ui| {
             show_inner(

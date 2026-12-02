@@ -15,6 +15,8 @@ struct RowDrawContext<'a, 'database> {
     generation: u64,
     databases: &'a mut DatabaseContext<'database>,
     intents: &'a mut Vec<Intent>,
+    header_offset: f32,
+    embedded_db_rects: &'a mut Vec<Rect>,
 }
 
 impl Editor {
@@ -25,18 +27,19 @@ impl Editor {
         palette: Palette,
         context: &mut DatabaseContext<'_>,
     ) -> Vec<Intent> {
-        let Some((page_id, generation)) = self
+        let Some((page_id, generation, outline_len)) = self
             .document
             .as_ref()
-            .map(|document| (document.page.id, self.generation))
+            .map(|document| (document.page.id, self.generation, document.outline.len()))
         else {
             return Vec::new();
         };
         let mobile = crate::ui::mobile::is_mobile(ui.ctx());
         self.prepare_layout(canvas.document_width, mobile);
-        self.measure_changed_blocks(ui, canvas.document_width, context);
-        let scroll = self.scroll_area(page_id, mobile);
+        self.measure_changed_blocks(ui, canvas.document_width, context, mobile);
+        let scroll = self.scroll_area(page_id, mobile, outline_len, true);
         let mut intents = Vec::new();
+        let mut embedded_db_rects = Vec::new();
         self.rendered_blocks = 0;
         let output = scroll.show_viewport(ui, |ui, viewport| {
             self.draw_rows(
@@ -48,29 +51,113 @@ impl Editor {
                     generation,
                     databases: context,
                     intents: &mut intents,
+                    header_offset: 0.0,
+                    embedded_db_rects: &mut embedded_db_rects,
                 },
             )
         });
         self.scroll_offset = output.state.offset.y;
-        let any_block_changed = intents
-            .iter()
-            .any(|intent| matches!(intent, Intent::BlockChanged(_) | Intent::Action(_)));
-        if !any_block_changed && !ui.ctx().wants_keyboard_input() {
-            let redo_pressed = ui.input_mut(|i| {
-                i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z)
-                    || i.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::Z)
-                    || i.consume_key(Modifiers::COMMAND, Key::Y)
-                    || i.consume_key(Modifiers::CTRL, Key::Y)
-            });
-            let undo_pressed = ui.input_mut(|i| {
-                i.consume_key(Modifiers::COMMAND, Key::Z) || i.consume_key(Modifiers::CTRL, Key::Z)
-            });
-            if redo_pressed {
-                intents.push(Intent::Redo);
-            } else if undo_pressed {
-                intents.push(Intent::Undo);
+        handle_editor_undo_redo(ui, &mut intents);
+        intents
+    }
+
+    pub(super) fn show_mobile_document(
+        &mut self,
+        ui: &mut Ui,
+        palette: Palette,
+        breadcrumbs: &[crate::ui::BreadcrumbItem],
+        widget_scope: Option<u64>,
+        context: &mut DatabaseContext<'_>,
+    ) -> Vec<Intent> {
+        let Some((page_id, generation, outline_len)) = self
+            .document
+            .as_ref()
+            .map(|document| (document.page.id, self.generation, document.outline.len()))
+        else {
+            return Vec::new();
+        };
+        let outer_rect = ui.max_rect().intersect(ui.clip_rect());
+        let document_width = (ui.available_width() - 16.0).max(160.0);
+        self.prepare_layout(document_width, true);
+        self.measure_changed_blocks(ui, document_width, context, true);
+        let scroll_area_id = ui.make_persistent_id(("document", page_id)).with("area");
+        let drag_to_scroll = !crate::ui::database::is_mobile_row_drag_active(ui.ctx());
+        let scroll = self.scroll_area(page_id, true, outline_len, drag_to_scroll);
+        let mut intents = Vec::new();
+        self.rendered_blocks = 0;
+        let output = scroll.show_viewport(ui, |ui, viewport| {
+            let content_top = ui.cursor().min.y;
+            let canvas = {
+                let document = self
+                    .document
+                    .as_mut()
+                    .expect("document checked before scroll");
+                let record_properties = context
+                    .record_database_id
+                    .and_then(|database_id| context.databases.get(&database_id))
+                    .map(|database| (database, page_id));
+                let find_q = if self.find.open {
+                    Some(self.find.query.as_str())
+                } else {
+                    None
+                };
+                let find_title_range = self.find.active_title_range();
+                let (mut canvas, header_intents) = super::header::show(
+                    ui,
+                    document,
+                    &mut self.title_focus,
+                    super::header::HeaderOptions {
+                        palette,
+                        breadcrumbs,
+                        widget_scope,
+                        highlight: super::find::FindHighlight {
+                            query: find_q,
+                            active_match: find_title_range,
+                        },
+                        history: &self.history,
+                    },
+                    super::header::RecordPropertiesContext {
+                        record: record_properties,
+                        property_drafts: context.property_drafts,
+                        title_drafts: context.title_drafts,
+                        value_drafts: context.value_drafts,
+                    },
+                );
+                canvas.page_rect = outer_rect;
+                intents.extend(header_intents);
+                canvas
+            };
+            let header_height = (ui.cursor().min.y - content_top).max(0.0);
+            self.last_header_height = header_height;
+            if (self.last_width - canvas.document_width).abs() > 1.0 {
+                self.prepare_layout(canvas.document_width, true);
             }
-        }
+            let blocks_viewport = viewport.translate(vec2(0.0, -header_height));
+            let mut embedded_db_rects = Vec::new();
+            self.draw_rows(
+                ui,
+                &mut RowDrawContext {
+                    viewport: blocks_viewport,
+                    canvas,
+                    palette,
+                    generation,
+                    databases: context,
+                    intents: &mut intents,
+                    header_offset: header_height,
+                    embedded_db_rects: &mut embedded_db_rects,
+                },
+            );
+            apply_mobile_vertical_swipe(
+                ui,
+                outer_rect,
+                scroll_area_id,
+                page_id,
+                widget_scope,
+                &embedded_db_rects,
+            );
+        });
+        self.scroll_offset = output.state.offset.y;
+        handle_editor_undo_redo(ui, &mut intents);
         intents
     }
 
@@ -129,6 +216,7 @@ impl Editor {
         ui: &Ui,
         document_width: f32,
         databases: &DatabaseContext<'_>,
+        mobile: bool,
     ) {
         // Measure once per load/edit/resize, never walk all resident text each frame.
         // Database geometry can change independently of the containing block.
@@ -137,8 +225,10 @@ impl Editor {
             .extend(self.cache.blocks.iter().filter_map(|(position, block)| {
                 (block.kind == BlockKind::Database).then_some(*position)
             }));
-        let anchor = self.layout.row_at(self.scroll_offset);
-        let within_row = self.scroll_offset - self.layout.top(anchor);
+        let header_offset = if mobile { self.last_header_height } else { 0.0 };
+        let block_scroll = (self.scroll_offset - header_offset).max(0.0);
+        let anchor = self.layout.row_at(block_scroll);
+        let within_row = block_scroll - self.layout.top(anchor);
         let rows: std::collections::HashSet<_> = self
             .cache
             .needs_measure
@@ -176,26 +266,45 @@ impl Editor {
                 }
             }
         }
-        if measured && !self.layout.is_empty() {
-            self.scroll_offset = self.layout.top(anchor) + within_row;
+        if measured && !self.layout.is_empty() && (!mobile || self.scroll_offset >= header_offset) {
+            self.scroll_offset = header_offset + self.layout.top(anchor) + within_row;
             self.reset_scroll = true;
         }
     }
 
-    fn scroll_area(&mut self, page_id: PageId, mobile: bool) -> egui::ScrollArea {
+    fn scroll_area(
+        &mut self,
+        page_id: PageId,
+        mobile: bool,
+        outline_len: usize,
+        drag_to_scroll: bool,
+    ) -> egui::ScrollArea {
         let mut scroll = egui::ScrollArea::vertical()
             .id_salt(("document", page_id))
-            .drag_to_scroll(mobile)
+            .drag_to_scroll(mobile && drag_to_scroll)
             .auto_shrink([false, false]);
         if let Some(position) = self.jump_to {
-            let row = self
-                .position_to_row
-                .get(position)
-                .copied()
-                .unwrap_or(position);
-            scroll = scroll.vertical_scroll_offset(self.layout.top(row));
-            if self.cache.blocks.contains_key(&position) {
+            if outline_len == 0 || position >= outline_len {
+                if position == 0 {
+                    scroll = scroll.vertical_scroll_offset(0.0);
+                }
                 self.jump_to = None;
+            } else if mobile && position == 0 {
+                scroll = scroll.vertical_scroll_offset(0.0);
+                self.jump_to = None;
+            } else {
+                let row = self
+                    .position_to_row
+                    .get(position)
+                    .copied()
+                    .unwrap_or(position);
+                let header_offset = if mobile { self.last_header_height } else { 0.0 };
+                scroll = scroll.vertical_scroll_offset(header_offset + self.layout.top(row));
+                if self.cache.blocks.contains_key(&position)
+                    && (!mobile || self.last_header_height > 0.0)
+                {
+                    self.jump_to = None;
+                }
             }
         } else if self.reset_scroll {
             scroll = scroll.vertical_scroll_offset(self.scroll_offset);
@@ -224,7 +333,9 @@ impl Editor {
         let page_id = document.page.id;
         let mut touched = Vec::new();
         let origin = ui.cursor().min + vec2(inset, 0.0);
-        ui.set_min_height(self.layout.total() + 65.0);
+        let mobile = crate::ui::mobile::is_mobile(ui.ctx());
+        let min_content_h = context.header_offset + self.layout.total() + if mobile { 120.0 } else { 65.0 };
+        ui.set_min_height(min_content_h);
         ui.set_min_width(width - 14.0);
         let start = if self.layout.is_empty() {
             0
@@ -248,7 +359,6 @@ impl Editor {
                 .filter(|id| self.selected_blocks.contains(id))
                 .collect()
         };
-        let mobile = crate::ui::mobile::is_mobile(ui.ctx());
         let mut visible_handles = Vec::new();
         let mut visible_blocks = Vec::new();
         for row_index in start..end {
@@ -403,6 +513,7 @@ impl Editor {
                                     block_rect.min + vec2(block::HANDLE_WIDTH, 0.0),
                                     pos2(block_rect.max.x, block_rect.min.y + desired_h),
                                 );
+                                context.embedded_db_rects.push(database_rect);
                                 let response = ui.scope_builder(
                                     egui::UiBuilder::new().max_rect(database_rect),
                                     |ui| {
@@ -527,7 +638,9 @@ impl Editor {
             }
             self.layout.set(row_index, rendered_height);
         }
-        ui.set_min_height(self.layout.total() + 65.0);
+        ui.set_min_height(
+            context.header_offset + self.layout.total() + if mobile { 120.0 } else { 65.0 },
+        );
         let append_h = if mobile { 96.0 } else { 64.0 };
         let append_area = Rect::from_min_size(
             origin + vec2(0.0, self.layout.total() + 5.0),
@@ -1463,6 +1576,118 @@ impl Editor {
 
 const COLUMN_GAP: f32 = 10.0;
 const MIN_COLUMN_RATIO: f32 = 0.08;
+
+fn handle_editor_undo_redo(ui: &mut Ui, intents: &mut Vec<Intent>) {
+    let any_block_changed = intents
+        .iter()
+        .any(|intent| matches!(intent, Intent::BlockChanged(_) | Intent::Action(_)));
+    if !any_block_changed && !ui.ctx().wants_keyboard_input() {
+        let redo_pressed = ui.input_mut(|i| {
+            i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z)
+                || i.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::Z)
+                || i.consume_key(Modifiers::COMMAND, Key::Y)
+                || i.consume_key(Modifiers::CTRL, Key::Y)
+        });
+        let undo_pressed = ui.input_mut(|i| {
+            i.consume_key(Modifiers::COMMAND, Key::Z) || i.consume_key(Modifiers::CTRL, Key::Z)
+        });
+        if redo_pressed {
+            intents.push(Intent::Redo);
+        } else if undo_pressed {
+            intents.push(Intent::Undo);
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct MobileSwipeState {
+    press_pos: Pos2,
+    active: bool,
+}
+
+fn apply_mobile_vertical_swipe(
+    ui: &mut Ui,
+    outer_rect: Rect,
+    scroll_area_id: egui::Id,
+    page_id: PageId,
+    widget_scope: Option<u64>,
+    embedded_db_rects: &[Rect],
+) {
+    let swipe_id = egui::Id::new(("mobile-editor-swipe", page_id, widget_scope));
+    let any_popup = ui.ctx().memory(|m| m.any_popup_open())
+        || crate::ui::menus::pointer_in_menu(ui.ctx());
+    if any_popup || crate::ui::database::is_mobile_row_drag_active(ui.ctx()) {
+        ui.ctx().data_mut(|d| d.remove::<MobileSwipeState>(swipe_id));
+        return;
+    }
+
+    let (primary_pressed, primary_down, primary_released, pos, delta) = ui.input(|i| {
+        (
+            i.pointer.button_pressed(egui::PointerButton::Primary),
+            i.pointer.button_down(egui::PointerButton::Primary),
+            i.pointer.button_released(egui::PointerButton::Primary),
+            i.pointer.interact_pos().or_else(|| i.pointer.latest_pos()),
+            i.pointer.delta(),
+        )
+    });
+
+    if primary_released || !primary_down {
+        ui.ctx().data_mut(|d| d.remove::<MobileSwipeState>(swipe_id));
+        return;
+    }
+
+    if primary_pressed
+        && let Some(pos) = pos
+        && outer_rect.contains(pos)
+    {
+        ui.ctx().data_mut(|d| {
+            d.insert_temp(
+                swipe_id,
+                MobileSwipeState {
+                    press_pos: pos,
+                    active: false,
+                },
+            );
+        });
+    }
+
+    let Some(mut state) = ui.ctx().data(|d| d.get_temp::<MobileSwipeState>(swipe_id)) else {
+        return;
+    };
+    let Some(pos) = pos else {
+        return;
+    };
+
+    let dragged_id = ui.ctx().dragged_id();
+    if dragged_id == Some(scroll_area_id) {
+        state.active = false;
+        ui.ctx().data_mut(|d| d.insert_temp(swipe_id, state));
+        return;
+    }
+
+    let focused = ui.ctx().memory(|m| m.focused());
+    let in_embedded_db = embedded_db_rects.iter().any(|r| r.contains(state.press_pos));
+    if in_embedded_db && dragged_id.is_some() && dragged_id != focused {
+        return;
+    }
+
+    if !state.active {
+        let diff = pos - state.press_pos;
+        if diff.length() > 8.0 && diff.y.abs() > diff.x.abs() * 1.15 {
+            state.active = true;
+            if let Some(focused_id) = focused {
+                ui.ctx().memory_mut(|m| m.surrender_focus(focused_id));
+            }
+            ui.scroll_with_delta(vec2(0.0, diff.y));
+            ui.ctx().request_repaint();
+        }
+    } else if delta.y.abs() > 0.0 {
+        ui.scroll_with_delta(vec2(0.0, delta.y));
+        ui.ctx().request_repaint();
+    }
+
+    ui.ctx().data_mut(|d| d.insert_temp(swipe_id, state));
+}
 
 fn distance_to_vertical_span(rect: Rect, y: f32) -> f32 {
     (rect.top() - y).max(y - rect.bottom()).max(0.0)

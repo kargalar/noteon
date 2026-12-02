@@ -30,6 +30,12 @@ use value::property_value_editor;
 pub const LABEL_COLUMN_WIDTH: f32 = 168.0;
 const ROW_MIN_HEIGHT: f32 = 30.0;
 
+pub(crate) fn mobile_column_widths(section_width: f32) -> (f32, f32) {
+    let label_w = (section_width * 0.36).clamp(96.0, 132.0);
+    let value_w = (section_width - label_w - 16.0).max(100.0);
+    (label_w, value_w)
+}
+
 #[derive(Clone, Copy)]
 pub struct PagePropertyTarget {
     pub page: PageId,
@@ -98,6 +104,10 @@ pub fn show(
         ui.add_space(indent);
         let section_resp = ui.vertical(|ui| {
             ui.set_max_width(section_width);
+            if mobile {
+                ui.spacing_mut().interact_size.y = 28.0;
+                ui.spacing_mut().button_padding = vec2(6.0, 3.0);
+            }
             ui.spacing_mut().item_spacing = vec2(6.0, 2.0);
             ui.push_id(("page-properties", page, scope_id), |ui| {
                 // Section header bar
@@ -247,9 +257,9 @@ pub fn show(
                 let row_resp = egui::Frame::new()
                     .fill(row_bg)
                     .corner_radius(5)
-                    .inner_margin(egui::Margin::symmetric(6, 3))
+                    .inner_margin(egui::Margin::symmetric(4, 2))
                     .show(ui, |ui| {
-                        ui.set_min_width(section_width - 12.0);
+                        ui.set_min_width((section_width - 8.0).max(120.0));
                         ui.horizontal(|ui| {
                             if is_visible {
                                 let text_color = if is_highlighted {
@@ -257,25 +267,38 @@ pub fn show(
                                 } else {
                                     palette.muted
                                 };
-                                let menu_resp = ui.persistent_menu_button(
-                                    RichText::new("+  Add property")
-                                        .font(FontId::proportional(12.5))
-                                        .color(text_color),
-                                    |ui| {
-                                        if let Some(ref record_ctx) = record_context {
-                                            crate::ui::database::add_property_menu(
-                                                ui,
-                                                record_ctx.data,
-                                                intents,
-                                            );
-                                        } else {
-                                            show_add_property_panel(
-                                                ui, page, scope_id, properties, busy, palette,
-                                                intents,
-                                            );
+                                let menu_resp = ui
+                                    .scope(|ui| {
+                                        if mobile {
+                                            ui.style_mut().visuals.widgets.inactive.weak_bg_fill =
+                                                Color32::TRANSPARENT;
+                                            ui.style_mut().visuals.widgets.inactive.bg_fill =
+                                                Color32::TRANSPARENT;
+                                            ui.style_mut().visuals.widgets.inactive.bg_stroke =
+                                                Stroke::NONE;
+                                            ui.spacing_mut().button_padding = vec2(2.0, 3.0);
                                         }
-                                    },
-                                );
+                                        ui.persistent_menu_button(
+                                            RichText::new("+  Add property")
+                                                .font(FontId::proportional(12.5))
+                                                .color(text_color),
+                                            |ui| {
+                                                if let Some(ref record_ctx) = record_context {
+                                                    crate::ui::database::add_property_menu(
+                                                        ui,
+                                                        record_ctx.data,
+                                                        intents,
+                                                    );
+                                                } else {
+                                                    show_add_property_panel(
+                                                        ui, page, scope_id, properties, busy,
+                                                        palette, intents,
+                                                    );
+                                                }
+                                            },
+                                        )
+                                    })
+                                    .inner;
                                 if menu_resp.inner.is_some() {
                                     is_now_open = true;
                                 }
@@ -435,24 +458,40 @@ fn show_section_context_menu(
 fn show_created_row(ui: &mut Ui, created_at: i64, section_width: f32, palette: Palette) {
     let mobile = super::mobile::is_mobile(ui.ctx());
     if mobile || section_width < 360.0 {
+        let (label_w, value_w) = mobile_column_widths(section_width);
         egui::Frame::new()
             .fill(Color32::TRANSPARENT)
-            .inner_margin(egui::Margin::symmetric(4, 3))
+            .inner_margin(egui::Margin::symmetric(4, 2))
             .show(ui, |ui| {
                 ui.set_min_width((section_width - 8.0).max(120.0));
                 ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new("🕒  Created")
-                            .font(FontId::proportional(12.0))
-                            .color(palette.muted),
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    ui.allocate_ui_with_layout(
+                        vec2(label_w, 24.0),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.set_max_width(label_w);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new("🕒  Created")
+                                        .font(FontId::proportional(12.5))
+                                        .color(palette.muted),
+                                )
+                                .truncate(),
+                            );
+                        },
                     );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(
-                            RichText::new(crate::ui::database::format_date(created_at))
-                                .font(FontId::proportional(13.0))
-                                .color(palette.muted),
-                        );
-                    });
+                    ui.allocate_ui_with_layout(
+                        vec2(value_w, 24.0),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.label(
+                                RichText::new(crate::ui::database::format_date(created_at))
+                                    .font(FontId::proportional(12.5))
+                                    .color(palette.muted),
+                            );
+                        },
+                    );
                 });
             });
         return;
@@ -548,44 +587,64 @@ fn show_property_row(
     let mobile = super::mobile::is_mobile(ui.ctx());
     if mobile || section_width < 360.0 {
         let icon = property_icon(&property.kind);
-        let content_w = (section_width - 16.0).max(120.0);
-        egui::Frame::new()
-            .fill(blend_color(palette.background, palette.hover, 0.25))
-            .corner_radius(8)
-            .inner_margin(egui::Margin::symmetric(8, 6))
+        let (label_w, value_w) = mobile_column_widths(section_width);
+        let row_resp = egui::Frame::new()
+            .fill(Color32::TRANSPARENT)
+            .inner_margin(egui::Margin::symmetric(4, 2))
             .show(ui, |ui| {
-                ui.set_min_width(content_w);
+                ui.set_min_width((section_width - 8.0).max(120.0));
                 ui.push_id(("page-prop-row-scope", property.id), |ui| {
                     ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(format!("{icon}  {}", property.name))
-                                .font(FontId::proportional(12.5))
-                                .color(palette.muted),
-                        );
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.persistent_menu_button(
-                                RichText::new("⋯").size(15.0).color(palette.muted),
-                                |ui| {
-                                    show_property_edit_panel(
-                                        ui, page, property, index, total, busy, palette, intents,
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        ui.allocate_ui_with_layout(
+                            vec2(label_w, 28.0),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.set_max_width(label_w);
+                                ui.scope(|ui| {
+                                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                                    ui.style_mut().visuals.widgets.inactive.weak_bg_fill =
+                                        Color32::TRANSPARENT;
+                                    ui.style_mut().visuals.widgets.inactive.bg_fill =
+                                        Color32::TRANSPARENT;
+                                    ui.style_mut().visuals.widgets.inactive.bg_stroke =
+                                        Stroke::NONE;
+                                    ui.spacing_mut().button_padding = vec2(2.0, 3.0);
+                                    ui.persistent_menu_button(
+                                        RichText::new(format!("{icon}  {}", property.name))
+                                            .font(FontId::proportional(12.5))
+                                            .color(palette.muted),
+                                        |ui| {
+                                            show_property_edit_panel(
+                                                ui, page, property, index, total, busy, palette,
+                                                intents,
+                                            );
+                                        },
                                     );
-                                },
-                            );
-                        });
+                                });
+                            },
+                        );
+                        ui.allocate_ui_with_layout(
+                            vec2(value_w, 28.0),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                property_value_editor(
+                                    ui, page, created_at, property, value_w, busy, palette, intents,
+                                );
+                            },
+                        );
                     });
-                    ui.add_space(2.0);
-                    ui.allocate_ui_with_layout(
-                        vec2(content_w, 34.0),
-                        egui::Layout::left_to_right(egui::Align::Center),
-                        |ui| {
-                            property_value_editor(
-                                ui, page, created_at, property, content_w, busy, palette, intents,
-                            );
-                        },
-                    );
                 });
             });
-        ui.add_space(4.0);
+        let r = row_resp.response.rect;
+        ui.painter().line_segment(
+            [
+                egui::pos2(r.left() + 4.0, r.bottom()),
+                egui::pos2(r.right() - 4.0, r.bottom()),
+            ],
+            Stroke::new(1.0_f32, palette.border.linear_multiply(0.35)),
+        );
+        ui.add_space(2.0);
         return;
     }
 

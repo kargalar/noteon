@@ -41,6 +41,7 @@ pub struct Editor {
     pub history: Vec<crate::domain::model::PageHistorySummary>,
     last_width: f32,
     last_mobile: bool,
+    last_header_height: f32,
     scroll_offset: f32,
     reset_scroll: bool,
 }
@@ -96,6 +97,7 @@ impl Editor {
         }
         if !same_page {
             self.find = find::PageFind::default();
+            self.last_header_height = 0.0;
         } else {
             self.find.refresh();
         }
@@ -258,68 +260,81 @@ impl Editor {
             self.focus_position = None;
             self.title_focus = false;
         }
-        let record_properties = context
-            .record_database_id
-            .and_then(|database_id| context.databases.get(&database_id))
-            .map(|database| (database, page_id));
-        let find_q = if self.find.open {
-            Some(self.find.query.as_str())
-        } else {
-            None
-        };
-        let find_title_range = self.find.active_title_range();
-        let (canvas, mut intents) = header::show(
-            ui,
-            document,
-            &mut self.title_focus,
-            header::HeaderOptions {
-                palette,
-                breadcrumbs,
-                widget_scope,
-                highlight: find::FindHighlight {
-                    query: find_q,
-                    active_match: find_title_range,
-                },
-                history: &self.history,
-            },
-            header::RecordPropertiesContext {
-                record: record_properties,
-                property_drafts: context.property_drafts,
-                title_drafts: context.title_drafts,
-                value_drafts: context.value_drafts,
-            },
-        );
-        if crate::ui::mobile::is_mobile(ui.ctx()) && self.touch_selecting {
-            ui.horizontal_wrapped(|ui| {
-                if ui
-                    .add(eframe::egui::Button::new("Done").min_size(eframe::egui::vec2(0.0, 38.0)))
-                    .clicked()
-                {
-                    self.touch_selecting = false;
-                    self.selected_blocks.clear();
-                    self.bulk_menu_pos = None;
-                }
-                if ui
-                    .add(
-                        eframe::egui::Button::new("Select all")
-                            .min_size(eframe::egui::vec2(0.0, 38.0)),
-                    )
-                    .clicked()
-                {
-                    self.selected_blocks = document.outline.iter().map(|stub| stub.id).collect();
-                }
-                let actions = ui.add_enabled(
-                    !self.selected_blocks.is_empty(),
-                    eframe::egui::Button::new(format!("Actions ({})", self.selected_blocks.len()))
+        let mobile = crate::ui::mobile::is_mobile(ui.ctx());
+        let mut intents = if mobile {
+            if self.touch_selecting {
+                let outline_ids: Vec<_> = document.outline.iter().map(|stub| stub.id).collect();
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .add(
+                            eframe::egui::Button::new("Done")
+                                .min_size(eframe::egui::vec2(0.0, 38.0)),
+                        )
+                        .clicked()
+                    {
+                        self.touch_selecting = false;
+                        self.selected_blocks.clear();
+                        self.bulk_menu_pos = None;
+                    }
+                    if ui
+                        .add(
+                            eframe::egui::Button::new("Select all")
+                                .min_size(eframe::egui::vec2(0.0, 38.0)),
+                        )
+                        .clicked()
+                    {
+                        self.selected_blocks = outline_ids.iter().copied().collect();
+                    }
+                    let actions = ui.add_enabled(
+                        !self.selected_blocks.is_empty(),
+                        eframe::egui::Button::new(format!(
+                            "Actions ({})",
+                            self.selected_blocks.len()
+                        ))
                         .min_size(eframe::egui::vec2(0.0, 38.0)),
-                );
-                if actions.clicked() {
-                    self.bulk_menu_pos = Some(actions.rect.left_bottom());
-                }
-            });
-            ui.weak("Tap block handles (⠿) to select them.");
-        }
-        intents.extend(self.show_blocks(ui, canvas, palette, context));
+                    );
+                    if actions.clicked() {
+                        self.bulk_menu_pos = Some(actions.rect.left_bottom());
+                    }
+                });
+                ui.weak("Tap block handles (⠿) to select them.");
+            }
+            self.show_mobile_document(ui, palette, breadcrumbs, widget_scope, context)
+        } else {
+            let record_properties = context
+                .record_database_id
+                .and_then(|database_id| context.databases.get(&database_id))
+                .map(|database| (database, page_id));
+            let find_q = if self.find.open {
+                Some(self.find.query.as_str())
+            } else {
+                None
+            };
+            let find_title_range = self.find.active_title_range();
+            let (canvas, mut intents) = header::show(
+                ui,
+                document,
+                &mut self.title_focus,
+                header::HeaderOptions {
+                    palette,
+                    breadcrumbs,
+                    widget_scope,
+                    highlight: find::FindHighlight {
+                        query: find_q,
+                        active_match: find_title_range,
+                    },
+                    history: &self.history,
+                },
+                header::RecordPropertiesContext {
+                    record: record_properties,
+                    property_drafts: context.property_drafts,
+                    title_drafts: context.title_drafts,
+                    value_drafts: context.value_drafts,
+                },
+            );
+            intents.extend(self.show_blocks(ui, canvas, palette, context));
+            intents
+        };
         if !ui.ctx().wants_keyboard_input()
             && crate::ui::selection::is_active(
                 ui,

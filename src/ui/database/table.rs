@@ -284,9 +284,10 @@ pub(super) fn show_table(
     let pointer_pos_top = ui.input(|i| i.pointer.interact_pos().or(i.pointer.hover_pos()));
 
     if mobile {
-        let rename_active = ui
-            .ctx()
-            .data(|d| d.get_temp::<Option<crate::domain::model::PageId>>(rename_record_key).flatten());
+        let rename_active = ui.ctx().data(|d| {
+            d.get_temp::<Option<crate::domain::model::PageId>>(rename_record_key)
+                .flatten()
+        });
         if let Some(mut g) = gesture {
             if primary_released_top || !primary_down_top {
                 if g.phase == MobileRowGesturePhase::Pending
@@ -325,8 +326,9 @@ pub(super) fn show_table(
                     }
                     MobileRowGesturePhase::LongPressed => {
                         if data.sort_key == "manual"
-                            && pointer_pos_top
-                                .is_some_and(|p| (p.y - g.press_pos.y).abs() >= MOBILE_REORDER_START_PX)
+                            && pointer_pos_top.is_some_and(|p| {
+                                (p.y - g.press_pos.y).abs() >= MOBILE_REORDER_START_PX
+                            })
                         {
                             g.phase = MobileRowGesturePhase::Reordering;
                             gesture = Some(g);
@@ -1357,10 +1359,16 @@ pub(super) fn show_table(
                     && let Some(pos) = pointer_pos_top
                 {
                     if pos.y < rows_area.top() + 28.0 {
-                        ui.scroll_with_delta(egui::vec2(0.0, 8.0));
+                        ui.scroll_with_delta_animation(
+                            egui::vec2(0.0, 8.0),
+                            egui::style::ScrollAnimation::none(),
+                        );
                         ui.ctx().request_repaint();
                     } else if pos.y > rows_area.bottom() - 28.0 {
-                        ui.scroll_with_delta(egui::vec2(0.0, -8.0));
+                        ui.scroll_with_delta_animation(
+                            egui::vec2(0.0, -8.0),
+                            egui::style::ScrollAnimation::none(),
+                        );
                         ui.ctx().request_repaint();
                     }
                 }
@@ -1376,6 +1384,7 @@ pub(super) fn show_table(
                                 anchor: pointer_pos_top.unwrap_or(g.press_pos),
                                 opened_pass: pass_nr,
                             });
+                            ui.ctx().request_repaint();
                         }
                         MobileRowGesturePhase::Reordering => {
                             if data.sort_key == "manual"
@@ -1729,58 +1738,58 @@ pub(super) fn show_table(
             if let Some(target_row) = data.rows.iter().find(|r| r.page.id == menu.row_id) {
                 let screen = ui.ctx().screen_rect();
                 let menu_pos = egui::pos2(
-                    menu.anchor
-                        .x
-                        .clamp(screen.left() + 8.0, (screen.right() - 196.0).max(screen.left() + 8.0)),
-                    menu.anchor
-                        .y
-                        .clamp(screen.top() + 56.0, (screen.bottom() - 150.0).max(screen.top() + 56.0)),
+                    menu.anchor.x.clamp(
+                        screen.left() + 8.0,
+                        (screen.right() - 196.0).max(screen.left() + 8.0),
+                    ),
+                    menu.anchor.y.clamp(
+                        screen.top() + 56.0,
+                        (screen.bottom() - 150.0).max(screen.top() + 56.0),
+                    ),
                 );
-                let area_resp = egui::Area::new(egui::Id::new((
-                    "mobile-table-row-menu-area",
-                    data.page_id,
-                )))
-                .order(egui::Order::Foreground)
-                .fixed_pos(menu_pos)
-                .show(ui.ctx(), |ui| {
-                    egui::Frame::popup(ui.style()).show(ui, |ui| {
-                        ui.set_min_width(176.0);
-                        let display_title = if target_row.page.title.is_empty() {
-                            EMPTY_RECORD_NAME
-                        } else {
-                            target_row.page.title.as_str()
-                        };
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(display_title).small().color(palette.muted),
-                            )
-                            .truncate(),
-                        );
-                        ui.separator();
-                        if ui
-                            .add_sized([170.0, 40.0], egui::Button::new("✎  Rename"))
-                            .clicked()
-                        {
-                            ui.ctx().data_mut(|d| {
-                                d.insert_temp(rename_record_key, Some(menu.row_id));
-                                d.insert_temp(focus_record_key, menu.row_id);
+                let area_resp =
+                    egui::Area::new(egui::Id::new(("mobile-table-row-menu-area", data.page_id)))
+                        .order(egui::Order::Foreground)
+                        .fixed_pos(menu_pos)
+                        .show(ui.ctx(), |ui| {
+                            egui::Frame::popup(ui.style()).show(ui, |ui| {
+                                ui.set_min_width(176.0);
+                                let display_title = if target_row.page.title.is_empty() {
+                                    EMPTY_RECORD_NAME
+                                } else {
+                                    target_row.page.title.as_str()
+                                };
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(display_title).small().color(palette.muted),
+                                    )
+                                    .truncate(),
+                                );
+                                ui.separator();
+                                if ui
+                                    .add_sized([170.0, 40.0], egui::Button::new("✎  Rename"))
+                                    .clicked()
+                                {
+                                    ui.ctx().data_mut(|d| {
+                                        d.insert_temp(rename_record_key, Some(menu.row_id));
+                                        d.insert_temp(focus_record_key, menu.row_id);
+                                    });
+                                    row_menu = None;
+                                }
+                                if ui
+                                    .add_sized(
+                                        [170.0, 40.0],
+                                        egui::Button::new(
+                                            RichText::new("🗑  Delete").color(palette.danger),
+                                        ),
+                                    )
+                                    .clicked()
+                                {
+                                    intents.push(Intent::Action(Action::Trash(menu.row_id)));
+                                    row_menu = None;
+                                }
                             });
-                            row_menu = None;
-                        }
-                        if ui
-                            .add_sized(
-                                [170.0, 40.0],
-                                egui::Button::new(
-                                    RichText::new("🗑  Delete").color(palette.danger),
-                                ),
-                            )
-                            .clicked()
-                        {
-                            intents.push(Intent::Action(Action::Trash(menu.row_id)));
-                            row_menu = None;
-                        }
-                    });
-                });
+                        });
                 let outside_tap = menu.opened_pass != pass_nr
                     && primary_pressed_top
                     && pointer_pos_top.is_some_and(|p| !area_resp.response.rect.contains(p));

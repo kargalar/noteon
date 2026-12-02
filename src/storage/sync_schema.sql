@@ -7,7 +7,8 @@ CREATE TABLE IF NOT EXISTS sync_ids (
 );
 CREATE TABLE IF NOT EXISTS sync_revisions (
     page INTEGER PRIMARY KEY,
-    revision INTEGER NOT NULL DEFAULT 1
+    revision INTEGER NOT NULL DEFAULT 1,
+    modified_at INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS sync_generation (
     id INTEGER PRIMARY KEY CHECK(id=1),
@@ -35,15 +36,6 @@ CREATE TABLE IF NOT EXISTS sync_receipts (
     generation TEXT NOT NULL,
     revision INTEGER NOT NULL,
     PRIMARY KEY(peer,page)
-);
-CREATE TABLE IF NOT EXISTS sync_conflicts (
-    hub TEXT NOT NULL,
-    key TEXT NOT NULL,
-    title TEXT NOT NULL,
-    local TEXT,
-    remote TEXT,
-    choice INTEGER,
-    PRIMARY KEY(hub,key)
 );
 CREATE TABLE IF NOT EXISTS sync_mobile_roots(page INTEGER PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS sync_mobile_scope (

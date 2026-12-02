@@ -317,6 +317,8 @@ pub(crate) struct Version {
     pub title: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revision: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modified_at: Option<i64>,
 }
 
 pub(crate) struct DeltaManifest {
@@ -373,9 +375,9 @@ impl SyncStore {
     }
 
     pub(crate) fn change_stamp(&self) -> Result<(i64, u64)> {
-        let data_version: i64 = self
-            .connection
-            .pragma_query_value(None, "data_version", |row| row.get(0))?;
+        let data_version: i64 =
+            self.connection
+                .pragma_query_value(None, "data_version", |row| row.get(0))?;
         Ok((data_version, self.local_write_seq))
     }
 
@@ -471,7 +473,7 @@ impl SyncStore {
                      SELECT page FROM sync_roots
                      UNION SELECT pages.id FROM pages JOIN scope ON pages.parent_id=scope.id
                  )
-                 SELECT ids.local_id,ids.key,rev.revision,p.id,p.title,COALESCE(parent.key,shadow.key),d.digest
+                 SELECT ids.local_id,ids.key,rev.revision,rev.modified_at,p.id,p.title,COALESCE(parent.key,shadow.key),d.digest
                  FROM sync_ids ids
                  JOIN sync_revisions rev ON rev.page=ids.local_id
                  LEFT JOIN pages p ON p.id=ids.local_id
@@ -491,10 +493,11 @@ impl SyncStore {
                         row.get::<_, i64>(0)?,
                         Key::parse(&row.get::<_, String>(1)?),
                         row.get::<_, i64>(2)?,
-                        row.get::<_, Option<i64>>(3)?,
-                        row.get::<_, Option<String>>(4)?,
+                        row.get::<_, i64>(3)?,
+                        row.get::<_, Option<i64>>(4)?,
                         row.get::<_, Option<String>>(5)?,
                         row.get::<_, Option<String>>(6)?,
+                        row.get::<_, Option<String>>(7)?,
                     ))
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?
@@ -502,7 +505,7 @@ impl SyncStore {
         let mut versions = Vec::with_capacity(rows.len());
         let mut discovered = Vec::new();
         let mut new_digests = Vec::new();
-        for (id, key, revision, page, title, parent, db_digest) in rows {
+        for (id, key, revision, modified_at, page, title, parent, db_digest) in rows {
             let key = key.ok_or_else(|| invalid("Invalid saved sync identifier."))?;
             let digest = if page.is_none() {
                 None
@@ -530,6 +533,7 @@ impl SyncStore {
                 digest,
                 title: title.unwrap_or_else(|| "Deleted page".into()),
                 revision: Some(revision),
+                modified_at: Some(modified_at),
             });
         }
         tx.commit()?;
@@ -591,7 +595,7 @@ impl SyncStore {
                      SELECT page FROM sync_roots
                      UNION SELECT pages.id FROM pages JOIN scope ON pages.parent_id=scope.id
                  )
-                 SELECT ids.local_id,ids.key,rev.revision,p.id,p.title,COALESCE(parent.key,shadow.key),d.digest
+                 SELECT ids.local_id,ids.key,rev.revision,rev.modified_at,p.id,p.title,COALESCE(parent.key,shadow.key),d.digest
                  FROM sync_ids ids
                  JOIN sync_revisions rev ON rev.page=ids.local_id
                  LEFT JOIN pages p ON p.id=ids.local_id
@@ -612,26 +616,27 @@ impl SyncStore {
                         row.get::<_, i64>(0)?,
                         row.get::<_, String>(1)?,
                         row.get::<_, i64>(2)?,
-                        row.get::<_, Option<i64>>(3)?,
-                        row.get::<_, Option<String>>(4)?,
+                        row.get::<_, i64>(3)?,
+                        row.get::<_, Option<i64>>(4)?,
                         row.get::<_, Option<String>>(5)?,
                         row.get::<_, Option<String>>(6)?,
+                        row.get::<_, Option<String>>(7)?,
                     ))
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?
         };
         let mut hash_entries = Vec::with_capacity(rows.len());
         let mut active_keys = Vec::new();
-        for (_, raw_key, revision, page, _, _, _) in &rows {
-            let key = Key::parse(raw_key).ok_or_else(|| invalid("Invalid saved sync identifier."))?;
+        for (_, raw_key, revision, _, page, _, _, _) in &rows {
+            let key =
+                Key::parse(raw_key).ok_or_else(|| invalid("Invalid saved sync identifier."))?;
             let exists = page.is_some();
             if exists {
                 active_keys.push(key);
             }
             hash_entries.push((raw_key.as_str(), *revision, exists));
         }
-        let (state_hash, scope_hash) =
-            compute_scope_hashes(&self.cache.generation, &hash_entries);
+        let (state_hash, scope_hash) = compute_scope_hashes(&self.cache.generation, &hash_entries);
         let generation = self.cache.generation.clone();
         if known_state_hash == Some(state_hash.as_str()) {
             let scope_keys = (known_scope_hash != Some(scope_hash.as_str())).then_some(active_keys);
@@ -651,8 +656,9 @@ impl SyncStore {
         let mut offered = HashMap::new();
         let mut discovered = Vec::new();
         let mut new_digests = Vec::new();
-        for (id, raw_key, revision, page, title, parent, db_digest) in rows {
-            let key = Key::parse(&raw_key).ok_or_else(|| invalid("Invalid saved sync identifier."))?;
+        for (id, raw_key, revision, modified_at, page, title, parent, db_digest) in rows {
+            let key =
+                Key::parse(&raw_key).ok_or_else(|| invalid("Invalid saved sync identifier."))?;
             let confirmed_same = receipts.get(&key) == Some(&revision);
             if !full && confirmed_same {
                 continue;
@@ -686,6 +692,7 @@ impl SyncStore {
                 digest,
                 title: title.unwrap_or_else(|| "Deleted page".into()),
                 revision: (!confirmed_same).then_some(revision),
+                modified_at: Some(modified_at),
             });
         }
         let scope_keys = (known_scope_hash != Some(scope_hash.as_str())).then_some(active_keys);
@@ -929,20 +936,9 @@ impl SyncStore {
         Ok(())
     }
 
-    pub(crate) fn invalidate_peer_state_hash(&mut self, hub: &Key) -> Result<()> {
-        self.connection.execute(
-            "UPDATE sync_peer_state SET state_hash='' WHERE hub=?1",
-            [hub.as_str()],
-        )?;
-        self.local_write_seq = self.local_write_seq.wrapping_add(1);
-        Ok(())
-    }
-
     pub(crate) fn clear_peer_state(&mut self, hub: &Key) -> Result<()> {
-        self.connection.execute(
-            "DELETE FROM sync_peer_state WHERE hub=?1",
-            [hub.as_str()],
-        )?;
+        self.connection
+            .execute("DELETE FROM sync_peer_state WHERE hub=?1", [hub.as_str()])?;
         self.local_write_seq = self.local_write_seq.wrapping_add(1);
         Ok(())
     }
@@ -962,10 +958,8 @@ impl SyncStore {
              JOIN sync_generation g ON g.id=1
              LEFT JOIN sync_receipts r ON r.peer=?1 AND r.page=p.id AND r.generation=g.generation
              LEFT JOIN sync_clock c ON c.hub=?1 AND c.key=j.value
-             LEFT JOIN sync_conflicts cf ON cf.hub=?1 AND cf.key=j.value
              WHERE (p.id IS NOT NULL AND (r.revision IS NULL OR r.revision != v.revision))
-                OR (p.id IS NULL AND c.local IS NOT NULL)
-                OR (cf.choice IS NOT NULL)",
+                OR (p.id IS NULL AND c.local IS NOT NULL)",
         )?;
         let rows = query.query_map(params![hub.as_str(), keys_json], |row| {
             row.get::<_, String>(0)
@@ -974,16 +968,18 @@ impl SyncStore {
             .collect()
     }
 
-    pub(crate) fn conflict_choice(&self, hub: &Key, key: &Key) -> Result<Option<bool>> {
+    pub(crate) fn local_modified_at(&self, key: &Key) -> Result<Option<i64>> {
         Ok(self
             .connection
             .query_row(
-                "SELECT choice FROM sync_conflicts WHERE hub=?1 AND key=?2",
-                params![hub.as_str(), key.as_str()],
-                |row| row.get::<_, Option<bool>>(0),
+                "SELECT r.modified_at
+                 FROM sync_ids i
+                 JOIN sync_revisions r ON r.page=i.local_id
+                 WHERE i.kind=0 AND i.key=?1",
+                [key.as_str()],
+                |row| row.get(0),
             )
-            .optional()?
-            .flatten())
+            .optional()?)
     }
 
     pub(crate) fn has_local_sync_work(&self, hub: &Key) -> Result<bool> {
@@ -1008,9 +1004,6 @@ impl SyncStore {
                  JOIN sync_clock k ON k.hub=c.hub AND k.key=c.key
                  WHERE c.hub=?1 AND k.local IS NOT NULL
                    AND NOT EXISTS(SELECT 1 FROM sync_ids i JOIN pages p ON p.id=i.local_id WHERE i.kind=0 AND i.key=c.key)
-             )
-             OR EXISTS(
-                 SELECT 1 FROM sync_conflicts WHERE hub=?1 AND choice IS NOT NULL
              )",
             [hub.as_str()],
             |row| row.get(0),
@@ -1153,10 +1146,6 @@ impl SyncStore {
              ON CONFLICT(hub,key) DO UPDATE SET local=excluded.local,remote=excluded.remote",
             params![hub.as_str(), key.as_str(), local, remote],
         )?;
-        tx.execute(
-            "DELETE FROM sync_conflicts WHERE hub=?1 AND key=?2",
-            params![hub.as_str(), key.as_str()],
-        )?;
         tx.commit()?;
         self.local_write_seq = self.local_write_seq.wrapping_add(1);
         Ok(())
@@ -1169,28 +1158,6 @@ impl SyncStore {
                  JOIN sync_generation g ON g.id=1 JOIN sync_receipts r ON r.page=i.local_id
                  WHERE i.kind=0 AND i.key=?2 AND r.peer=?1
                    AND r.generation=g.generation AND r.revision=v.revision)",
-            params![hub.as_str(), key.as_str()],
-            |row| row.get(0),
-        )?)
-    }
-
-    pub(crate) fn conflict(
-        &mut self,
-        hub: &Key,
-        key: &Key,
-        title: &str,
-        local: Option<&str>,
-        remote: Option<&str>,
-    ) -> Result<Option<bool>> {
-        self.connection.execute(
-            "INSERT INTO sync_conflicts(hub,key,title,local,remote) VALUES(?1,?2,?3,?4,?5)
-             ON CONFLICT(hub,key) DO UPDATE SET title=excluded.title,local=excluded.local,remote=excluded.remote,
-                choice=CASE WHEN local IS excluded.local AND remote IS excluded.remote THEN choice ELSE NULL END",
-            params![hub.as_str(), key.as_str(), title, local, remote],
-        )?;
-        self.local_write_seq = self.local_write_seq.wrapping_add(1);
-        Ok(self.connection.query_row(
-            "SELECT choice FROM sync_conflicts WHERE hub=?1 AND key=?2",
             params![hub.as_str(), key.as_str()],
             |row| row.get(0),
         )?)
@@ -1252,23 +1219,6 @@ impl SyncStore {
         Ok(())
     }
 
-    pub(crate) fn conflicts(&self, hub: &Key) -> Result<Vec<(Key, String)>> {
-        let mut statement = self.connection.prepare(
-            "SELECT key,title FROM sync_conflicts WHERE hub=?1 AND choice IS NULL ORDER BY title",
-        )?;
-        let rows = statement.query_map([hub.as_str()], |row| {
-            Ok((row.get::<_, String>(0)?, row.get(1)?))
-        })?;
-        rows.map(|row| {
-            let (key, title) = row?;
-            Ok((
-                Key::parse(&key).ok_or_else(|| invalid("Invalid sync identifier."))?,
-                title,
-            ))
-        })
-        .collect()
-    }
-
     #[cfg(test)]
     pub(crate) fn connection_for_test_count_orphaned_seen(&self) -> i64 {
         self.connection
@@ -1279,18 +1229,13 @@ impl SyncStore {
             )
             .unwrap()
     }
-
-    pub(crate) fn choose(&mut self, hub: &Key, key: &Key, use_local: bool) -> Result<()> {
-        self.connection.execute(
-            "UPDATE sync_conflicts SET choice=?3 WHERE hub=?1 AND key=?2",
-            params![hub.as_str(), key.as_str(), use_local],
-        )?;
-        self.local_write_seq = self.local_write_seq.wrapping_add(1);
-        Ok(())
-    }
 }
 
-fn receipts_in_tx(connection: &Connection, peer: &Key, generation: &str) -> Result<HashMap<Key, i64>> {
+fn receipts_in_tx(
+    connection: &Connection,
+    peer: &Key,
+    generation: &str,
+) -> Result<HashMap<Key, i64>> {
     let mut query = connection.prepare_cached(
         "SELECT i.key,r.revision FROM sync_receipts r JOIN sync_ids i ON i.kind=0 AND i.local_id=r.page
          WHERE r.peer=?1 AND r.generation=?2",
@@ -1354,7 +1299,7 @@ pub(super) fn initialize(connection: &Connection) -> Result<()> {
             |row| row.get::<_, String>(0),
         )
         .ok()
-        .is_some_and(|value| value == "2");
+        .is_some_and(|value| value == "3");
     if initialized {
         return Ok(());
     }
@@ -1362,6 +1307,19 @@ pub(super) fn initialize(connection: &Connection) -> Result<()> {
     // invalidate the same per-page revision within the editing transaction.
     let tx = connection.unchecked_transaction()?;
     tx.execute_batch(include_str!("sync_schema.sql"))?;
+    let has_modified_at = {
+        let mut columns = tx.prepare("PRAGMA table_info(sync_revisions)")?;
+        let names = columns
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        names.iter().any(|name| name == "modified_at")
+    };
+    if !has_modified_at {
+        tx.execute(
+            "ALTER TABLE sync_revisions ADD COLUMN modified_at INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
     for entity in ENTITIES {
         let table = entity.table();
         let kind = entity as i32;
@@ -1374,8 +1332,12 @@ pub(super) fn initialize(connection: &Connection) -> Result<()> {
         ))?;
     }
     tx.execute_batch(
-        "INSERT OR IGNORE INTO sync_revisions(page)
-         SELECT id FROM pages WHERE id NOT IN (SELECT page FROM sync_revisions);
+        "INSERT OR IGNORE INTO sync_revisions(page,modified_at)
+         SELECT id,updated_at*1000 FROM pages WHERE id NOT IN (SELECT page FROM sync_revisions);
+         UPDATE sync_revisions
+         SET modified_at=COALESCE((SELECT updated_at*1000 FROM pages WHERE pages.id=sync_revisions.page),0)
+         WHERE modified_at=0;
+         DROP TABLE IF EXISTS sync_conflicts;
          CREATE TRIGGER IF NOT EXISTS sync_parent_edit AFTER UPDATE OF parent_id ON pages
          WHEN new.parent_id IS NOT old.parent_id BEGIN
              DELETE FROM sync_unresolved WHERE page=new.id AND field='parent_id';
@@ -1391,8 +1353,8 @@ pub(super) fn initialize(connection: &Connection) -> Result<()> {
             let owner = table.owner;
             let touch = |row: &str| {
                 format!(
-                    "INSERT INTO sync_revisions(page) VALUES({row}.{owner})
-                 ON CONFLICT(page) DO UPDATE SET revision=revision+1;"
+                    "INSERT INTO sync_revisions(page,modified_at) VALUES({row}.{owner},CAST(ROUND(unixepoch('subsec')*1000) AS INTEGER))
+                 ON CONFLICT(page) DO UPDATE SET revision=revision+1,modified_at=excluded.modified_at;"
                 )
             };
             let extra = if operation == "UPDATE" && table_name != "pages" {
@@ -1401,14 +1363,15 @@ pub(super) fn initialize(connection: &Connection) -> Result<()> {
                 String::new()
             };
             tx.execute_batch(&format!(
-                "CREATE TRIGGER IF NOT EXISTS sync_dirty_{table_name}_{operation}
+                "DROP TRIGGER IF EXISTS sync_dirty_{table_name}_{operation};
+                 CREATE TRIGGER sync_dirty_{table_name}_{operation}
                  AFTER {operation} ON {table_name} BEGIN {} {extra} END;",
                 touch(timing),
             ))?;
         }
     }
     let _ = tx.execute(
-        "INSERT OR REPLACE INTO settings(key,value) VALUES('sync_init_version','2')",
+        "INSERT OR REPLACE INTO settings(key,value) VALUES('sync_init_version','3')",
         [],
     );
     tx.commit()?;
@@ -1749,6 +1712,7 @@ pub(crate) struct Update {
     pub key: Key,
     pub expected: Option<String>,
     pub snapshot: Option<Snapshot>,
+    pub modified_at: Option<i64>,
     pub host: bool,
     pub new_root: bool,
 }
@@ -1861,8 +1825,9 @@ fn apply_one_in_tx(
             .optional()?;
         if rev_after == rev_before {
             sp.execute(
-                "INSERT INTO sync_revisions(page) VALUES(?1)
-                 ON CONFLICT(page) DO UPDATE SET revision=revision+1",
+                "INSERT INTO sync_revisions(page,modified_at)
+                 VALUES(?1,CAST(ROUND(unixepoch('subsec')*1000) AS INTEGER))
+                 ON CONFLICT(page) DO UPDATE SET revision=revision+1,modified_at=excluded.modified_at",
                 [id],
             )?;
         }
@@ -1878,6 +1843,13 @@ fn apply_one_in_tx(
         })
     } else {
         sp.execute("DELETE FROM pages WHERE id=?1", [id])?;
+        if let Some(modified_at) = update.modified_at {
+            sp.execute(
+                "INSERT INTO sync_revisions(page,modified_at) VALUES(?1,?2)
+                 ON CONFLICT(page) DO UPDATE SET modified_at=excluded.modified_at",
+                params![id, modified_at],
+            )?;
+        }
         Ok(ApplyOutcome::Done(Applied {
             digest: None,
             changed: Some(id),
@@ -1910,13 +1882,15 @@ impl Repository {
         let mut tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let generation: String =
-            tx.query_row("SELECT generation FROM sync_generation WHERE id=1", [], |row| {
-                row.get(0)
-            })?;
+        let generation: String = tx.query_row(
+            "SELECT generation FROM sync_generation WHERE id=1",
+            [],
+            |row| row.get(0),
+        )?;
         let mut results = Vec::with_capacity(updates.len());
         let mut written_pages = Vec::new();
         for update in updates {
+            let modified_at = update.modified_at;
             let sp = tx.savepoint()?;
             match apply_one_in_tx(&sp, data, &generation, update) {
                 Ok(ApplyOutcome::Done(applied)) => {
@@ -1925,7 +1899,7 @@ impl Repository {
                 }
                 Ok(ApplyOutcome::Written { id, key }) => {
                     sp.commit()?;
-                    written_pages.push((results.len(), id, key));
+                    written_pages.push((results.len(), id, key, modified_at));
                     results.push(Applied {
                         digest: None,
                         changed: Some(id),
@@ -1950,7 +1924,13 @@ impl Repository {
             let moved = super::organize_database_attachments_in_tx(&tx, data)?;
             let mut saved_discovered = Vec::new();
             let mut new_digests = Vec::new();
-            for (result_index, id, key) in written_pages {
+            for (result_index, id, key, modified_at) in written_pages {
+                if let Some(modified_at) = modified_at {
+                    tx.execute(
+                        "UPDATE sync_revisions SET modified_at=?1 WHERE page=?2",
+                        params![modified_at, id],
+                    )?;
+                }
                 let digest = read_by_key(&tx, data, &key, &mut saved_discovered)?
                     .map(|saved| saved.digest())
                     .transpose()?;
@@ -2101,7 +2081,9 @@ fn write_snapshot(
                     spec.name, spec.owner
                 ))?;
                 query
-                    .query_map([id], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)))?
+                    .query_map([id], |row| {
+                        Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+                    })?
                     .collect::<rusqlite::Result<_>>()?
             };
             let needs_scramble = rows.iter().any(|row| {
@@ -2275,6 +2257,7 @@ mod tests {
             key: shared.key.clone(),
             expected: None,
             snapshot: host.snapshot(&shared.key).unwrap(),
+            modified_at: shared.modified_at,
             host: false,
             new_root: false,
         };
@@ -2303,6 +2286,7 @@ mod tests {
             key: database.key.clone(),
             expected: None,
             snapshot: host.snapshot(&database.key).unwrap(),
+            modified_at: database.modified_at,
             host: false,
             new_root: false,
         };
@@ -2472,6 +2456,7 @@ mod tests {
                     key: version.key.clone(),
                     expected: None,
                     snapshot: Some(snap1),
+                    modified_at: None,
                     host: false,
                     new_root: false,
                 }],
@@ -2501,6 +2486,7 @@ mod tests {
                 key: version.key,
                 expected: version.digest,
                 snapshot: Some(snap2),
+                modified_at: None,
                 host: false,
                 new_root: false,
             }],
@@ -2519,5 +2505,113 @@ mod tests {
             "expected diff-before-write to skip 19 unchanged blocks, got revision delta {}",
             rev_after - rev_before
         );
+    }
+
+    #[test]
+    fn migrates_sync_init_version_2_to_3_with_modified_at_and_triggers() {
+        use crate::domain::model::{PageEdit, SaveBatch};
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("workspace.sqlite");
+        let mut repo = Repository::open(&db_path).unwrap();
+        let page = repo.create_page(None, "Legacy").unwrap();
+        drop(repo);
+
+        // Simulate a v2 database without modified_at column, with v2 triggers and sync_conflicts.
+        let conn = Connection::open(&db_path).unwrap();
+        for table in &TABLES {
+            for operation in ["INSERT", "DELETE", "UPDATE"] {
+                let table_name = table.name;
+                conn.execute_batch(&format!(
+                    "DROP TRIGGER IF EXISTS sync_dirty_{table_name}_{operation};"
+                ))
+                .unwrap();
+            }
+        }
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS sync_conflicts (
+                 hub TEXT NOT NULL,
+                 key TEXT NOT NULL,
+                 title TEXT NOT NULL,
+                 local TEXT,
+                 remote TEXT,
+                 choice INTEGER,
+                 PRIMARY KEY(hub,key)
+             );
+             CREATE TABLE sync_revisions_v2 (
+                 page INTEGER PRIMARY KEY,
+                 revision INTEGER NOT NULL DEFAULT 1
+             );
+             INSERT INTO sync_revisions_v2(page,revision) SELECT page,revision FROM sync_revisions;
+             DROP TABLE sync_revisions;
+             ALTER TABLE sync_revisions_v2 RENAME TO sync_revisions;
+             INSERT OR REPLACE INTO settings(key,value) VALUES('sync_init_version','2');",
+        )
+        .unwrap();
+        conn.execute("UPDATE pages SET updated_at=123456 WHERE id=?1", [page])
+            .unwrap();
+        for table in &TABLES {
+            for (operation, timing) in [("INSERT", "new"), ("DELETE", "old"), ("UPDATE", "new")] {
+                let table_name = table.name;
+                let owner = table.owner;
+                conn.execute_batch(&format!(
+                    "CREATE TRIGGER sync_dirty_{table_name}_{operation}
+                     AFTER {operation} ON {table_name} BEGIN
+                         INSERT INTO sync_revisions(page) VALUES({timing}.{owner})
+                         ON CONFLICT(page) DO UPDATE SET revision=revision+1;
+                     END;"
+                ))
+                .unwrap();
+            }
+        }
+        drop(conn);
+
+        let mut repo = Repository::open(&db_path).unwrap();
+        let version: String = repo
+            .connection
+            .query_row(
+                "SELECT value FROM settings WHERE key='sync_init_version'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(version, "3");
+
+        let conflicts_exists: bool = repo
+            .connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='sync_conflicts')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(!conflicts_exists);
+
+        let backfilled: i64 = repo
+            .connection
+            .query_row(
+                "SELECT modified_at FROM sync_revisions WHERE page=?1",
+                [page],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(backfilled, 123_456_000);
+
+        let mut edit = PageEdit::from(&repo.page(page).unwrap());
+        edit.title = "Updated".into();
+        repo.save(&SaveBatch {
+            pages: vec![edit],
+            blocks: Vec::new(),
+        })
+        .unwrap();
+        let after_edit: i64 = repo
+            .connection
+            .query_row(
+                "SELECT modified_at FROM sync_revisions WHERE page=?1",
+                [page],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(after_edit > 1_700_000_000_000);
     }
 }

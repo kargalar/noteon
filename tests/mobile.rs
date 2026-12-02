@@ -280,7 +280,9 @@ fn mobile_table_opens_record_on_single_tap_and_exposes_touch_controls() {
         .expect("Gamma Task label");
     let row_menu_dots: Vec<_> = collect_text_rects(&output, "⋯")
         .into_iter()
-        .filter(|r| r.center().y >= alpha_rect.min.y - 12.0 && r.center().y <= gamma_rect.max.y + 12.0)
+        .filter(|r| {
+            r.center().y >= alpha_rect.min.y - 12.0 && r.center().y <= gamma_rect.max.y + 12.0
+        })
         .collect();
     assert!(
         row_menu_dots.is_empty(),
@@ -441,7 +443,7 @@ fn mobile_table_long_press_release_opens_rename_and_delete_menu_without_opening_
         &mut value_drafts,
     );
     hold_intents.extend(i2);
-    let (release_out, i3) = run_database_frame_at(
+    let (_, i3) = run_database_frame_at(
         &context,
         vec![Event::PointerButton {
             pos: alpha_pos,
@@ -456,6 +458,16 @@ fn mobile_table_long_press_release_opens_rename_and_delete_menu_without_opening_
         &mut value_drafts,
     );
     hold_intents.extend(i3);
+    let (release_out, i4) = run_database_frame_at(
+        &context,
+        Vec::new(),
+        Some(1.52),
+        &mut data,
+        &mut prop_drafts,
+        &mut title_drafts,
+        &mut value_drafts,
+    );
+    hold_intents.extend(i4);
     assert!(
         !hold_intents
             .iter()
@@ -578,7 +590,7 @@ fn mobile_table_long_press_release_opens_rename_and_delete_menu_without_opening_
         &mut title_drafts,
         &mut value_drafts,
     );
-    let (beta_menu_out, _) = run_database_frame_at(
+    run_database_frame_at(
         &context,
         vec![Event::PointerButton {
             pos: beta_pos,
@@ -587,6 +599,15 @@ fn mobile_table_long_press_release_opens_rename_and_delete_menu_without_opening_
             modifiers: Modifiers::NONE,
         }],
         Some(2.60),
+        &mut data,
+        &mut prop_drafts,
+        &mut title_drafts,
+        &mut value_drafts,
+    );
+    let (beta_menu_out, _) = run_database_frame_at(
+        &context,
+        Vec::new(),
+        Some(2.62),
         &mut data,
         &mut prop_drafts,
         &mut title_drafts,
@@ -785,9 +806,10 @@ fn mobile_table_long_press_drag_reorders_only_in_custom_order() {
     );
     non_manual_intents.extend(s4);
     assert!(
-        !non_manual_intents
-            .iter()
-            .any(|intent| matches!(intent, Intent::Action(Action::ReorderDatabaseRecords { .. }))),
+        !non_manual_intents.iter().any(|intent| matches!(
+            intent,
+            Intent::Action(Action::ReorderDatabaseRecords { .. })
+        )),
         "drag in non-custom sort order must not emit ReorderDatabaseRecords (got {} intents)",
         non_manual_intents.len()
     );
@@ -1313,12 +1335,13 @@ fn mobile_page_properties_stay_compact_and_whole_page_scrolls() {
 
     // Swipe upward starting over the properties area to scroll the whole page.
     let swipe_x = 180.0;
+    let start_y = (props_header_y + 150.0).min(first_block_rect.min.y - 10.0);
     run_editor_frame(
         &context,
         vec![
-            Event::PointerMoved(Pos2::new(swipe_x, props_header_y + 40.0)),
+            Event::PointerMoved(Pos2::new(swipe_x, start_y)),
             Event::PointerButton {
-                pos: Pos2::new(swipe_x, props_header_y + 40.0),
+                pos: Pos2::new(swipe_x, start_y),
                 button: PointerButton::Primary,
                 pressed: true,
                 modifiers: Modifiers::NONE,
@@ -1326,7 +1349,7 @@ fn mobile_page_properties_stay_compact_and_whole_page_scrolls() {
         ],
         &mut editor,
     );
-    for y in [props_header_y, props_header_y - 80.0, props_header_y - 160.0] {
+    for y in [start_y - 40.0, start_y - 120.0, start_y - 200.0] {
         run_editor_frame(
             &context,
             vec![Event::PointerMoved(Pos2::new(swipe_x, y))],
@@ -1336,7 +1359,7 @@ fn mobile_page_properties_stay_compact_and_whole_page_scrolls() {
     run_editor_frame(
         &context,
         vec![Event::PointerButton {
-            pos: Pos2::new(swipe_x, props_header_y - 160.0),
+            pos: Pos2::new(swipe_x, start_y - 200.0),
             button: PointerButton::Primary,
             pressed: false,
             modifiers: Modifiers::NONE,

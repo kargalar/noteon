@@ -334,7 +334,8 @@ impl Editor {
         let mut touched = Vec::new();
         let origin = ui.cursor().min + vec2(inset, 0.0);
         let mobile = crate::ui::mobile::is_mobile(ui.ctx());
-        let min_content_h = context.header_offset + self.layout.total() + if mobile { 120.0 } else { 65.0 };
+        let min_content_h =
+            context.header_offset + self.layout.total() + if mobile { 120.0 } else { 65.0 };
         ui.set_min_height(min_content_h);
         ui.set_min_width(width - 14.0);
         let start = if self.layout.is_empty() {
@@ -1614,10 +1615,11 @@ fn apply_mobile_vertical_swipe(
     embedded_db_rects: &[Rect],
 ) {
     let swipe_id = egui::Id::new(("mobile-editor-swipe", page_id, widget_scope));
-    let any_popup = ui.ctx().memory(|m| m.any_popup_open())
-        || crate::ui::menus::pointer_in_menu(ui.ctx());
+    let any_popup =
+        ui.ctx().memory(|m| m.any_popup_open()) || crate::ui::menus::pointer_in_menu(ui.ctx());
     if any_popup || crate::ui::database::is_mobile_row_drag_active(ui.ctx()) {
-        ui.ctx().data_mut(|d| d.remove::<MobileSwipeState>(swipe_id));
+        ui.ctx()
+            .data_mut(|d| d.remove::<MobileSwipeState>(swipe_id));
         return;
     }
 
@@ -1632,7 +1634,8 @@ fn apply_mobile_vertical_swipe(
     });
 
     if primary_released || !primary_down {
-        ui.ctx().data_mut(|d| d.remove::<MobileSwipeState>(swipe_id));
+        ui.ctx()
+            .data_mut(|d| d.remove::<MobileSwipeState>(swipe_id));
         return;
     }
 
@@ -1666,7 +1669,9 @@ fn apply_mobile_vertical_swipe(
     }
 
     let focused = ui.ctx().memory(|m| m.focused());
-    let in_embedded_db = embedded_db_rects.iter().any(|r| r.contains(state.press_pos));
+    let in_embedded_db = embedded_db_rects
+        .iter()
+        .any(|r| r.contains(state.press_pos));
     if in_embedded_db && dragged_id.is_some() && dragged_id != focused {
         return;
     }
@@ -1678,11 +1683,11 @@ fn apply_mobile_vertical_swipe(
             if let Some(focused_id) = focused {
                 ui.ctx().memory_mut(|m| m.surrender_focus(focused_id));
             }
-            ui.scroll_with_delta(vec2(0.0, diff.y));
+            ui.scroll_with_delta_animation(vec2(0.0, diff.y), egui::style::ScrollAnimation::none());
             ui.ctx().request_repaint();
         }
     } else if delta.y.abs() > 0.0 {
-        ui.scroll_with_delta(vec2(0.0, delta.y));
+        ui.scroll_with_delta_animation(vec2(0.0, delta.y), egui::style::ScrollAnimation::none());
         ui.ctx().request_repaint();
     }
 

@@ -29,8 +29,8 @@ pub use record_properties::{
     RecordPropertiesTarget, show_record_properties, show_record_property_rows,
 };
 pub(crate) use shared::format_date;
-pub(crate) use table::{is_mobile_row_drag_active, is_mobile_row_drag_active_for};
 use table::{delete_selected_table_rows, show_table};
+pub(crate) use table::{is_mobile_row_drag_active, is_mobile_row_drag_active_for};
 use table_filter::show_table_find_bar;
 use view_options::{show_view_options, sort_key_label};
 

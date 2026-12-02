@@ -61,7 +61,6 @@ pub struct Status {
     pub message: String,
     pub pairing_code: Option<String>,
     pub peers: Vec<(String, String)>,
-    pub conflicts: Vec<(String, String)>,
     pub marks: HashSet<PageId>,
     pub shared: HashSet<PageId>,
     pub known: HashSet<PageId>,
@@ -78,7 +77,6 @@ enum Command {
     Now,
     LocalChange,
     Mark { page: PageId, enabled: bool },
-    Resolve { page: Key, use_local: bool },
     Forget(Key),
     AllowAssistant { peer: Key, enabled: bool },
     Shutdown,
@@ -166,12 +164,6 @@ impl Controller {
 
     pub fn mark(&self, page: PageId, enabled: bool) {
         let _ = self.commands.send(Command::Mark { page, enabled });
-    }
-
-    pub fn resolve(&self, page: &str, use_local: bool) {
-        if let Some(page) = Key::parse(page) {
-            let _ = self.commands.send(Command::Resolve { page, use_local });
-        }
     }
 
     pub fn forget(&self, peer: &str) {
@@ -571,6 +563,8 @@ enum Request {
         key: Key,
         expected: Option<String>,
         snapshot: Option<Box<Snapshot>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        modified_at: Option<i64>,
         new_root: bool,
     },
     PushPatch {
@@ -578,6 +572,8 @@ enum Request {
         expected: Option<String>,
         patch: Box<SnapshotPatch>,
         target_digest: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        modified_at: Option<i64>,
         new_root: bool,
     },
     Done,
@@ -601,7 +597,10 @@ enum Response {
     BlockFingerprints(Vec<(Key, u64)>),
     Asset(u64),
     Need(Vec<Asset>),
-    Pushed { digest: Option<String>, stale: bool },
+    Pushed {
+        digest: Option<String>,
+        stale: bool,
+    },
     Error(String),
     AssistantReady,
     Confirmed,
@@ -718,10 +717,7 @@ fn host_loop(
                         Command::LocalChange => {
                             next_pending_update = Instant::now();
                         }
-                        Command::Now
-                        | Command::Pair(_)
-                        | Command::Resolve { .. }
-                        | Command::Shutdown => {}
+                        Command::Now | Command::Pair(_) | Command::Shutdown => {}
                     }
                     Ok::<_, crate::error::Error>(())
                 })();
@@ -772,17 +768,16 @@ fn host_loop(
         {
             let ids: Vec<_> = peers.iter().map(|(id, _)| id.as_str()).collect();
             if let Ok((data_version, write_seq)) = store.change_stamp() {
-                let changed_stamp = last_pending_stamp.as_ref().is_none_or(
-                    |(old_dv, old_ws, old_peers)| {
-                        *old_dv != data_version
-                            || *old_ws != write_seq
-                            || old_peers.len() != ids.len()
-                            || old_peers.iter().zip(&ids).any(|(a, b)| a != b)
-                    },
-                );
-                if changed_stamp
-                    && update_pending(&server.runtime, &store, false, &ids).is_ok()
-                {
+                let changed_stamp =
+                    last_pending_stamp
+                        .as_ref()
+                        .is_none_or(|(old_dv, old_ws, old_peers)| {
+                            *old_dv != data_version
+                                || *old_ws != write_seq
+                                || old_peers.len() != ids.len()
+                                || old_peers.iter().zip(&ids).any(|(a, b)| a != b)
+                        });
+                if changed_stamp && update_pending(&server.runtime, &store, false, &ids).is_ok() {
                     last_pending_stamp = Some((
                         data_version,
                         write_seq,
@@ -918,7 +913,8 @@ fn serve(server: &Server, stream: TcpStream) -> Result<()> {
                 scope_hash,
             } => {
                 let mut store = guard(&server.store);
-                let delta = store.sync_delta(&peer, state_hash.as_deref(), scope_hash.as_deref())?;
+                let delta =
+                    store.sync_delta(&peer, state_hash.as_deref(), scope_hash.as_deref())?;
                 offered_generation = delta.generation;
                 offered = delta.offered;
                 channel.set_read_timeout(Some(Duration::from_secs(120)))?;
@@ -1019,6 +1015,7 @@ fn serve(server: &Server, stream: TcpStream) -> Result<()> {
                 key,
                 expected,
                 snapshot,
+                modified_at,
                 new_root,
             } => {
                 if let Some(snapshot) = &snapshot
@@ -1035,6 +1032,7 @@ fn serve(server: &Server, stream: TcpStream) -> Result<()> {
                         key,
                         expected,
                         payload: PushPayload::Full(snapshot.map(|s| *s)),
+                        modified_at,
                         new_root,
                     },
                     &mut session_mutated,
@@ -1045,6 +1043,7 @@ fn serve(server: &Server, stream: TcpStream) -> Result<()> {
                 expected,
                 patch,
                 target_digest,
+                modified_at,
                 new_root,
             } => handle_push(
                 server,
@@ -1058,6 +1057,7 @@ fn serve(server: &Server, stream: TcpStream) -> Result<()> {
                         patch: *patch,
                         target_digest,
                     },
+                    modified_at,
                     new_root,
                 },
                 &mut session_mutated,
@@ -1127,6 +1127,7 @@ struct PushArgs {
     key: Key,
     expected: Option<String>,
     payload: PushPayload,
+    modified_at: Option<i64>,
     new_root: bool,
 }
 
@@ -1206,6 +1207,7 @@ fn handle_push(
         key: args.key.clone(),
         expected: args.expected,
         snapshot,
+        modified_at: args.modified_at,
         host: true,
         new_root: args.new_root,
     }) {
@@ -1294,14 +1296,6 @@ fn mobile_loop(
                             next_pending_update = Instant::now();
                             next = Instant::now();
                         }
-                        Command::Resolve { page, use_local } => {
-                            if let Some(hub) = &hub {
-                                store.choose(&hub.id, &page, use_local)?;
-                                store.invalidate_peer_state_hash(&hub.id)?;
-                                next_pending_update = Instant::now();
-                                next = Instant::now();
-                            }
-                        }
                         Command::Forget(_) => {
                             if let Some(old) = &hub {
                                 store.clear_peer_state(&old.id)?;
@@ -1336,17 +1330,16 @@ fn mobile_loop(
             let ids = hub.as_ref().map(|hub| [hub.id.as_str()]);
             let peers: &[&str] = ids.as_ref().map_or(&[], |ids| &ids[..]);
             if let Ok((data_version, write_seq)) = store.change_stamp() {
-                let changed_stamp = last_pending_stamp.as_ref().is_none_or(
-                    |(old_dv, old_ws, old_peers)| {
-                        *old_dv != data_version
-                            || *old_ws != write_seq
-                            || old_peers.len() != peers.len()
-                            || old_peers.iter().zip(peers).any(|(a, b)| a != b)
-                    },
-                );
-                if changed_stamp
-                    && update_pending(&runtime, &store, true, peers).is_ok()
-                {
+                let changed_stamp =
+                    last_pending_stamp
+                        .as_ref()
+                        .is_none_or(|(old_dv, old_ws, old_peers)| {
+                            *old_dv != data_version
+                                || *old_ws != write_seq
+                                || old_peers.len() != peers.len()
+                                || old_peers.iter().zip(peers).any(|(a, b)| a != b)
+                        });
+                if changed_stamp && update_pending(&runtime, &store, true, peers).is_ok() {
                     last_pending_stamp = Some((
                         data_version,
                         write_seq,
@@ -1366,12 +1359,9 @@ fn mobile_loop(
                     if hub.address != original {
                         device.set_hub(hub)?;
                     }
-                    let conflicts = set_conflicts(&runtime, &store, &hub.id)?;
                     runtime.message(
                         if let Some(issue) = issue {
                             issue
-                        } else if conflicts > 0 {
-                            format!("{conflicts} pages have changes on both devices.")
                         } else if changed > 0 {
                             format!("Synced {changed} pages.")
                         } else {
@@ -1404,7 +1394,6 @@ fn update_mobile_status(runtime: &Runtime, store: &SyncStore, hub: Option<&Hub>)
         status.peers = hub
             .map(|hub| vec![(hub.id.as_str().into(), "Computer".into())])
             .unwrap_or_default();
-        status.conflicts.clear();
         status.shared.clear();
         status.known = known;
         status.connected = false;
@@ -1415,21 +1404,7 @@ fn update_mobile_status(runtime: &Runtime, store: &SyncStore, hub: Option<&Hub>)
         }
         .into();
     });
-    if let Some(hub) = hub {
-        set_conflicts(runtime, store, &hub.id)?;
-    }
     Ok(())
-}
-
-fn set_conflicts(runtime: &Runtime, store: &SyncStore, hub: &Key) -> Result<usize> {
-    let conflicts = store
-        .conflicts(hub)?
-        .into_iter()
-        .map(|(key, title)| (key.as_str().to_owned(), title))
-        .collect::<Vec<_>>();
-    let count = conflicts.len();
-    runtime.status(|status| status.conflicts = conflicts);
-    Ok(count)
 }
 
 fn connect_to(
@@ -1536,6 +1511,13 @@ fn flush_pulls(
     Ok(())
 }
 
+fn prefer_local(local_modified_at: Option<i64>, remote_modified_at: Option<i64>) -> bool {
+    matches!(
+        (local_modified_at, remote_modified_at),
+        (Some(local), Some(remote)) if local > remote
+    )
+}
+
 fn sync_session(
     runtime: &Runtime,
     store: &mut SyncStore,
@@ -1603,25 +1585,8 @@ fn sync_session(
         let (base_local, base_remote) = store.baseline(hub, &remote.key)?.unwrap_or_default();
         let use_local = match (local != base_local, remote.digest != base_remote) {
             (true, true) => {
-                let title = if remote.digest.is_none() {
-                    store
-                        .snapshot(&remote.key)?
-                        .map_or_else(|| remote.title.clone(), |page| page.title().to_owned())
-                } else {
-                    remote.title.clone()
-                };
-                let Some(choice) = store.conflict(
-                    hub,
-                    &remote.key,
-                    &title,
-                    local.as_deref(),
-                    remote.digest.as_deref(),
-                )?
-                else {
-                    totals.clean = false;
-                    continue;
-                };
-                choice
+                let local_modified = store.local_modified_at(&remote.key)?;
+                prefer_local(local_modified, remote.modified_at)
             }
             (true, false) => true,
             (false, true) => false,
@@ -1634,12 +1599,14 @@ fn sync_session(
                 totals.clean = false;
                 continue;
             }
+            let modified_at = store.local_modified_at(&remote.key)?;
             match push_smart(
                 &mut channel,
                 store,
                 &remote.key,
                 remote.digest.clone(),
                 snapshot,
+                modified_at,
                 false,
             )? {
                 Transfer::Applied(digest) => {
@@ -1655,7 +1622,7 @@ fn sync_session(
         } else {
             match download_pull(&mut channel, store, remote, local.clone())? {
                 PullDownload::Ready(update) => {
-                    pending_pulls.push((remote.clone(), update));
+                    pending_pulls.push((remote.clone(), *update));
                     if pending_pulls.len() >= PULL_BATCH_LIMIT {
                         flush_pulls(store, runtime, hub, &mut pending_pulls, &mut totals)?;
                     }
@@ -1679,10 +1646,6 @@ fn sync_session(
         if handled_keys.contains(&key) {
             continue;
         }
-        if store.conflict_choice(hub, &key)? == Some(false) {
-            totals.clean = false;
-            continue;
-        }
         let local = store.local_version(&key)?;
         let (base_local, base_remote) = store.baseline(hub, &key)?.unwrap_or_default();
         if local == base_local {
@@ -1694,7 +1657,16 @@ fn sync_session(
             totals.clean = false;
             continue;
         }
-        match push_smart(&mut channel, store, &key, base_remote, snapshot, false)? {
+        let modified_at = store.local_modified_at(&key)?;
+        match push_smart(
+            &mut channel,
+            store,
+            &key,
+            base_remote,
+            snapshot,
+            modified_at,
+            false,
+        )? {
             Transfer::Applied(digest) => {
                 store.remember(hub, &key, local.as_deref(), digest.as_deref())?;
                 totals.changed += 1;
@@ -1716,12 +1688,14 @@ fn sync_session(
     for key in keys {
         if let Some(snapshot) = store.snapshot(&key)? {
             let digest = snapshot.digest()?;
+            let modified_at = store.local_modified_at(&key)?;
             candidates.push(Version {
                 key: key.clone(),
                 parent: snapshot.parent(),
                 digest: Some(digest.clone()),
                 title: snapshot.title().to_owned(),
                 revision: None,
+                modified_at,
             });
             candidate_snapshots.insert(key, (snapshot, digest));
         }
@@ -1736,6 +1710,7 @@ fn sync_session(
             &candidate.key,
             None,
             Some(snapshot),
+            candidate.modified_at,
             manual_roots.contains(&candidate.key),
         )? {
             Transfer::Applied(digest) => {
@@ -1836,6 +1811,7 @@ fn push_smart(
     key: &Key,
     expected: Option<String>,
     snapshot: Option<Snapshot>,
+    modified_at: Option<i64>,
     new_root: bool,
 ) -> Result<Transfer> {
     if let Some(snap) = &snapshot
@@ -1858,6 +1834,7 @@ fn push_smart(
                 expected: expected.clone(),
                 patch: Box::new(patch),
                 target_digest,
+                modified_at,
                 new_root,
             })?;
             match receive_push_response(channel, store, &allowed_assets)? {
@@ -1865,7 +1842,15 @@ fn push_smart(
                     stale: true,
                     digest,
                 } if digest == expected => {
-                    return push(channel, store, key, expected, snapshot, new_root);
+                    return push(
+                        channel,
+                        store,
+                        key,
+                        expected,
+                        snapshot,
+                        modified_at,
+                        new_root,
+                    );
                 }
                 Response::Pushed { stale: true, .. } => return Ok(Transfer::Stale),
                 Response::Pushed { digest, .. } => return Ok(Transfer::Applied(digest)),
@@ -1874,7 +1859,15 @@ fn push_smart(
             }
         }
     }
-    push(channel, store, key, expected, snapshot, new_root)
+    push(
+        channel,
+        store,
+        key,
+        expected,
+        snapshot,
+        modified_at,
+        new_root,
+    )
 }
 
 fn receive_push_response(
@@ -1905,6 +1898,7 @@ fn push(
     key: &Key,
     expected: Option<String>,
     snapshot: Option<Snapshot>,
+    modified_at: Option<i64>,
     new_root: bool,
 ) -> Result<Transfer> {
     let allowed_assets = snapshot
@@ -1914,6 +1908,7 @@ fn push(
         key: key.clone(),
         expected,
         snapshot: snapshot.map(Box::new),
+        modified_at,
         new_root,
     })?;
     let response = receive_push_response(channel, store, &allowed_assets)?;
@@ -1926,7 +1921,7 @@ fn push(
 }
 
 enum PullDownload {
-    Ready(Update),
+    Ready(Box<Update>),
     Stale,
     Rejected(String),
 }
@@ -1982,13 +1977,14 @@ fn download_pull(
         }
     }
     store.record_assets(&received)?;
-    Ok(PullDownload::Ready(Update {
+    Ok(PullDownload::Ready(Box::new(Update {
         key: remote.key.clone(),
         expected: local,
         snapshot,
+        modified_at: remote.modified_at,
         host: false,
         new_root: false,
-    }))
+    })))
 }
 
 fn send_asset(channel: &mut Channel, path: &Path) -> Result<()> {
@@ -2352,23 +2348,45 @@ mod tests {
         assert_eq!(synchronize(&mut phone_store), (0, None));
 
         rename(&mut phone, phone_child, "Phone version");
+        thread::sleep(Duration::from_millis(25));
         rename(&mut computer, child, "Computer version");
-        assert_eq!(synchronize(&mut phone_store), (0, None));
-        assert_eq!(phone.page(phone_child).unwrap().title, "Phone version");
+        assert_eq!(synchronize(&mut phone_store), (2, None));
+        assert_eq!(phone.page(phone_child).unwrap().title, "Computer version");
         assert_eq!(computer.page(child).unwrap().title, "Computer version");
         assert!(
             host_view
                 .pending(false, &[credential.id.as_str()])
                 .unwrap()
-                .contains(&child)
+                .is_empty()
         );
-        let conflicts = phone_store.conflicts(&host_key).unwrap();
-        assert_eq!(conflicts.len(), 2);
-        for (key, _) in conflicts {
-            phone_store.choose(&host_key, &key, false).unwrap();
-        }
+        assert!(
+            phone_store
+                .pending(true, &[host_key.as_str()])
+                .unwrap()
+                .is_empty()
+        );
+
+        rename(&mut computer, child, "Computer older version");
+        thread::sleep(Duration::from_millis(25));
+        rename(&mut phone, phone_child, "Phone newer version");
         assert_eq!(synchronize(&mut phone_store), (2, None));
-        assert_eq!(phone.page(phone_child).unwrap().title, "Computer version");
+        assert_eq!(
+            phone.page(phone_child).unwrap().title,
+            "Phone newer version"
+        );
+        assert_eq!(computer.page(child).unwrap().title, "Phone newer version");
+        assert!(
+            host_view
+                .pending(false, &[credential.id.as_str()])
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            phone_store
+                .pending(true, &[host_key.as_str()])
+                .unwrap()
+                .is_empty()
+        );
 
         let new_child = phone.create_page(Some(phone_folder), "On phone").unwrap();
         assert_eq!(synchronize(&mut phone_store), (2, None));
@@ -2599,13 +2617,17 @@ mod tests {
         let _ = phone_folder;
 
         // Unmark standalone -> dropped from mobile scope; re-mark without editing -> re-included.
-        guard(&rig.server.store).mark(false, standalone, false).unwrap();
+        guard(&rig.server.store)
+            .mark(false, standalone, false)
+            .unwrap();
         assert_eq!(rig.sync(), (0, None));
         assert_eq!(
             rig.phone_store.mobile_scope(&rig.host_key).unwrap().len(),
             3
         );
-        guard(&rig.server.store).mark(false, standalone, true).unwrap();
+        guard(&rig.server.store)
+            .mark(false, standalone, true)
+            .unwrap();
         let (state_after_unmark, scope_after_unmark) =
             rig.phone_store.peer_state(&rig.host_key).unwrap().unwrap();
         let remark_delta = guard(&rig.server.store)
@@ -2630,9 +2652,7 @@ mod tests {
         rig.computer.trash_page(p2).unwrap();
         rig.computer.empty_trash().unwrap();
         assert!(rig.sync().0 > 0);
-        let seen_deleted: i64 = rig
-            .host_store
-            .connection_for_test_count_orphaned_seen();
+        let seen_deleted: i64 = rig.host_store.connection_for_test_count_orphaned_seen();
         assert_eq!(seen_deleted, 0);
     }
 
@@ -2643,9 +2663,7 @@ mod tests {
         let mut rig = TestSyncRig::new();
         let root = rig.computer.create_page(None, "Big Doc").unwrap();
         for i in 1..25 {
-            rig.computer
-                .insert_block(root, i, BlockKind::Text)
-                .unwrap();
+            rig.computer.insert_block(root, i, BlockKind::Text).unwrap();
         }
         let mut initial_blocks = rig.computer.blocks(root, 0, 30).unwrap();
         for (i, block) in initial_blocks.iter_mut().enumerate() {
@@ -2723,6 +2741,42 @@ mod tests {
         assert_eq!(
             rig.computer.blocks(root, 0, 50).unwrap()[15].content,
             "Edited line 15 on phone"
+        );
+        assert_eq!(rig.sync(), (0, None));
+    }
+
+    #[test]
+    fn concurrent_edit_and_delete_follow_last_write_wins() {
+        let mut rig = TestSyncRig::new();
+        let folder = rig.computer.create_page(None, "Folder").unwrap();
+        let doomed = rig.computer.create_page(Some(folder), "Doomed").unwrap();
+        let kept = rig.computer.create_page(Some(folder), "Kept").unwrap();
+        guard(&rig.server.store).mark(false, folder, true).unwrap();
+        assert_eq!(rig.sync(), (3, None));
+
+        // Phone edits first, computer permanently deletes second -> deletion wins.
+        let phone_doomed = page(&rig.phone, "Doomed");
+        rename(&mut rig.phone, phone_doomed, "Phone older edit");
+        thread::sleep(Duration::from_millis(25));
+        rig.computer.trash_page(doomed).unwrap();
+        rig.computer.empty_trash().unwrap();
+        assert!(rig.sync().0 > 0);
+        assert!(rig.phone.page(phone_doomed).is_err());
+        assert!(rig.computer.page(doomed).is_err());
+        assert_eq!(rig.sync(), (0, None));
+
+        // Computer permanently deletes first, phone edits second -> phone edit wins and restores.
+        let phone_kept = page(&rig.phone, "Kept");
+        rig.computer.trash_page(kept).unwrap();
+        rig.computer.empty_trash().unwrap();
+        thread::sleep(Duration::from_millis(25));
+        rename(&mut rig.phone, phone_kept, "Phone newer edit");
+        assert!(rig.sync().0 > 0);
+        let restored = page(&rig.computer, "Phone newer edit");
+        assert_eq!(rig.computer.page(restored).unwrap().parent_id, Some(folder));
+        assert_eq!(
+            rig.phone.page(phone_kept).unwrap().title,
+            "Phone newer edit"
         );
         assert_eq!(rig.sync(), (0, None));
     }

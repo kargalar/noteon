@@ -271,23 +271,6 @@ impl NoteonApp {
                 });
             }
         }
-        if !status.conflicts.is_empty() {
-            ui.separator();
-            ui.strong("Changes on both devices");
-            for (id, title) in &status.conflicts {
-                ui.push_id(id, |ui| {
-                    ui.label(title);
-                    ui.horizontal_wrapped(|ui| {
-                        if ui.button("Keep phone version").clicked() {
-                            sync.resolve(id, true);
-                        }
-                        if ui.button("Keep computer version").clicked() {
-                            sync.resolve(id, false);
-                        }
-                    });
-                });
-            }
-        }
         ui.separator();
         ui.strong(if role_mobile {
             "Share phone pages"

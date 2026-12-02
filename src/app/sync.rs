@@ -60,22 +60,37 @@ impl NoteonApp {
         }
     }
 
-    pub(super) fn refresh_synced_page(&mut self, changed: PageId, pages: Vec<Page>) {
-        let old_parent = self.sidebar.page(changed).and_then(|page| page.parent_id);
-        let new_parent = pages
-            .iter()
-            .find(|page| page.id == changed)
-            .and_then(|page| page.parent_id);
+    pub(super) fn refresh_synced_pages(&mut self, changed: Vec<PageId>, pages: Vec<Page>) {
+        let mut old_parents = Vec::with_capacity(changed.len());
+        for &id in &changed {
+            if let Some(parent) = self.sidebar.page(id).and_then(|page| page.parent_id) {
+                old_parents.push(parent);
+            }
+        }
+        let changed_set: HashSet<_> = changed.iter().copied().collect();
+        let mut new_parents = Vec::with_capacity(changed.len());
+        for page in &pages {
+            if changed_set.contains(&page.id)
+                && let Some(parent) = page.parent_id
+            {
+                new_parents.push(parent);
+            }
+        }
         self.sidebar.set_pages(pages);
-        self.editors.remove(&changed);
+        for &id in &changed {
+            self.editors.remove(&id);
+        }
         self.pending_documents
-            .retain(|_, (page, _)| *page != changed);
-        self.editor_lru.retain(|page| *page != changed);
-        for page in [Some(changed), old_parent, new_parent]
-            .into_iter()
-            .flatten()
+            .retain(|_, (page, _)| !changed_set.contains(page));
+        self.editor_lru.retain(|page| !changed_set.contains(page));
+        let mut affected_databases = HashSet::new();
+        for page in changed
+            .iter()
+            .copied()
+            .chain(old_parents)
+            .chain(new_parents)
         {
-            if self.databases.contains_key(&page) {
+            if self.databases.contains_key(&page) && affected_databases.insert(page) {
                 self.refresh_database(page);
             }
         }
@@ -89,14 +104,19 @@ impl NoteonApp {
         self.dock = self
             .dock
             .filter_map_tabs(|tab| valid.contains(&tab.page_id).then_some(*tab));
-        if self.page_dialog == Some(changed) {
+        if self
+            .page_dialog
+            .is_some_and(|dialog| changed_set.contains(&dialog))
+        {
             self.page_dialog = None;
         }
-        if self.selected == Some(changed) {
+        if let Some(selected) = self.selected
+            && changed_set.contains(&selected)
+        {
             self.selected = None;
             self.loading = false;
-            if valid.contains(&changed) {
-                self.open_page(changed, None, false);
+            if valid.contains(&selected) {
+                self.open_page(selected, None, false);
             }
         }
     }

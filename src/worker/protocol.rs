@@ -385,7 +385,7 @@ pub enum Event {
         histories: HashMap<PageId, Vec<crate::domain::model::PageHistorySummary>>,
     },
     SyncApplied {
-        changed: Option<PageId>,
+        changed: Vec<PageId>,
         pages: Option<Vec<Page>>,
     },
     WorkspaceRestored {

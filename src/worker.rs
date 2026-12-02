@@ -186,21 +186,26 @@ impl Worker {
                                     "Save pending changes before syncing.".into(),
                                 ))
                             } else {
-                                repository.apply_sync(
+                                repository.apply_sync_batch(
                                     path.parent().unwrap_or_else(|| std::path::Path::new(".")),
-                                    job.update,
+                                    job.updates,
                                 )
                             };
-                            let (changed, pages) = if let Ok(applied) = &mut result {
-                                if let Some(page) = applied.changed {
+                            let (changed, pages) = if let Ok(batch) = &mut result {
+                                let changed: Vec<_> = batch
+                                    .results
+                                    .iter()
+                                    .filter_map(|applied| applied.changed)
+                                    .collect();
+                                for &page in &changed {
                                     page_histories.remove(&page);
                                     global_history.prune_page(page);
                                 }
-                                (applied.changed, applied.pages.take())
+                                (changed, batch.pages.take())
                             } else {
-                                (None, None)
+                                (Vec::new(), None)
                             };
-                            let _ = job.reply.send(result);
+                            let _ = job.reply.send(result.map(|batch| batch.results));
                             publish(Event::SyncApplied { changed, pages });
                             continue;
                         }

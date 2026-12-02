@@ -69,3 +69,15 @@ CREATE TABLE IF NOT EXISTS sync_assets (
     modified_nanos INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_sync_assets_asset ON sync_assets(asset);
+CREATE TABLE IF NOT EXISTS sync_digests (
+    page INTEGER PRIMARY KEY REFERENCES pages(id) ON DELETE CASCADE,
+    generation TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    digest TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS sync_peer_state (
+    hub TEXT PRIMARY KEY,
+    state_hash TEXT NOT NULL,
+    scope_hash TEXT NOT NULL,
+    local_generation TEXT NOT NULL
+);

@@ -177,11 +177,18 @@ impl NoteonApp {
                             editor.history = history;
                         }
                     }
+                    if self.saves.is_idle()
+                        && let Some(sync) = &self.sync
+                    {
+                        sync.notify_local_change();
+                    }
                 }
                 Event::SyncApplied { changed, pages } => {
                     self.busy = false;
-                    if let (Some(page), Some(pages)) = (changed, pages) {
-                        self.refresh_synced_page(page, pages);
+                    if !changed.is_empty()
+                        && let Some(pages) = pages
+                    {
+                        self.refresh_synced_pages(changed, pages);
                     }
                 }
                 Event::WorkspaceRestored {
@@ -409,6 +416,9 @@ impl NoteonApp {
                         && self.sidebar.page(page).is_some_and(|page| page.is_database)
                     {
                         self.invalidate_database(page);
+                    }
+                    if let Some(sync) = &self.sync {
+                        sync.notify_local_change();
                     }
                 }
                 Event::Failed { operation, message } => {

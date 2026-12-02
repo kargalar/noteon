@@ -21,7 +21,7 @@ use crate::assistant::{
 };
 use crate::domain::model::PageId;
 use crate::error::Result;
-use crate::storage::sync_data::{Applied, Snapshot, SyncStore, Update, Version};
+use crate::storage::sync_data::{Applied, Snapshot, SnapshotPatch, SyncStore, Update, Version};
 
 use super::assets::{Asset, AssetRecord, MAX_ASSET_BYTES};
 use super::assistant::{self, AssistantRequest};
@@ -33,6 +33,9 @@ const SYNC_INTERVAL: Duration = Duration::from_secs(15);
 const OFFLINE_RETRY: Duration = Duration::from_secs(3);
 const PAIR_LIFETIME: Duration = Duration::from_secs(120);
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(900);
+const BLOCK_DIFF_THRESHOLD: usize = 16;
+const PULL_BATCH_LIMIT: usize = 32;
+const LOCAL_EDIT_SYNC_DELAY: Duration = Duration::from_millis(400);
 const PAIR_HEADER: &str = "noteon-pair-v1:";
 const DISCOVERY_HEADER: &str = "noteon-find-v1:";
 const DISCOVERY_REPLY: &str = "noteon-here-v1:";
@@ -73,6 +76,7 @@ enum Command {
     PairCode,
     Pair(String),
     Now,
+    LocalChange,
     Mark { page: PageId, enabled: bool },
     Resolve { page: Key, use_local: bool },
     Forget(Key),
@@ -81,8 +85,8 @@ enum Command {
 }
 
 pub struct ApplyJob {
-    pub(crate) update: Update,
-    pub(crate) reply: mpsc::SyncSender<Result<Applied>>,
+    pub(crate) updates: Vec<Update>,
+    pub(crate) reply: mpsc::SyncSender<Result<Vec<Applied>>>,
     pub(crate) expires: Instant,
 }
 
@@ -155,6 +159,9 @@ impl Controller {
     }
     pub fn sync_now(&self) {
         let _ = self.commands.send(Command::Now);
+    }
+    pub fn notify_local_change(&self) {
+        let _ = self.commands.send(Command::LocalChange);
     }
 
     pub fn mark(&self, page: PageId, enabled: bool) {
@@ -255,18 +262,38 @@ impl Runtime {
     }
 
     fn message(&self, message: impl Into<String>, connected: bool) {
-        self.status(|status| {
-            status.message = message.into();
+        let message = message.into();
+        {
+            let mut status = self
+                .status
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            if status.message == message && status.connected == connected {
+                return;
+            }
+            status.message = message;
             status.connected = connected;
-        });
+        }
+        #[cfg(target_os = "android")]
+        if !crate::platform::android::is_active() {
+            return;
+        }
+        self.context.request_repaint();
     }
 
     fn apply(&self, update: Update) -> Result<Applied> {
+        self.apply_batch(vec![update])?
+            .into_iter()
+            .next()
+            .ok_or_else(|| invalid("Missing sync apply result."))
+    }
+
+    fn apply_batch(&self, updates: Vec<Update>) -> Result<Vec<Applied>> {
         let (reply, receiver) = mpsc::sync_channel(1);
-        let timeout = Duration::from_secs(9);
+        let timeout = Duration::from_secs(15);
         self.jobs
             .send(ApplyJob {
-                update,
+                updates,
                 reply,
                 expires: Instant::now() + timeout,
             })
@@ -529,7 +556,16 @@ enum Request {
         name: String,
     },
     Manifest,
+    SyncDelta {
+        state_hash: Option<String>,
+        scope_hash: Option<String>,
+    },
     Pull(Key),
+    PullPatch {
+        key: Key,
+        known_blocks: Vec<(Key, u64)>,
+    },
+    BlockFingerprints(Key),
     GetAsset(Asset),
     Push {
         key: Key,
@@ -537,7 +573,15 @@ enum Request {
         snapshot: Option<Box<Snapshot>>,
         new_root: bool,
     },
+    PushPatch {
+        key: Key,
+        expected: Option<String>,
+        patch: Box<SnapshotPatch>,
+        target_digest: String,
+        new_root: bool,
+    },
     Done,
+    Finish,
     Confirm(Vec<Key>),
     Assistant(AssistantRequest),
 }
@@ -546,13 +590,22 @@ enum Request {
 enum Response {
     Paired,
     Manifest(Vec<Version>),
+    SyncDelta {
+        state_hash: String,
+        scope_hash: String,
+        versions: Vec<Version>,
+        scope_keys: Option<Vec<Key>>,
+    },
     Page(Option<Box<Snapshot>>),
+    PagePatch(Option<Box<SnapshotPatch>>),
+    BlockFingerprints(Vec<(Key, u64)>),
     Asset(u64),
     Need(Vec<Asset>),
     Pushed { digest: Option<String>, stale: bool },
     Error(String),
     AssistantReady,
     Confirmed,
+    Finished(Option<(String, String)>),
 }
 
 fn guard<T>(shared: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -601,6 +654,7 @@ fn host_loop(
     let mut sockets = None;
     let mut connected: Vec<thread::JoinHandle<()>> = Vec::new();
     let mut next_pending_update = Instant::now();
+    let mut last_pending_stamp: Option<(i64, u64, Vec<String>)> = None;
     let mut peers = guard(&server.device).peers()?;
     let permissions = guard(&server.device).assistant_peers()?;
     server.runtime.status(|status| {
@@ -640,6 +694,12 @@ fn host_loop(
                             guard(&server.device)
                                 .db
                                 .execute("DELETE FROM peers WHERE key=?1", [peer.as_str()])?;
+                            let remaining = guard(&server.device).peers()?;
+                            let remaining_ids: Vec<_> =
+                                remaining.iter().map(|(id, _)| id.as_str()).collect();
+                            let mut store = guard(&server.store);
+                            store.forget_peer(&peer)?;
+                            store.prune_tombstones(&remaining_ids)?;
                         }
                         Command::AllowAssistant { peer, enabled } => {
                             let device = guard(&server.device);
@@ -653,6 +713,10 @@ fn host_loop(
                             let mut store = guard(&server.store);
                             store.mark(false, page, enabled)?;
                             set_marks(&server.runtime, &store, false)?;
+                            next_pending_update = Instant::now();
+                        }
+                        Command::LocalChange => {
+                            next_pending_update = Instant::now();
                         }
                         Command::Now
                         | Command::Pair(_)
@@ -685,6 +749,7 @@ fn host_loop(
                 status.assistant_peers = permissions;
             });
             set_marks(&server.runtime, &guard(&server.store), false)?;
+            next_pending_update = Instant::now();
         }
         {
             let mut last_seen = guard(&server.last_seen);
@@ -706,7 +771,25 @@ fn host_loop(
             && let Ok(store) = server.store.try_lock()
         {
             let ids: Vec<_> = peers.iter().map(|(id, _)| id.as_str()).collect();
-            let _ = update_pending(&server.runtime, &store, false, &ids);
+            if let Ok((data_version, write_seq)) = store.change_stamp() {
+                let changed_stamp = last_pending_stamp.as_ref().is_none_or(
+                    |(old_dv, old_ws, old_peers)| {
+                        *old_dv != data_version
+                            || *old_ws != write_seq
+                            || old_peers.len() != ids.len()
+                            || old_peers.iter().zip(&ids).any(|(a, b)| a != b)
+                    },
+                );
+                if changed_stamp
+                    && update_pending(&server.runtime, &store, false, &ids).is_ok()
+                {
+                    last_pending_stamp = Some((
+                        data_version,
+                        write_seq,
+                        ids.iter().map(|id| (*id).to_owned()).collect(),
+                    ));
+                }
+            }
             next_pending_update = Instant::now() + Duration::from_secs(1);
         }
         let pairing = guard(&server.draft).is_some();
@@ -805,6 +888,7 @@ fn serve(server: &Server, stream: TcpStream) -> Result<()> {
     let mut authorized_assets = HashMap::<Asset, HashSet<Key>>::new();
     let mut offered = HashMap::new();
     let mut offered_generation = String::new();
+    let mut session_mutated = false;
     loop {
         let request = channel.receive()?;
         if guard(&server.device).secret(&peer)?.is_none() {
@@ -829,12 +913,34 @@ fn serve(server: &Server, stream: TcpStream) -> Result<()> {
                 channel.set_read_timeout(Some(Duration::from_secs(120)))?;
                 Response::Manifest(versions)
             }
+            Request::SyncDelta {
+                state_hash,
+                scope_hash,
+            } => {
+                let mut store = guard(&server.store);
+                let delta = store.sync_delta(&peer, state_hash.as_deref(), scope_hash.as_deref())?;
+                offered_generation = delta.generation;
+                offered = delta.offered;
+                channel.set_read_timeout(Some(Duration::from_secs(120)))?;
+                Response::SyncDelta {
+                    state_hash: delta.state_hash,
+                    scope_hash: delta.scope_hash,
+                    versions: delta.versions,
+                    scope_keys: delta.scope_keys,
+                }
+            }
             Request::Confirm(keys) => {
                 let receipts = keys.into_iter().filter_map(|key| {
                     let revision = offered.remove(&key)?;
                     Some((key, revision))
                 });
-                guard(&server.store).confirm(&peer, &offered_generation, receipts)?;
+                let peer_list = guard(&server.device).peers()?;
+                let peer_ids: Vec<_> = peer_list.iter().map(|(id, _)| id.as_str()).collect();
+                let mut store = guard(&server.store);
+                store.confirm(&peer, &offered_generation, receipts)?;
+                if store.prune_tombstones(&peer_ids)? > 0 {
+                    session_mutated = true;
+                }
                 Response::Confirmed
             }
             Request::Pull(key) => {
@@ -850,6 +956,40 @@ fn serve(server: &Server, stream: TcpStream) -> Result<()> {
                         }
                     }
                     Response::Page(snapshot.map(Box::new))
+                } else {
+                    Response::Error("This page is outside the sync scope.".into())
+                }
+            }
+            Request::PullPatch { key, known_blocks } => {
+                let store = guard(&server.store);
+                if store.allowed(&key)? {
+                    let snapshot = store.snapshot(&key)?;
+                    if let Some(snapshot) = &snapshot {
+                        for asset in snapshot.assets() {
+                            authorized_assets
+                                .entry(asset)
+                                .or_default()
+                                .insert(key.clone());
+                        }
+                    }
+                    let known: HashMap<_, _> = known_blocks.into_iter().collect();
+                    let patch = snapshot
+                        .map(|snapshot| snapshot.to_patch(&known))
+                        .transpose()?;
+                    Response::PagePatch(patch.map(Box::new))
+                } else {
+                    Response::Error("This page is outside the sync scope.".into())
+                }
+            }
+            Request::BlockFingerprints(key) => {
+                let store = guard(&server.store);
+                if store.allowed(&key)? {
+                    let fingerprints = store
+                        .snapshot(&key)?
+                        .map(|snapshot| snapshot.block_fingerprints())
+                        .transpose()?
+                        .unwrap_or_default();
+                    Response::BlockFingerprints(fingerprints)
                 } else {
                     Response::Error("This page is outside the sync scope.".into())
                 }
@@ -886,65 +1026,56 @@ fn serve(server: &Server, stream: TcpStream) -> Result<()> {
                 {
                     return Err(invalid("Sync page identifier mismatch."));
                 }
-                let (allowed, current) = {
-                    let mut store = guard(&server.store);
-                    (store.allowed(&key)?, store.local_version(&key)?)
-                };
-                if !allowed && (current.is_some() || snapshot.is_none()) {
-                    Response::Error("This page is outside the sync scope.".into())
-                } else if current != expected {
-                    Response::Pushed {
-                        digest: current,
-                        stale: true,
-                    }
-                } else {
-                    let mut needed = Vec::new();
-                    {
-                        let store = guard(&server.store);
-                        for asset in snapshot
-                            .as_ref()
-                            .into_iter()
-                            .flat_map(|snapshot| snapshot.assets())
-                        {
-                            if store.locate_asset(&asset)?.is_none() {
-                                needed.push(asset);
-                            }
-                        }
-                    }
-                    channel.send(&Response::Need(needed.clone()))?;
-                    let mut received = Vec::with_capacity(needed.len());
-                    for asset in needed {
-                        received.push(receive_asset(&mut channel, &directory, &asset)?);
-                    }
-                    if !received.is_empty() {
-                        guard(&server.store).record_assets(&received)?;
-                    }
-                    if guard(&server.device).secret(&peer)?.is_none() {
-                        return Err(invalid("The device was removed."));
-                    }
-                    match server.runtime.apply(Update {
+                handle_push(
+                    server,
+                    &mut channel,
+                    &directory,
+                    &peer,
+                    PushArgs {
                         key,
                         expected,
-                        snapshot: snapshot.map(|snapshot| *snapshot),
-                        host: true,
+                        payload: PushPayload::Full(snapshot.map(|s| *s)),
                         new_root,
-                    }) {
-                        Ok(result) => {
-                            if new_root {
-                                set_marks(&server.runtime, &guard(&server.store), false)?;
-                            }
-                            Response::Pushed {
-                                digest: result.digest,
-                                stale: result.stale,
-                            }
-                        }
-                        Err(error) => Response::Error(error.to_string()),
-                    }
-                }
+                    },
+                    &mut session_mutated,
+                )?
             }
+            Request::PushPatch {
+                key,
+                expected,
+                patch,
+                target_digest,
+                new_root,
+            } => handle_push(
+                server,
+                &mut channel,
+                &directory,
+                &peer,
+                PushArgs {
+                    key,
+                    expected,
+                    payload: PushPayload::Patch {
+                        patch: *patch,
+                        target_digest,
+                    },
+                    new_root,
+                },
+                &mut session_mutated,
+            )?,
             Request::Done => {
                 *guard(&server.last_seen) = Some(Instant::now());
                 server.runtime.message("Synced with a paired device.", true);
+                break;
+            }
+            Request::Finish => {
+                *guard(&server.last_seen) = Some(Instant::now());
+                server.runtime.message("Synced with a paired device.", true);
+                let hashes = if session_mutated {
+                    Some(guard(&server.store).scope_hashes()?)
+                } else {
+                    None
+                };
+                channel.send(&Response::Finished(hashes))?;
                 break;
             }
             Request::Assistant(request) => {
@@ -984,6 +1115,124 @@ fn set_marks(runtime: &Runtime, store: &SyncStore, mobile: bool) -> Result<()> {
     Ok(())
 }
 
+enum PushPayload {
+    Full(Option<Snapshot>),
+    Patch {
+        patch: SnapshotPatch,
+        target_digest: String,
+    },
+}
+
+struct PushArgs {
+    key: Key,
+    expected: Option<String>,
+    payload: PushPayload,
+    new_root: bool,
+}
+
+fn handle_push(
+    server: &Server,
+    channel: &mut Channel,
+    directory: &Path,
+    peer: &Key,
+    args: PushArgs,
+    session_mutated: &mut bool,
+) -> Result<Response> {
+    let is_delete = matches!(args.payload, PushPayload::Full(None));
+    let (allowed, current) = {
+        let mut store = guard(&server.store);
+        (store.allowed(&args.key)?, store.local_version(&args.key)?)
+    };
+    if !allowed && (current.is_some() || is_delete) {
+        return Ok(Response::Error(
+            "This page is outside the sync scope.".into(),
+        ));
+    }
+    if current != args.expected {
+        return Ok(Response::Pushed {
+            digest: current,
+            stale: true,
+        });
+    }
+    let snapshot = match args.payload {
+        PushPayload::Full(snapshot) => snapshot,
+        PushPayload::Patch {
+            patch,
+            target_digest,
+        } => {
+            let base = guard(&server.store).snapshot(&args.key)?;
+            let Some(base) = base else {
+                return Ok(Response::Pushed {
+                    digest: current,
+                    stale: true,
+                });
+            };
+            let Ok(reconstructed) = patch.into_snapshot(&base) else {
+                return Ok(Response::Pushed {
+                    digest: current,
+                    stale: true,
+                });
+            };
+            if reconstructed.digest()? != target_digest {
+                return Ok(Response::Pushed {
+                    digest: current,
+                    stale: true,
+                });
+            }
+            Some(reconstructed)
+        }
+    };
+    let mut needed = Vec::new();
+    {
+        let store = guard(&server.store);
+        for asset in snapshot.as_ref().into_iter().flat_map(Snapshot::assets) {
+            if store.locate_asset(&asset)?.is_none() {
+                needed.push(asset);
+            }
+        }
+    }
+    channel.send(&Response::Need(needed.clone()))?;
+    let mut received = Vec::with_capacity(needed.len());
+    for asset in needed {
+        received.push(receive_asset(channel, directory, &asset)?);
+    }
+    if !received.is_empty() {
+        guard(&server.store).record_assets(&received)?;
+    }
+    if guard(&server.device).secret(peer)?.is_none() {
+        return Err(invalid("The device was removed."));
+    }
+    match server.runtime.apply(Update {
+        key: args.key.clone(),
+        expected: args.expected,
+        snapshot,
+        host: true,
+        new_root: args.new_root,
+    }) {
+        Ok(result) => {
+            if let Some(error) = result.error {
+                return Ok(Response::Error(error));
+            }
+            if !result.stale {
+                guard(&server.store).confirm_if_digest(
+                    peer,
+                    &args.key,
+                    result.digest.as_deref(),
+                )?;
+                *session_mutated = true;
+                if args.new_root {
+                    set_marks(&server.runtime, &guard(&server.store), false)?;
+                }
+            }
+            Ok(Response::Pushed {
+                digest: result.digest,
+                stale: result.stale,
+            })
+        }
+        Err(error) => Ok(Response::Error(error.to_string())),
+    }
+}
+
 fn update_pending(
     runtime: &Runtime,
     store: &SyncStore,
@@ -1006,6 +1255,8 @@ fn mobile_loop(
     let mut hub = device.hub()?;
     let mut next = Instant::now();
     let mut next_pending_update = Instant::now();
+    let mut last_pending_stamp: Option<(i64, u64, Vec<String>)> = None;
+    let mut online = false;
     #[cfg(target_os = "android")]
     let mut was_active = false;
     set_marks(&runtime, &store, true)?;
@@ -1022,25 +1273,44 @@ fn mobile_loop(
                             let paired = pair(PairCode::decode(&code)?)?;
                             device.set_hub(&paired)?;
                             hub = Some(paired);
+                            online = false;
                             update_mobile_status(&runtime, &store, hub.as_ref())?;
                             next = Instant::now();
+                            next_pending_update = Instant::now();
                         }
                         Command::Now => next = Instant::now(),
+                        Command::LocalChange => {
+                            next_pending_update = Instant::now();
+                            if online
+                                && let Some(hub) = &hub
+                                && store.has_local_sync_work(&hub.id)?
+                            {
+                                next = next.min(Instant::now() + LOCAL_EDIT_SYNC_DELAY);
+                            }
+                        }
                         Command::Mark { page, enabled } => {
                             store.mark(true, page, enabled)?;
                             set_marks(&runtime, &store, true)?;
+                            next_pending_update = Instant::now();
                             next = Instant::now();
                         }
                         Command::Resolve { page, use_local } => {
                             if let Some(hub) = &hub {
                                 store.choose(&hub.id, &page, use_local)?;
+                                store.invalidate_peer_state_hash(&hub.id)?;
+                                next_pending_update = Instant::now();
                                 next = Instant::now();
                             }
                         }
                         Command::Forget(_) => {
+                            if let Some(old) = &hub {
+                                store.clear_peer_state(&old.id)?;
+                            }
                             device.db.execute("DELETE FROM hub WHERE singleton=1", [])?;
                             hub = None;
+                            online = false;
                             update_mobile_status(&runtime, &store, None)?;
+                            next_pending_update = Instant::now();
                         }
                         Command::PairCode | Command::AllowAssistant { .. } | Command::Shutdown => {}
                     }
@@ -1064,12 +1334,26 @@ fn mobile_loop(
         }
         if Instant::now() >= next_pending_update {
             let ids = hub.as_ref().map(|hub| [hub.id.as_str()]);
-            let _ = update_pending(
-                &runtime,
-                &store,
-                true,
-                ids.as_ref().map_or(&[], |ids| &ids[..]),
-            );
+            let peers: &[&str] = ids.as_ref().map_or(&[], |ids| &ids[..]);
+            if let Ok((data_version, write_seq)) = store.change_stamp() {
+                let changed_stamp = last_pending_stamp.as_ref().is_none_or(
+                    |(old_dv, old_ws, old_peers)| {
+                        *old_dv != data_version
+                            || *old_ws != write_seq
+                            || old_peers.len() != peers.len()
+                            || old_peers.iter().zip(peers).any(|(a, b)| a != b)
+                    },
+                );
+                if changed_stamp
+                    && update_pending(&runtime, &store, true, peers).is_ok()
+                {
+                    last_pending_stamp = Some((
+                        data_version,
+                        write_seq,
+                        peers.iter().map(|id| (*id).to_owned()).collect(),
+                    ));
+                }
+            }
             next_pending_update = Instant::now() + Duration::from_secs(1);
         }
         if let Some(hub) = &mut hub
@@ -1078,6 +1362,7 @@ fn mobile_loop(
             let original = hub.address;
             match sync_with_hub(&runtime, &mut store, hub) {
                 Ok((changed, issue)) => {
+                    online = true;
                     if hub.address != original {
                         device.set_hub(hub)?;
                     }
@@ -1097,6 +1382,7 @@ fn mobile_loop(
                     next = Instant::now() + SYNC_INTERVAL;
                 }
                 Err(error) => {
+                    online = false;
                     if hub.address != original {
                         device.set_hub(hub)?;
                     }
@@ -1208,32 +1494,99 @@ fn sync_with_hub(
     sync_session(runtime, store, &hub.id, channel)
 }
 
+struct SessionTotals {
+    changed: usize,
+    issue: Option<String>,
+    clean: bool,
+    confirmed: Vec<Key>,
+}
+
+fn flush_pulls(
+    store: &mut SyncStore,
+    runtime: &Runtime,
+    hub: &Key,
+    pending: &mut Vec<(Version, Update)>,
+    totals: &mut SessionTotals,
+) -> Result<()> {
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let batch = std::mem::take(pending);
+    let (remotes, updates): (Vec<_>, Vec<_>) = batch.into_iter().unzip();
+    let results = runtime.apply_batch(updates)?;
+    for (remote, applied) in remotes.into_iter().zip(results) {
+        if let Some(error) = applied.error {
+            totals.issue = Some(error);
+            totals.clean = false;
+        } else if applied.stale {
+            totals.clean = false;
+        } else {
+            store.remember(
+                hub,
+                &remote.key,
+                applied.digest.as_deref(),
+                remote.digest.as_deref(),
+            )?;
+            if remote.revision.is_some() {
+                totals.confirmed.push(remote.key);
+            }
+            totals.changed += 1;
+        }
+    }
+    Ok(())
+}
+
 fn sync_session(
     runtime: &Runtime,
     store: &mut SyncStore,
     hub: &Key,
     mut channel: Channel,
 ) -> Result<(usize, Option<String>)> {
-    channel.send(&Request::Manifest)?;
+    let saved = store.peer_state(hub)?;
+    let (saved_state_hash, saved_scope_hash) = match saved {
+        Some((state_hash, scope_hash)) => (Some(state_hash), Some(scope_hash)),
+        None => (None, None),
+    };
+    channel.send(&Request::SyncDelta {
+        state_hash: saved_state_hash,
+        scope_hash: saved_scope_hash,
+    })?;
     channel.set_read_timeout(Some(Duration::from_secs(120)))?;
     let manifest = channel.receive()?;
     channel.reset_read_timeout()?;
-    let Response::Manifest(versions) = manifest else {
+    let Response::SyncDelta {
+        state_hash,
+        scope_hash,
+        versions,
+        scope_keys,
+    } = manifest
+    else {
         return Err(invalid("Unexpected sync manifest."));
     };
+    let mut scope_updated = scope_keys.is_some();
+    let mut all_scope_keys = match scope_keys {
+        Some(keys) => keys,
+        None => store.mobile_scope(hub)?,
+    };
     let versions = order_versions(versions);
-    let mut changed = 0;
-    let mut issue = None;
-    let mut confirmed = Vec::new();
+    let mut totals = SessionTotals {
+        changed: 0,
+        issue: None,
+        clean: true,
+        confirmed: Vec::new(),
+    };
+    let mut handled_keys = HashSet::with_capacity(versions.len());
+    let mut pending_pulls = Vec::new();
     for remote in &versions {
         #[cfg(target_os = "android")]
         if !crate::platform::android::is_active() {
             return Err(invalid("Sync paused."));
         }
+        handled_keys.insert(remote.key.clone());
         let local = store.local_version(&remote.key)?;
         if local == remote.digest {
             if remote.revision.is_some() {
-                confirmed.push(remote.key.clone());
+                totals.confirmed.push(remote.key.clone());
             }
             if store
                 .baseline(hub, &remote.key)?
@@ -1265,6 +1618,7 @@ fn sync_session(
                     remote.digest.as_deref(),
                 )?
                 else {
+                    totals.clean = false;
                     continue;
                 };
                 choice
@@ -1273,66 +1627,109 @@ fn sync_session(
             (false, true) => false,
             (false, false) => continue,
         };
-        let resolution = if use_local {
+        if use_local {
+            flush_pulls(store, runtime, hub, &mut pending_pulls, &mut totals)?;
             let snapshot = store.snapshot(&remote.key)?;
             if snapshot.as_ref().map(Snapshot::digest).transpose()? != local {
+                totals.clean = false;
                 continue;
             }
-            push(
+            match push_smart(
                 &mut channel,
                 store,
                 &remote.key,
                 remote.digest.clone(),
                 snapshot,
                 false,
-            )?
-        } else {
-            pull(&mut channel, store, runtime, remote, local.clone())?
-        };
-        match resolution {
-            Transfer::Applied(digest) => {
-                let (local, remote_digest) = if use_local {
-                    (local.as_deref(), digest.as_deref())
-                } else {
-                    (digest.as_deref(), remote.digest.as_deref())
-                };
-                store.remember(hub, &remote.key, local, remote_digest)?;
-                if !use_local && remote.revision.is_some() {
-                    confirmed.push(remote.key.clone());
+            )? {
+                Transfer::Applied(digest) => {
+                    store.remember(hub, &remote.key, local.as_deref(), digest.as_deref())?;
+                    totals.changed += 1;
                 }
-                changed += 1;
+                Transfer::Stale => totals.clean = false,
+                Transfer::Rejected(message) => {
+                    totals.issue = Some(message);
+                    totals.clean = false;
+                }
             }
-            Transfer::Stale => {}
-            Transfer::Rejected(message) => issue = Some(message),
+        } else {
+            match download_pull(&mut channel, store, remote, local.clone())? {
+                PullDownload::Ready(update) => {
+                    pending_pulls.push((remote.clone(), update));
+                    if pending_pulls.len() >= PULL_BATCH_LIMIT {
+                        flush_pulls(store, runtime, hub, &mut pending_pulls, &mut totals)?;
+                    }
+                }
+                PullDownload::Stale => totals.clean = false,
+                PullDownload::Rejected(message) => {
+                    totals.issue = Some(message);
+                    totals.clean = false;
+                }
+            }
+        }
+    }
+    flush_pulls(store, runtime, hub, &mut pending_pulls, &mut totals)?;
+
+    let dirty_keys = store.dirty_synced_keys(hub, &all_scope_keys)?;
+    for key in dirty_keys {
+        #[cfg(target_os = "android")]
+        if !crate::platform::android::is_active() {
+            return Err(invalid("Sync paused."));
+        }
+        if handled_keys.contains(&key) {
+            continue;
+        }
+        if store.conflict_choice(hub, &key)? == Some(false) {
+            totals.clean = false;
+            continue;
+        }
+        let local = store.local_version(&key)?;
+        let (base_local, base_remote) = store.baseline(hub, &key)?.unwrap_or_default();
+        if local == base_local {
+            store.remember(hub, &key, local.as_deref(), base_remote.as_deref())?;
+            continue;
+        }
+        let snapshot = store.snapshot(&key)?;
+        if snapshot.as_ref().map(Snapshot::digest).transpose()? != local {
+            totals.clean = false;
+            continue;
+        }
+        match push_smart(&mut channel, store, &key, base_remote, snapshot, false)? {
+            Transfer::Applied(digest) => {
+                store.remember(hub, &key, local.as_deref(), digest.as_deref())?;
+                totals.changed += 1;
+            }
+            Transfer::Stale => totals.clean = false,
+            Transfer::Rejected(message) => {
+                totals.issue = Some(message);
+                totals.clean = false;
+            }
         }
     }
 
     let manual_roots = store.local_roots(hub)?.into_iter().collect::<HashSet<_>>();
-    let mut parents: Vec<_> = versions
-        .iter()
-        .filter(|version| version.digest.is_some())
-        .map(|version| version.key.clone())
-        .collect();
-    let mut candidates_parents = parents.clone();
+    let mut candidates_parents = all_scope_keys.clone();
     candidates_parents.extend(manual_roots.iter().cloned());
     let keys = store.children_to_share(&candidates_parents, hub)?;
-    let mut candidates = Vec::new();
+    let mut candidates = Vec::with_capacity(keys.len());
+    let mut candidate_snapshots = HashMap::with_capacity(keys.len());
     for key in keys {
         if let Some(snapshot) = store.snapshot(&key)? {
+            let digest = snapshot.digest()?;
             candidates.push(Version {
-                key,
+                key: key.clone(),
                 parent: snapshot.parent(),
-                digest: Some(snapshot.digest()?),
+                digest: Some(digest.clone()),
                 title: snapshot.title().to_owned(),
                 revision: None,
             });
+            candidate_snapshots.insert(key, (snapshot, digest));
         }
     }
     for candidate in order_versions(candidates) {
-        let Some(snapshot) = store.snapshot(&candidate.key)? else {
+        let Some((snapshot, local)) = candidate_snapshots.remove(&candidate.key) else {
             continue;
         };
-        let local = snapshot.digest()?;
         match push(
             &mut channel,
             store,
@@ -1346,30 +1743,56 @@ fn sync_session(
                 if manual_roots.contains(&candidate.key) {
                     store.clear_phone_mark(&candidate.key)?;
                 }
-                parents.push(candidate.key);
-                changed += 1;
+                all_scope_keys.push(candidate.key);
+                scope_updated = true;
+                totals.changed += 1;
             }
-            Transfer::Stale => {}
-            Transfer::Rejected(message) => issue = Some(message),
+            Transfer::Stale => totals.clean = false,
+            Transfer::Rejected(message) => {
+                totals.issue = Some(message);
+                totals.clean = false;
+            }
         }
     }
-    if !confirmed.is_empty() {
-        channel.send(&Request::Confirm(confirmed))?;
+    if !totals.confirmed.is_empty() {
+        channel.send(&Request::Confirm(totals.confirmed))?;
         if !matches!(channel.receive::<Response>()?, Response::Confirmed) {
             return Err(invalid("Could not verify sync confirmation."));
         }
     }
-    channel.send(&Request::Done)?;
-    store.remember_mobile_scope(hub, &parents)?;
-    let shared = store.local_pages(&parents)?.into_iter().collect();
-    let known = store.known_pages(hub)?.into_iter().collect();
-    let marks = store.marks(true)?.into_iter().collect();
-    runtime.status(|status| {
-        status.shared = shared;
-        status.known = known;
-        status.marks = marks;
-    });
-    Ok((changed, issue))
+    channel.send(&Request::Finish)?;
+    let updated_hashes = match channel.receive()? {
+        Response::Finished(hashes) => hashes,
+        _ => return Err(invalid("Unexpected sync completion response.")),
+    };
+    let (final_state_hash, final_scope_hash) = updated_hashes.unwrap_or((state_hash, scope_hash));
+    if scope_updated {
+        store.remember_mobile_scope(hub, &all_scope_keys)?;
+    }
+    if totals.clean {
+        store.save_peer_state(hub, &final_state_hash, &final_scope_hash)?;
+    } else {
+        store.save_peer_state(hub, "", &final_scope_hash)?;
+    }
+    if scope_updated || totals.changed > 0 || guard(&runtime.status).shared.is_empty() {
+        let shared: HashSet<_> = store.local_pages(&all_scope_keys)?.into_iter().collect();
+        let known: HashSet<_> = store.known_pages(hub)?.into_iter().collect();
+        let marks: HashSet<_> = store.marks(true)?.into_iter().collect();
+        let mut status = guard(&runtime.status);
+        if status.shared != shared || status.known != known || status.marks != marks {
+            status.shared = shared;
+            status.known = known;
+            status.marks = marks;
+            drop(status);
+            #[cfg(target_os = "android")]
+            if crate::platform::android::is_active() {
+                runtime.context.request_repaint();
+            }
+            #[cfg(not(target_os = "android"))]
+            runtime.context.request_repaint();
+        }
+    }
+    Ok((totals.changed, totals.issue))
 }
 
 fn order_versions(versions: Vec<Version>) -> Vec<Version> {
@@ -1407,6 +1830,75 @@ enum Transfer {
     Rejected(String),
 }
 
+fn push_smart(
+    channel: &mut Channel,
+    store: &SyncStore,
+    key: &Key,
+    expected: Option<String>,
+    snapshot: Option<Snapshot>,
+    new_root: bool,
+) -> Result<Transfer> {
+    if let Some(snap) = &snapshot
+        && expected.is_some()
+        && snap.block_count() >= BLOCK_DIFF_THRESHOLD
+    {
+        channel.send(&Request::BlockFingerprints(key.clone()))?;
+        let remote_fps = match channel.receive()? {
+            Response::BlockFingerprints(fps) => fps,
+            Response::Error(message) => return Ok(Transfer::Rejected(message)),
+            _ => return Err(invalid("Unexpected block fingerprint response.")),
+        };
+        if !remote_fps.is_empty() {
+            let known: HashMap<_, _> = remote_fps.into_iter().collect();
+            let target_digest = snap.digest()?;
+            let patch = snap.to_patch(&known)?;
+            let allowed_assets = snap.assets();
+            channel.send(&Request::PushPatch {
+                key: key.clone(),
+                expected: expected.clone(),
+                patch: Box::new(patch),
+                target_digest,
+                new_root,
+            })?;
+            match receive_push_response(channel, store, &allowed_assets)? {
+                Response::Pushed {
+                    stale: true,
+                    digest,
+                } if digest == expected => {
+                    return push(channel, store, key, expected, snapshot, new_root);
+                }
+                Response::Pushed { stale: true, .. } => return Ok(Transfer::Stale),
+                Response::Pushed { digest, .. } => return Ok(Transfer::Applied(digest)),
+                Response::Error(message) => return Ok(Transfer::Rejected(message)),
+                _ => return Err(invalid("Unexpected upload response.")),
+            }
+        }
+    }
+    push(channel, store, key, expected, snapshot, new_root)
+}
+
+fn receive_push_response(
+    channel: &mut Channel,
+    store: &SyncStore,
+    allowed_assets: &std::collections::BTreeSet<Asset>,
+) -> Result<Response> {
+    match channel.receive()? {
+        Response::Need(assets) => {
+            if !assets.iter().all(|asset| allowed_assets.contains(asset)) {
+                return Err(invalid("Unexpected attachment request."));
+            }
+            for asset in assets {
+                let path = store
+                    .locate_asset(&asset)?
+                    .ok_or_else(|| invalid("A synced attachment is missing."))?;
+                send_asset(channel, &path)?;
+            }
+            channel.receive()
+        }
+        other => Ok(other),
+    }
+}
+
 fn push(
     channel: &mut Channel,
     store: &SyncStore,
@@ -1424,21 +1916,7 @@ fn push(
         snapshot: snapshot.map(Box::new),
         new_root,
     })?;
-    let response = match channel.receive()? {
-        Response::Need(assets) => {
-            if !assets.iter().all(|asset| allowed_assets.contains(asset)) {
-                return Err(invalid("Unexpected attachment request."));
-            }
-            for asset in assets {
-                let path = store
-                    .locate_asset(&asset)?
-                    .ok_or_else(|| invalid("A synced attachment is missing."))?;
-                send_asset(channel, &path)?;
-            }
-            channel.receive()?
-        }
-        other => other,
-    };
+    let response = receive_push_response(channel, store, &allowed_assets)?;
     match response {
         Response::Pushed { stale: true, .. } => Ok(Transfer::Stale),
         Response::Pushed { digest, .. } => Ok(Transfer::Applied(digest)),
@@ -1447,21 +1925,54 @@ fn push(
     }
 }
 
-fn pull(
+enum PullDownload {
+    Ready(Update),
+    Stale,
+    Rejected(String),
+}
+
+fn download_pull(
     channel: &mut Channel,
     store: &SyncStore,
-    runtime: &Runtime,
     remote: &Version,
     local: Option<String>,
-) -> Result<Transfer> {
-    channel.send(&Request::Pull(remote.key.clone()))?;
-    let snapshot = match channel.receive()? {
-        Response::Page(snapshot) => snapshot.map(|page| *page),
-        Response::Error(message) => return Ok(Transfer::Rejected(message)),
-        _ => return Err(invalid("Unexpected download response.")),
-    };
-    if snapshot.as_ref().map(Snapshot::digest).transpose()? != remote.digest {
-        return Ok(Transfer::Stale);
+) -> Result<PullDownload> {
+    let mut snapshot = None;
+    let mut resolved = false;
+    if local.is_some()
+        && remote.digest.is_some()
+        && store.block_count_by_key(&remote.key)? >= BLOCK_DIFF_THRESHOLD
+        && let Some(base) = store.snapshot(&remote.key)?
+    {
+        let known_blocks = base.block_fingerprints()?;
+        channel.send(&Request::PullPatch {
+            key: remote.key.clone(),
+            known_blocks,
+        })?;
+        match channel.receive()? {
+            Response::PagePatch(patch_opt) => {
+                if let Some(patch) = patch_opt
+                    && let Ok(reconstructed) = patch.into_snapshot(&base)
+                    && reconstructed.digest().ok().as_ref() == remote.digest.as_ref()
+                {
+                    snapshot = Some(reconstructed);
+                    resolved = true;
+                }
+            }
+            Response::Error(message) => return Ok(PullDownload::Rejected(message)),
+            _ => return Err(invalid("Unexpected download response.")),
+        }
+    }
+    if !resolved {
+        channel.send(&Request::Pull(remote.key.clone()))?;
+        snapshot = match channel.receive()? {
+            Response::Page(snapshot) => snapshot.map(|page| *page),
+            Response::Error(message) => return Ok(PullDownload::Rejected(message)),
+            _ => return Err(invalid("Unexpected download response.")),
+        };
+        if snapshot.as_ref().map(Snapshot::digest).transpose()? != remote.digest {
+            return Ok(PullDownload::Stale);
+        }
     }
     let mut received = Vec::new();
     for asset in snapshot.as_ref().into_iter().flat_map(Snapshot::assets) {
@@ -1471,19 +1982,13 @@ fn pull(
         }
     }
     store.record_assets(&received)?;
-    Ok(
-        match runtime.apply(Update {
-            key: remote.key.clone(),
-            expected: local,
-            snapshot,
-            host: false,
-            new_root: false,
-        }) {
-            Ok(applied) if applied.stale => Transfer::Stale,
-            Ok(applied) => Transfer::Applied(applied.digest),
-            Err(error) => Transfer::Rejected(error.to_string()),
-        },
-    )
+    Ok(PullDownload::Ready(Update {
+        key: remote.key.clone(),
+        expected: local,
+        snapshot,
+        host: false,
+        new_root: false,
+    }))
 }
 
 fn send_asset(channel: &mut Channel, path: &Path) -> Result<()> {
@@ -1592,7 +2097,9 @@ mod tests {
         thread::spawn(move || {
             let mut repository = Repository::open(&path).unwrap();
             for job in queue {
-                let result = repository.apply_sync(path.parent().unwrap(), job.update);
+                let result = repository
+                    .apply_sync_batch(path.parent().unwrap(), job.updates)
+                    .map(|batch| batch.results);
                 let _ = job.reply.send(result);
             }
         });
@@ -1923,5 +2430,300 @@ mod tests {
 
         stop.send(()).unwrap();
         listener_thread.join().unwrap();
+    }
+
+    struct TestSyncRig {
+        _root: tempfile::TempDir,
+        computer: Repository,
+        phone: Repository,
+        host_store: SyncStore,
+        phone_store: SyncStore,
+        server: Arc<Server>,
+        phone_runtime: Runtime,
+        address: SocketAddr,
+        host_key: Key,
+        credential: Credential,
+        stop: mpsc::Sender<()>,
+        listener_thread: Option<thread::JoinHandle<()>>,
+    }
+
+    impl TestSyncRig {
+        fn new() -> Self {
+            let root = tempfile::tempdir().unwrap();
+            let host_dir = root.path().join("computer");
+            let mobile_dir = root.path().join("phone");
+            let host = host_dir.join("workspace.sqlite");
+            let mobile = mobile_dir.join("workspace.sqlite");
+            let computer = Repository::open(&host).unwrap();
+            let phone = Repository::open(&mobile).unwrap();
+            let host_store = SyncStore::open(&host).unwrap();
+            let device = Device::open(&host_dir).unwrap();
+            let host_key = device.id.clone();
+            let draft = Credential::new().unwrap();
+            let server = Arc::new(Server {
+                store: Mutex::new(host_store),
+                device: Mutex::new(device),
+                draft: Mutex::new(Some(Draft {
+                    credential: draft.clone(),
+                    until: Instant::now() + PAIR_LIFETIME,
+                })),
+                last_seen: Mutex::new(None),
+                runtime: runtime(host.clone()),
+                assistant: Mutex::new(()),
+            });
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let address = listener.local_addr().unwrap();
+            let (stop, terminated) = mpsc::channel();
+            listener.set_nonblocking(true).unwrap();
+            let server_clone = server.clone();
+            let listener_thread = thread::spawn(move || {
+                while terminated.try_recv().is_err() {
+                    match listener.accept() {
+                        Ok((stream, _)) => serve(&server_clone, stream).unwrap(),
+                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(3))
+                        }
+                        Err(error) => panic!("{error}"),
+                    }
+                }
+            });
+            let mut channel = Channel::connect(
+                TcpStream::connect(address).unwrap(),
+                &draft.id,
+                &draft.bytes().unwrap(),
+            )
+            .unwrap();
+            let credential = Credential::new().unwrap();
+            channel
+                .send(&Request::Pair {
+                    credential: credential.clone(),
+                    name: "Phone".into(),
+                })
+                .unwrap();
+            assert!(matches!(
+                channel.receive::<Response>().unwrap(),
+                Response::Paired
+            ));
+            Self {
+                _root: root,
+                computer,
+                phone,
+                host_store: SyncStore::open(&host).unwrap(),
+                phone_store: SyncStore::open(&mobile).unwrap(),
+                server,
+                phone_runtime: runtime(mobile),
+                address,
+                host_key,
+                credential,
+                stop,
+                listener_thread: Some(listener_thread),
+            }
+        }
+
+        fn connect(&self) -> Channel {
+            Channel::connect(
+                TcpStream::connect(self.address).unwrap(),
+                &self.credential.id,
+                &self.credential.bytes().unwrap(),
+            )
+            .unwrap()
+        }
+
+        fn sync(&mut self) -> (usize, Option<String>) {
+            let channel = self.connect();
+            sync_session(
+                &self.phone_runtime,
+                &mut self.phone_store,
+                &self.host_key,
+                channel,
+            )
+            .unwrap()
+        }
+    }
+
+    impl Drop for TestSyncRig {
+        fn drop(&mut self) {
+            let _ = self.stop.send(());
+            if let Some(thread) = self.listener_thread.take() {
+                let _ = thread.join();
+            }
+        }
+    }
+
+    #[test]
+    fn delta_sync_unmark_remark_and_tombstone_pruning() {
+        let mut rig = TestSyncRig::new();
+        let folder = rig.computer.create_page(None, "Folder").unwrap();
+        let p1 = rig.computer.create_page(Some(folder), "Page 1").unwrap();
+        let p2 = rig.computer.create_page(Some(folder), "Page 2").unwrap();
+        let standalone = rig.computer.create_page(None, "Standalone").unwrap();
+        {
+            let mut host = guard(&rig.server.store);
+            host.mark(false, folder, true).unwrap();
+            host.mark(false, standalone, true).unwrap();
+        }
+        assert_eq!(rig.sync(), (4, None));
+
+        // Idle sync returns an empty delta manifest with no scope update.
+        let (state_hash, scope_hash) = rig.phone_store.peer_state(&rig.host_key).unwrap().unwrap();
+        let idle_delta = guard(&rig.server.store)
+            .sync_delta(&rig.credential.id, Some(&state_hash), Some(&scope_hash))
+            .unwrap();
+        assert!(idle_delta.versions.is_empty());
+        assert!(idle_delta.scope_keys.is_none());
+
+        // Editing a standalone page on computer produces a 1-page delta.
+        rename(&mut rig.computer, standalone, "Standalone Edited");
+        let one_delta = guard(&rig.server.store)
+            .sync_delta(&rig.credential.id, Some(&state_hash), Some(&scope_hash))
+            .unwrap();
+        assert_eq!(one_delta.versions.len(), 1);
+        assert_eq!(rig.sync(), (1, None));
+        assert_eq!(rig.sync(), (0, None));
+        let _ = p1;
+
+        // Editing one page on phone pushes it and host immediately confirms receipt.
+        let phone_p2 = page(&rig.phone, "Page 2");
+        let phone_folder = page(&rig.phone, "Folder");
+        rename(&mut rig.phone, phone_p2, "Page 2 From Phone");
+        let pushed = rig.sync();
+        assert!(pushed.0 >= 1 && pushed.1.is_none());
+        assert_eq!(rig.computer.page(p2).unwrap().title, "Page 2 From Phone");
+        assert!(
+            rig.host_store
+                .pending(false, &[rig.credential.id.as_str()])
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(rig.sync(), (0, None));
+        let _ = phone_folder;
+
+        // Unmark standalone -> dropped from mobile scope; re-mark without editing -> re-included.
+        guard(&rig.server.store).mark(false, standalone, false).unwrap();
+        assert_eq!(rig.sync(), (0, None));
+        assert_eq!(
+            rig.phone_store.mobile_scope(&rig.host_key).unwrap().len(),
+            3
+        );
+        guard(&rig.server.store).mark(false, standalone, true).unwrap();
+        let (state_after_unmark, scope_after_unmark) =
+            rig.phone_store.peer_state(&rig.host_key).unwrap().unwrap();
+        let remark_delta = guard(&rig.server.store)
+            .sync_delta(
+                &rig.credential.id,
+                Some(&state_after_unmark),
+                Some(&scope_after_unmark),
+            )
+            .unwrap();
+        assert_eq!(remark_delta.versions.len(), 1);
+        // Phone still has the identical local copy, so re-marking confirms receipt and restores
+        // scope without re-transferring the snapshot; subsequent edits sync immediately.
+        assert_eq!(rig.sync(), (0, None));
+        assert_eq!(
+            rig.phone_store.mobile_scope(&rig.host_key).unwrap().len(),
+            4
+        );
+        rename(&mut rig.computer, standalone, "Standalone After Remark");
+        assert_eq!(rig.sync(), (1, None));
+
+        // Permanent delete on computer propagates and prunes sync_seen tombstone once confirmed.
+        rig.computer.trash_page(p2).unwrap();
+        rig.computer.empty_trash().unwrap();
+        assert!(rig.sync().0 > 0);
+        let seen_deleted: i64 = rig
+            .host_store
+            .connection_for_test_count_orphaned_seen();
+        assert_eq!(seen_deleted, 0);
+    }
+
+    #[test]
+    fn block_level_delta_patch_and_batched_multi_page_sync() {
+        use crate::domain::model::{BlockKind, SaveBatch};
+
+        let mut rig = TestSyncRig::new();
+        let root = rig.computer.create_page(None, "Big Doc").unwrap();
+        for i in 1..25 {
+            rig.computer
+                .insert_block(root, i, BlockKind::Text)
+                .unwrap();
+        }
+        let mut initial_blocks = rig.computer.blocks(root, 0, 30).unwrap();
+        for (i, block) in initial_blocks.iter_mut().enumerate() {
+            block.content = format!("Line {i}");
+        }
+        rig.computer
+            .save(&SaveBatch {
+                pages: Vec::new(),
+                blocks: initial_blocks,
+            })
+            .unwrap();
+        for i in 0..10 {
+            rig.computer
+                .create_page(Some(root), &format!("Child {i}"))
+                .unwrap();
+        }
+        guard(&rig.server.store).mark(false, root, true).unwrap();
+
+        // Batch pull of 11 pages in one session.
+        assert_eq!(rig.sync(), (11, None));
+        assert_eq!(rig.sync(), (0, None));
+        let phone_root = page(&rig.phone, "Big Doc");
+        assert_eq!(rig.phone.blocks(phone_root, 0, 50).unwrap().len(), 35);
+
+        // Modify 1 of 35 blocks on computer -> verify SnapshotPatch keeps 34 blocks and updates phone.
+        let mut comp_block = rig.computer.blocks(root, 0, 50).unwrap().remove(10);
+        comp_block.content = "Edited line 10 on computer".into();
+        rig.computer
+            .save(&SaveBatch {
+                pages: Vec::new(),
+                blocks: vec![comp_block],
+            })
+            .unwrap();
+        let root_key = rig.phone_store.mobile_scope(&rig.host_key).unwrap();
+        let phone_big_key = root_key
+            .into_iter()
+            .find(|k| {
+                rig.phone_store
+                    .snapshot(k)
+                    .unwrap()
+                    .is_some_and(|s| s.title() == "Big Doc")
+            })
+            .unwrap();
+        let phone_fps: HashMap<_, _> = rig
+            .phone_store
+            .snapshot(&phone_big_key)
+            .unwrap()
+            .unwrap()
+            .block_fingerprints()
+            .unwrap()
+            .into_iter()
+            .collect();
+        let host_snap = guard(&rig.server.store)
+            .snapshot(&phone_big_key)
+            .unwrap()
+            .unwrap();
+        let patch = host_snap.to_patch(&phone_fps).unwrap();
+        assert_eq!(patch.kept_and_full_counts(), (34, 1));
+        assert_eq!(rig.sync(), (1, None));
+        assert_eq!(
+            rig.phone.blocks(phone_root, 0, 50).unwrap()[10].content,
+            "Edited line 10 on computer"
+        );
+
+        // Modify 1 of 35 blocks on phone -> PushPatch updates computer cleanly.
+        let mut phone_block = rig.phone.blocks(phone_root, 0, 50).unwrap().remove(15);
+        phone_block.content = "Edited line 15 on phone".into();
+        rig.phone
+            .save(&SaveBatch {
+                pages: Vec::new(),
+                blocks: vec![phone_block],
+            })
+            .unwrap();
+        assert_eq!(rig.sync(), (1, None));
+        assert_eq!(
+            rig.computer.blocks(root, 0, 50).unwrap()[15].content,
+            "Edited line 15 on phone"
+        );
+        assert_eq!(rig.sync(), (0, None));
     }
 }

@@ -27,6 +27,9 @@ impl NoteonApp {
 
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     pub(super) fn handle_mobile_back(&mut self, context: &egui::Context) -> bool {
+        if crate::ui::editor::media::close_fullscreen() {
+            return true;
+        }
         if self.page_dialog.take().is_some() {
             self.pending_dialog = None;
             return true;

@@ -17,6 +17,9 @@
             </intent-filter>
         </activity>
         <activity android:name=".QrActivity" android:exported="false" android:screenOrientation="portrait" />
+        <activity android:name=".MediaViewerActivity" android:exported="false"
+            android:theme="@style/NoteonMediaTheme"
+            android:configChanges="keyboard|keyboardHidden|orientation|screenSize|screenLayout|density|uiMode" />
         <provider android:name=".AttachmentProvider" android:authorities="com.kargalar.noteon.attachments"
             android:exported="false" android:grantUriPermissions="true" />
     </application>

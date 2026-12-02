@@ -2,9 +2,10 @@
 // the Java activity alive until the native event loop returns.
 #![allow(unsafe_code)]
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, mpsc};
+use std::sync::{LazyLock, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use eframe::egui;
@@ -14,6 +15,20 @@ use jni::{JNIEnv, JavaVM};
 use winit::platform::android::activity::AndroidApp;
 
 use crate::error::{Error, Result};
+
+#[derive(Clone, Debug)]
+pub struct VideoPreviewInfo {
+    pub thumb_path: Option<PathBuf>,
+    pub duration_ms: Option<u64>,
+    pub size: Option<(u32, u32)>,
+}
+
+#[derive(Clone, Debug)]
+pub enum VideoPreviewState {
+    Loading,
+    Ready(VideoPreviewInfo),
+    Unavailable,
+}
 
 struct Bridge {
     vm: JavaVM,
@@ -27,6 +42,8 @@ static EVENTS: Mutex<Vec<egui::Event>> = Mutex::new(Vec::new());
 static SCAN: Mutex<Option<String>> = Mutex::new(None);
 static CLIPBOARD_MEDIA: Mutex<Vec<(u64, PathBuf, Instant)>> = Mutex::new(Vec::new());
 static PICKER: Mutex<Option<mpsc::SyncSender<Option<PathBuf>>>> = Mutex::new(None);
+static VIDEO_PREVIEWS: LazyLock<Mutex<HashMap<String, Option<VideoPreviewInfo>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static KEYBOARD: AtomicBool = AtomicBool::new(false);
 static KEYBOARD_HIDDEN: AtomicBool = AtomicBool::new(false);
@@ -135,15 +152,87 @@ pub fn scan_result() -> Option<String> {
     SCAN.lock().unwrap().take()
 }
 
+pub fn show_media_gallery(items: &[(PathBuf, bool)], start_index: usize) {
+    if items.is_empty() {
+        return;
+    }
+    let clamped_index = start_index.min(items.len() - 1) as jint;
+    call(|env, activity| {
+        let string_class = env.find_class("java/lang/String")?;
+        let empty = env.new_string("")?;
+        let paths = env.new_object_array(items.len() as jint, string_class, &empty)?;
+        let kinds = env.new_int_array(items.len() as jint)?;
+        let kind_values: Vec<jint> = items
+            .iter()
+            .map(|(_, is_video)| if *is_video { 1 } else { 0 })
+            .collect();
+        env.set_int_array_region(&kinds, 0, &kind_values)?;
+        for (index, (path, _)) in items.iter().enumerate() {
+            let value = env.new_string(path.to_string_lossy().as_ref())?;
+            env.set_object_array_element(&paths, index as jint, value)?;
+        }
+        let paths_obj: JObject<'_> = paths.into();
+        let kinds_obj: JObject<'_> = kinds.into();
+        env.call_method(
+            activity,
+            "openMediaViewer",
+            "([Ljava/lang/String;[II)V",
+            &[
+                JValue::Object(&paths_obj),
+                JValue::Object(&kinds_obj),
+                JValue::Int(clamped_index),
+            ],
+        )?;
+        Ok(())
+    });
+}
+
 pub fn show_video(path: &Path) {
-    activity_text("playVideo", &path.to_string_lossy());
+    show_media_gallery(&[(path.to_path_buf(), true)], 0);
 }
 
 pub fn open_file(path: &str) {
     activity_text("openFile", path);
 }
 
-fn activity_text(method: &str, text: &str) {
+pub fn share_file(path: &Path) {
+    activity_text("shareFile", &path.to_string_lossy());
+}
+
+pub fn request_video_preview(path: &Path) {
+    let key = path.to_string_lossy().into_owned();
+    let should_request = {
+        let mut previews = VIDEO_PREVIEWS.lock().unwrap();
+        if previews.contains_key(&key) {
+            false
+        } else {
+            previews.insert(key.clone(), None);
+            true
+        }
+    };
+    if should_request && !activity_text("extractVideoPreview", &key) {
+        VIDEO_PREVIEWS.lock().unwrap().insert(
+            key,
+            Some(VideoPreviewInfo {
+                thumb_path: None,
+                duration_ms: None,
+                size: None,
+            }),
+        );
+    }
+}
+
+pub fn video_preview(path: &Path) -> VideoPreviewState {
+    let key = path.to_string_lossy();
+    let previews = VIDEO_PREVIEWS.lock().unwrap();
+    match previews.get(key.as_ref()) {
+        Some(Some(info)) => VideoPreviewState::Ready(info.clone()),
+        Some(None) => VideoPreviewState::Loading,
+        None => VideoPreviewState::Unavailable,
+    }
+}
+
+fn activity_text(method: &str, text: &str) -> bool {
     call(|env, activity| {
         let value = env.new_string(text)?;
         env.call_method(
@@ -153,7 +242,8 @@ fn activity_text(method: &str, text: &str) {
             &[JValue::Object(&value)],
         )?;
         Ok(())
-    });
+    })
+    .is_some()
 }
 
 pub fn update_keyboard(context: &egui::Context, had_text_focus: bool) -> bool {
@@ -282,6 +372,12 @@ pub struct FileDialog {
     file_name: String,
 }
 
+impl Default for FileDialog {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl FileDialog {
     pub fn new() -> Self {
         Self {
@@ -391,6 +487,38 @@ extern "system" fn Java_com_kargalar_noteon_NoteonActivity_nativeInsets(
         KEYBOARD_HIDDEN.store(true, Ordering::Relaxed);
         KEYBOARD.store(false, Ordering::Relaxed);
     }
+    wake();
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_com_kargalar_noteon_NoteonActivity_nativeVideoPreview(
+    mut env: JNIEnv,
+    _: JObject,
+    source_path: JString,
+    thumb_path: JString,
+    duration_ms: jlong,
+    width: jint,
+    height: jint,
+) {
+    let Ok(source) = env.get_string(&source_path) else {
+        return;
+    };
+    let source_key: String = source.into();
+    let thumb = (!thumb_path.is_null())
+        .then(|| env.get_string(&thumb_path).ok().map(String::from))
+        .flatten()
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let duration = (duration_ms >= 0).then_some(duration_ms as u64);
+    let size = (width > 0 && height > 0).then_some((width as u32, height as u32));
+    VIDEO_PREVIEWS.lock().unwrap().insert(
+        source_key,
+        Some(VideoPreviewInfo {
+            thumb_path: thumb,
+            duration_ms: duration,
+            size,
+        }),
+    );
     wake();
 }
 

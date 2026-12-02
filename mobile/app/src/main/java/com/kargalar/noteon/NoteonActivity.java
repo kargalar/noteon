@@ -1,11 +1,13 @@
 package com.kargalar.noteon;
 
 import android.app.Activity;
-import android.app.Dialog;
 import android.app.NativeActivity;
 import android.content.ClipData;
 import android.content.ClipboardManager;
+import android.content.Context;
 import android.content.Intent;
+import android.graphics.Bitmap;
+import android.media.MediaMetadataRetriever;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -21,11 +23,7 @@ import android.view.inputmethod.InputContentInfo;
 import android.view.inputmethod.InputMethodManager;
 import android.webkit.MimeTypeMap;
 import android.widget.FrameLayout;
-import android.widget.Button;
-import android.widget.LinearLayout;
-import android.widget.MediaController;
 import android.widget.Toast;
-import android.widget.VideoView;
 import android.window.OnBackInvokedCallback;
 import android.window.OnBackInvokedDispatcher;
 
@@ -35,10 +33,17 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.util.HashMap;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.stream.Stream;
 
 public final class NoteonActivity extends NativeActivity {
@@ -49,6 +54,12 @@ public final class NoteonActivity extends NativeActivity {
     private static final int SCAN_QR = 22;
 
     private final Map<String, Uri> exportDocuments = new HashMap<>();
+    private final Set<String> pendingVideoPreviews = ConcurrentHashMap.newKeySet();
+    private final ExecutorService videoPreviewExecutor = Executors.newFixedThreadPool(2, runnable -> {
+        Thread thread = new Thread(runnable, "Noteon video preview");
+        thread.setDaemon(true);
+        return thread;
+    });
     private KeyboardView keyboard;
     private OnBackInvokedCallback backCallback;
     private boolean imeVisible;
@@ -64,6 +75,7 @@ public final class NoteonActivity extends NativeActivity {
     private native void nativeFile(String path);
     private native long nativeMediaTarget();
     private native void nativeMedia(long target, String path);
+    private native void nativeVideoPreview(String sourcePath, String thumbPath, long durationMs, int width, int height);
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
@@ -96,6 +108,7 @@ public final class NoteonActivity extends NativeActivity {
     }
 
     @Override protected void onDestroy() {
+        videoPreviewExecutor.shutdownNow();
         if (Build.VERSION.SDK_INT >= 33 && backCallback != null) {
             getOnBackInvokedDispatcher().unregisterOnBackInvokedCallback(backCallback);
         }
@@ -318,77 +331,231 @@ public final class NoteonActivity extends NativeActivity {
     }
 
     static String mime(String extension) {
-        String type = MimeTypeMap.getSingleton().getMimeTypeFromExtension(extension.toLowerCase(Locale.ROOT));
+        if (extension == null || extension.isEmpty()) return "application/octet-stream";
+        String lower = extension.toLowerCase(Locale.ROOT);
+        String type = MimeTypeMap.getSingleton().getMimeTypeFromExtension(lower);
         if (type != null) return type;
-        return switch (extension.toLowerCase(Locale.ROOT)) {
+        return switch (lower) {
             case "md", "markdown", "txt" -> "text/plain";
+            case "webp" -> "image/webp";
+            case "mkv" -> "video/x-matroska";
+            case "webm" -> "video/webm";
+            case "mov" -> "video/quicktime";
+            case "m4v" -> "video/x-m4v";
+            case "avi" -> "video/x-msvideo";
+            case "wmv" -> "video/x-ms-wmv";
             default -> "application/octet-stream";
         };
     }
 
-    public void playVideo(String path) {
+    public void extractVideoPreview(String path) {
+        if (path == null || path.isEmpty() || !pendingVideoPreviews.add(path)) return;
+        try {
+            videoPreviewExecutor.execute(() -> {
+                String thumbPath = "";
+                long durationMs = -1;
+                int width = 0;
+                int height = 0;
+                MediaMetadataRetriever retriever = null;
+                try {
+                    File source = new File(path);
+                    if (source.isFile()) {
+                        File cacheDir = new File(getCacheDir(), "video-thumbs");
+                        if (!cacheDir.exists()) cacheDir.mkdirs();
+                        String key = sha256Hex(source.getAbsolutePath() + ":" + source.length() + ":" + source.lastModified());
+                        File thumbFile = new File(cacheDir, key + ".jpg");
+
+                        retriever = new MediaMetadataRetriever();
+                        retriever.setDataSource(source.getAbsolutePath());
+
+                        durationMs = parseLongOrDefault(retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION), -1L);
+                        width = parseIntOrDefault(retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH), 0);
+                        height = parseIntOrDefault(retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT), 0);
+                        int rotation = parseIntOrDefault(retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION), 0);
+                        if ((rotation == 90 || rotation == 270) && width > 0 && height > 0) {
+                            int tmp = width;
+                            width = height;
+                            height = tmp;
+                        }
+
+                        if (!thumbFile.isFile()) {
+                            long timeUs = durationMs > 1500 ? Math.min(durationMs * 1000L / 4L, 2_000_000L) : 0L;
+                            Bitmap frame = null;
+                            if (Build.VERSION.SDK_INT >= 27) {
+                                frame = retriever.getScaledFrameAtTime(
+                                    timeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, 960, 960);
+                                if (frame == null && timeUs > 0) {
+                                    frame = retriever.getScaledFrameAtTime(
+                                        0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, 960, 960);
+                                }
+                            } else {
+                                Bitmap raw = retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC);
+                                if (raw == null && timeUs > 0) {
+                                    raw = retriever.getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC);
+                                }
+                                if (raw != null) {
+                                    frame = scaleDownBitmap(raw, 960);
+                                    if (frame != raw) raw.recycle();
+                                }
+                            }
+                            if (frame != null) {
+                                File tempFile = new File(cacheDir, key + ".tmp");
+                                try (FileOutputStream out = new FileOutputStream(tempFile)) {
+                                    if (frame.compress(Bitmap.CompressFormat.JPEG, 85, out)) {
+                                        if (tempFile.renameTo(thumbFile) || thumbFile.isFile()) {
+                                            thumbPath = thumbFile.getAbsolutePath();
+                                        }
+                                    }
+                                } finally {
+                                    if (tempFile.exists()) tempFile.delete();
+                                    frame.recycle();
+                                }
+                            }
+                        } else {
+                            thumbPath = thumbFile.getAbsolutePath();
+                        }
+                    }
+                } catch (RuntimeException | IOException ignored) {
+                    thumbPath = "";
+                } finally {
+                    if (retriever != null) {
+                        try {
+                            retriever.release();
+                        } catch (Exception ignored) {
+                        }
+                    }
+                    pendingVideoPreviews.remove(path);
+                }
+                nativeVideoPreview(path, thumbPath, durationMs, width, height);
+            });
+        } catch (RuntimeException rejected) {
+            pendingVideoPreviews.remove(path);
+            nativeVideoPreview(path, "", -1L, 0, 0);
+        }
+    }
+
+    private static Bitmap scaleDownBitmap(Bitmap bitmap, int maxDim) {
+        int w = bitmap.getWidth();
+        int h = bitmap.getHeight();
+        if (w <= maxDim && h <= maxDim) return bitmap;
+        float ratio = Math.min((float) maxDim / w, (float) maxDim / h);
+        return Bitmap.createScaledBitmap(bitmap, Math.max(1, Math.round(w * ratio)), Math.max(1, Math.round(h * ratio)), true);
+    }
+
+    private static long parseLongOrDefault(String value, long fallback) {
+        if (value == null) return fallback;
+        try {
+            return Long.parseLong(value.trim());
+        } catch (NumberFormatException ignored) {
+            return fallback;
+        }
+    }
+
+    private static int parseIntOrDefault(String value, int fallback) {
+        if (value == null) return fallback;
+        try {
+            return Integer.parseInt(value.trim());
+        } catch (NumberFormatException ignored) {
+            return fallback;
+        }
+    }
+
+    private static String sha256Hex(String input) {
+        try {
+            byte[] digest = MessageDigest.getInstance("SHA-256").digest(input.getBytes(StandardCharsets.UTF_8));
+            StringBuilder hex = new StringBuilder(digest.length * 2);
+            for (byte b : digest) {
+                hex.append(Character.forDigit((b >> 4) & 0xF, 16));
+                hex.append(Character.forDigit(b & 0xF, 16));
+            }
+            return hex.toString();
+        } catch (NoSuchAlgorithmException error) {
+            return Integer.toHexString(input.hashCode());
+        }
+    }
+
+    public void openMediaViewer(String[] paths, int[] kinds, int startIndex) {
+        if (paths == null || paths.length == 0) return;
         runOnUiThread(() -> {
-            Dialog dialog = new Dialog(this);
-            LinearLayout content = new LinearLayout(this);
-            content.setOrientation(LinearLayout.VERTICAL);
-            VideoView video = new VideoView(this);
-            content.addView(video, new LinearLayout.LayoutParams(-1, 0, 1.0f));
-            Button external = new Button(this);
-            external.setText("Open in another player");
-            external.setOnClickListener(view -> {
-                dialog.dismiss();
-                openFile(path);
-            });
-            content.addView(external, new LinearLayout.LayoutParams(-1, -2));
-            dialog.setContentView(content);
-            if (dialog.getWindow() != null) dialog.getWindow().setLayout(-1, -1);
-            MediaController controller = new MediaController(this);
-            controller.setAnchorView(video);
-            video.setMediaController(controller);
-            video.setOnErrorListener((player, what, extra) -> {
-                toast("This video can be opened with another player.");
-                return true;
-            });
-            dialog.setOnDismissListener(unused -> video.stopPlayback());
-            dialog.show();
-            video.setVideoPath(path);
-            video.start();
+            Intent intent = new Intent(this, MediaViewerActivity.class);
+            intent.putExtra(MediaViewerActivity.EXTRA_PATHS, paths);
+            intent.putExtra(MediaViewerActivity.EXTRA_KINDS, kinds);
+            intent.putExtra(MediaViewerActivity.EXTRA_INDEX, Math.max(0, Math.min(startIndex, paths.length - 1)));
+            startActivity(intent);
         });
+    }
+
+    public void playVideo(String path) {
+        openMediaViewer(new String[]{path}, new int[]{1}, 0);
     }
 
     public void openUrl(String text) {
         Uri uri = Uri.parse(text);
         if ("https".equals(uri.getScheme()) || "http".equals(uri.getScheme()) || "mailto".equals(uri.getScheme())) {
-            runOnUiThread(() -> openIntent(new Intent(Intent.ACTION_VIEW, uri)));
+            runOnUiThread(() -> openIntent(this, new Intent(Intent.ACTION_VIEW, uri)));
         }
     }
 
     public void openFile(String path) {
-        runOnUiThread(() -> {
-            File file = new File(path);
-            if (!file.isFile()) {
-                toast("This file is unavailable on this device.");
-                return;
-            }
-            String name = file.getName();
-            int dot = name.lastIndexOf('.');
-            Uri uri = AttachmentProvider.uri(file);
-            Intent intent = new Intent(Intent.ACTION_VIEW).setDataAndType(uri, mime(name.substring(dot + 1)));
-            intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
-            openIntent(intent);
-        });
+        runOnUiThread(() -> openFileExternal(this, path));
     }
 
-    private void openIntent(Intent intent) {
+    public void shareFile(String path) {
+        runOnUiThread(() -> shareFile(this, path));
+    }
+
+    static void openFileExternal(Context context, String path) {
+        File file = new File(path);
+        if (!file.isFile()) {
+            toast(context, "This file is unavailable on this device.");
+            return;
+        }
+        String name = file.getName();
+        int dot = name.lastIndexOf('.');
+        String ext = dot >= 0 ? name.substring(dot + 1) : "";
+        Uri uri = AttachmentProvider.uri(file);
+        Intent intent = new Intent(Intent.ACTION_VIEW).setDataAndType(uri, mime(ext));
+        intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        openIntent(context, intent);
+    }
+
+    static void shareFile(Context context, String path) {
+        File file = new File(path);
+        if (!file.isFile()) {
+            toast(context, "This file is unavailable on this device.");
+            return;
+        }
+        String name = file.getName();
+        int dot = name.lastIndexOf('.');
+        String ext = dot >= 0 ? name.substring(dot + 1) : "";
+        String mimeType = mime(ext);
+        Uri uri = AttachmentProvider.uri(file);
+        Intent send = new Intent(Intent.ACTION_SEND);
+        send.setType(mimeType);
+        send.putExtra(Intent.EXTRA_STREAM, uri);
+        send.setClipData(ClipData.newUri(context.getContentResolver(), name, uri));
+        send.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        openIntent(context, Intent.createChooser(send, name));
+    }
+
+    private static void openIntent(Context context, Intent intent) {
         try {
-            startActivity(intent);
+            if (!(context instanceof Activity)) {
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            }
+            context.startActivity(intent);
         } catch (RuntimeException error) {
-            toast("No installed app can open this item.");
+            toast(context, "No installed app can open this item.");
         }
     }
 
     private void toast(String message) {
-        runOnUiThread(() -> Toast.makeText(this, message, Toast.LENGTH_LONG).show());
+        toast(this, message);
+    }
+
+    private static void toast(Context context, String message) {
+        android.os.Handler handler = new android.os.Handler(context.getMainLooper());
+        handler.post(() -> Toast.makeText(context, message, Toast.LENGTH_LONG).show());
     }
 
     private final class KeyboardView extends View {

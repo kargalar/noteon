@@ -219,11 +219,13 @@ impl Editor {
         mobile: bool,
     ) {
         // Measure once per load/edit/resize, never walk all resident text each frame.
-        // Database geometry can change independently of the containing block.
+        // Database and media geometry can change independently as async loads finish.
         self.cache
             .needs_measure
             .extend(self.cache.blocks.iter().filter_map(|(position, block)| {
-                (block.kind == BlockKind::Database).then_some(*position)
+                (block.kind == BlockKind::Database
+                    || (mobile && matches!(block.kind, BlockKind::Image | BlockKind::Video)))
+                .then_some(*position)
             }));
         let header_offset = if mobile { self.last_header_height } else { 0.0 };
         let block_scroll = (self.scroll_offset - header_offset).max(0.0);
@@ -360,6 +362,21 @@ impl Editor {
                 .filter(|id| self.selected_blocks.contains(id))
                 .collect()
         };
+        let page_media: Vec<super::media::MediaGalleryItem> = self
+            .cache
+            .blocks
+            .values()
+            .filter_map(|block| {
+                if !matches!(block.kind, BlockKind::Image | BlockKind::Video) {
+                    return None;
+                }
+                let path = std::path::Path::new(&block.content);
+                path.is_file().then(|| super::media::MediaGalleryItem {
+                    path: path.to_path_buf(),
+                    is_video: block.kind == BlockKind::Video,
+                })
+            })
+            .collect();
         let mut visible_handles = Vec::new();
         let mut visible_blocks = Vec::new();
         for row_index in start..end {
@@ -500,6 +517,7 @@ impl Editor {
                             linked_page,
                             find_q,
                             find_active,
+                            &page_media,
                         ) {
                             self.cache.needs_measure.insert(position);
                         }
@@ -1615,8 +1633,9 @@ fn apply_mobile_vertical_swipe(
     embedded_db_rects: &[Rect],
 ) {
     let swipe_id = egui::Id::new(("mobile-editor-swipe", page_id, widget_scope));
-    let any_popup =
-        ui.ctx().memory(|m| m.any_popup_open()) || crate::ui::menus::pointer_in_menu(ui.ctx());
+    let any_popup = ui.ctx().memory(|m| m.any_popup_open())
+        || crate::ui::menus::pointer_in_menu(ui.ctx())
+        || super::media::is_fullscreen_open();
     if any_popup || crate::ui::database::is_mobile_row_drag_active(ui.ctx()) {
         ui.ctx()
             .data_mut(|d| d.remove::<MobileSwipeState>(swipe_id));
@@ -1767,6 +1786,9 @@ fn estimate_height(stub: &crate::domain::model::BlockStub, width: f32) -> f32 {
     }
     if stub.kind == BlockKind::Database {
         return block::DATABASE_BLOCK_HEIGHT;
+    }
+    if matches!(stub.kind, BlockKind::Image | BlockKind::Video) {
+        return block::MEDIA_BLOCK_HEIGHT;
     }
     if stub.kind == BlockKind::Divider {
         return 32.0;

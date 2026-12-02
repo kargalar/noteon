@@ -104,6 +104,16 @@ pub fn measured_height(ui: &Ui, block: &Block, width: f32) -> f32 {
         return DATABASE_BLOCK_HEIGHT;
     }
     if matches!(block.kind, BlockKind::Image | BlockKind::Video) {
+        if crate::ui::mobile::is_mobile(ui.ctx()) {
+            let body_w = (width - HANDLE_WIDTH - 12.0).max(80.0);
+            let target_w = (body_w * block.media_width.clamp(0.25, 1.0)).min(body_w);
+            return super::media::mobile_media_height(
+                ui.ctx().screen_rect().height(),
+                target_w,
+                block.kind,
+                std::path::Path::new(&block.content),
+            );
+        }
         return MEDIA_BLOCK_HEIGHT;
     }
     if block.kind == BlockKind::Divider {
@@ -148,6 +158,7 @@ pub fn show(
     linked_page: Option<&crate::domain::model::Page>,
     find_query: Option<&str>,
     find_active_match: Option<(usize, usize)>,
+    page_media: &[super::media::MediaGalleryItem],
 ) -> bool {
     let mut changed = show_menu(
         ui,
@@ -216,7 +227,7 @@ pub fn show(
         return changed;
     }
     if matches!(block.kind, BlockKind::Image | BlockKind::Video) {
-        changed |= show_media(ui, rect, block, palette, widget_scope, intents);
+        changed |= show_media(ui, rect, block, palette, widget_scope, intents, page_media);
         if changed {
             intents.push(Intent::BlockChanged(block.clone()));
         }
@@ -581,83 +592,172 @@ fn show_media(
     palette: Palette,
     widget_scope: Option<u64>,
     intents: &mut Vec<Intent>,
+    page_media: &[super::media::MediaGalleryItem],
 ) -> bool {
+    let mobile = crate::ui::mobile::is_mobile(ui.ctx());
     let body = Rect::from_min_max(
         rect.min + vec2(HANDLE_WIDTH, 4.0),
         rect.max - vec2(12.0, 4.0),
     );
     let width = (body.width() * block.media_width.clamp(0.25, 1.0)).min(body.width());
-    let media_rect = Rect::from_min_size(body.min, vec2(width, MEDIA_BLOCK_HEIGHT - 34.0));
+    let media_h = if mobile {
+        (rect.height() - 12.0).max(96.0)
+    } else {
+        MEDIA_BLOCK_HEIGHT - 34.0
+    };
+    let media_rect = Rect::from_min_size(body.min, vec2(width, media_h));
     let path = std::path::Path::new(&block.content);
-    if path.is_file() {
+    let fullscreen_id = format!("{}-{}-{widget_scope:?}", block.page_id, block.id);
+    let has_file = path.is_file();
+    if has_file {
         ui.scope_builder(egui::UiBuilder::new().max_rect(media_rect), |ui| {
             if block.kind == BlockKind::Image {
                 let _ = super::media::show_image(
                     ui,
                     path,
                     media_rect.size(),
-                    &format!("{}-{}-{widget_scope:?}", block.page_id, block.id),
+                    &fullscreen_id,
+                    page_media,
+                    palette,
                 );
             } else {
-                super::media::show_video(
-                    ui,
-                    path,
-                    media_rect.size() - vec2(0.0, 34.0),
-                    &format!("{}-{}-{widget_scope:?}", block.page_id, block.id),
-                );
+                #[cfg(target_os = "android")]
+                let video_size = media_rect.size();
+                #[cfg(not(target_os = "android"))]
+                let video_size = media_rect.size() - vec2(0.0, if mobile { 42.0 } else { 34.0 });
+                super::media::show_video(ui, path, video_size, &fullscreen_id, page_media, palette);
             }
         });
     } else {
-        ui.painter().rect_filled(media_rect, 4.0, palette.hover);
-        let button = Rect::from_center_size(media_rect.center(), vec2(144.0, 36.0));
-        if ui.put(button, egui::Button::new("Choose media…")).clicked() {
-            intents.push(Intent::Action(Action::ChooseBlockMedia {
-                page: block.page_id,
-                block: block.id,
-            }));
-        }
-    }
-    if crate::ui::mobile::is_mobile(ui.ctx()) {
-        let mut size_changed = false;
-        let menu_rect = Rect::from_center_size(
-            pos2(media_rect.right() - 20.0, media_rect.top() + 20.0),
-            vec2(36.0, 36.0),
+        let rounding = egui::CornerRadius::same(if mobile { 12 } else { 6 });
+        ui.painter().rect_filled(media_rect, rounding, palette.code);
+        ui.painter().rect_stroke(
+            media_rect,
+            rounding,
+            Stroke::new(1.0_f32, palette.border),
+            egui::StrokeKind::Inside,
         );
-        ui.scope_builder(egui::UiBuilder::new().max_rect(menu_rect), |ui| {
-            ui.persistent_menu_button("⋯", |ui| {
-                for (label, width_ratio) in [
-                    ("Size: Small (40%)", 0.40_f32),
-                    ("Size: Medium (70%)", 0.70_f32),
-                    ("Size: Full (100%)", 1.00_f32),
-                ] {
+        if block.content.trim().is_empty() {
+            let button = Rect::from_center_size(
+                media_rect.center(),
+                vec2(
+                    if mobile { 188.0 } else { 156.0 },
+                    if mobile { 42.0 } else { 36.0 },
+                ),
+            );
+            if ui.put(button, egui::Button::new("Choose media…")).clicked() {
+                intents.push(Intent::Action(Action::ChooseBlockMedia {
+                    page: block.page_id,
+                    block: block.id,
+                }));
+            }
+        } else {
+            ui.scope_builder(egui::UiBuilder::new().max_rect(media_rect), |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.add_space((media_rect.height() * 0.28).max(16.0));
+                    ui.label(
+                        RichText::new("Media unavailable on this device").color(palette.muted),
+                    );
+                    ui.add_space(8.0);
                     if ui
-                        .selectable_label((block.media_width - width_ratio).abs() < 0.05, label)
+                        .add(
+                            egui::Button::new("Replace media…")
+                                .min_size(vec2(140.0, if mobile { 38.0 } else { 32.0 })),
+                        )
                         .clicked()
                     {
-                        block.media_width = width_ratio;
-                        size_changed = true;
+                        intents.push(Intent::Action(Action::ChooseBlockMedia {
+                            page: block.page_id,
+                            block: block.id,
+                        }));
+                    }
+                });
+            });
+        }
+    }
+    if mobile {
+        let mut size_changed = false;
+        let menu_rect = Rect::from_center_size(
+            pos2(media_rect.right() - 22.0, media_rect.top() + 22.0),
+            vec2(36.0, 36.0),
+        );
+        ui.painter().rect_filled(
+            menu_rect,
+            egui::CornerRadius::same(18),
+            egui::Color32::from_black_alpha(150),
+        );
+        ui.scope_builder(egui::UiBuilder::new().max_rect(menu_rect), |ui| {
+            ui.style_mut().visuals.widgets.inactive.weak_bg_fill = egui::Color32::TRANSPARENT;
+            ui.style_mut().visuals.widgets.inactive.bg_stroke = Stroke::NONE;
+            ui.persistent_menu_button(
+                RichText::new("⋯").color(egui::Color32::WHITE).strong(),
+                |ui| {
+                    if has_file {
+                        let open_label = if block.kind == BlockKind::Image {
+                            "🔍  View full screen"
+                        } else {
+                            "▶  Play video"
+                        };
+                        if ui.button(open_label).clicked() {
+                            super::media::open_media_viewer(
+                                ui.ctx(),
+                                &fullscreen_id,
+                                path,
+                                block.kind == BlockKind::Video,
+                                page_media,
+                                None,
+                            );
+                            ui.close_menu();
+                        }
+                        #[cfg(target_os = "android")]
+                        {
+                            if ui.button("⤴  Share").clicked() {
+                                crate::platform::android::share_file(path);
+                                ui.close_menu();
+                            }
+                            if ui.button("↗  Open in another app").clicked() {
+                                crate::platform::android::open_file(
+                                    path.to_string_lossy().as_ref(),
+                                );
+                                ui.close_menu();
+                            }
+                        }
+                        ui.separator();
+                    }
+                    for (label, width_ratio) in [
+                        ("Size: Small (40%)", 0.40_f32),
+                        ("Size: Medium (70%)", 0.70_f32),
+                        ("Size: Full (100%)", 1.00_f32),
+                    ] {
+                        if ui
+                            .selectable_label((block.media_width - width_ratio).abs() < 0.05, label)
+                            .clicked()
+                        {
+                            block.media_width = width_ratio;
+                            size_changed = true;
+                            ui.close_menu();
+                        }
+                    }
+                    ui.separator();
+                    if ui.button("🖼  Replace media…").clicked() {
+                        intents.push(Intent::Action(Action::ChooseBlockMedia {
+                            page: block.page_id,
+                            block: block.id,
+                        }));
                         ui.close_menu();
                     }
-                }
-                ui.separator();
-                if ui.button("🖼  Replace media…").clicked() {
-                    intents.push(Intent::Action(Action::ChooseBlockMedia {
-                        page: block.page_id,
-                        block: block.id,
-                    }));
-                    ui.close_menu();
-                }
-                if ui
-                    .button(RichText::new("🗑  Delete block").color(palette.danger))
-                    .clicked()
-                {
-                    intents.push(Intent::Action(Action::DeleteBlock {
-                        page: block.page_id,
-                        block: block.id,
-                    }));
-                    ui.close_menu();
-                }
-            });
+                    if ui
+                        .button(RichText::new("🗑  Delete block").color(palette.danger))
+                        .clicked()
+                    {
+                        intents.push(Intent::Action(Action::DeleteBlock {
+                            page: block.page_id,
+                            block: block.id,
+                        }));
+                        ui.close_menu();
+                    }
+                },
+            );
         });
         return size_changed;
     }

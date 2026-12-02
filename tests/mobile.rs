@@ -1428,3 +1428,429 @@ fn mobile_page_properties_stay_compact_and_whole_page_scrolls() {
         "swiping vertically over a focused block TextEdit must still scroll the mobile page (before={block4_y_before})"
     );
 }
+
+fn find_media_menu_pos(output: &egui::FullOutput) -> Option<Pos2> {
+    collect_text_rects(output, "⋯")
+        .into_iter()
+        .find(|r| r.center().y > 80.0)
+        .map(|r| r.center())
+}
+
+#[test]
+fn mobile_image_block_opens_zoomable_fullscreen_lightbox_and_closes_on_escape() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let wide_path = dir.path().join("wide.png");
+    let tall_path = dir.path().join("tall.png");
+    image::RgbaImage::from_pixel(320, 160, image::Rgba([40, 140, 220, 255]))
+        .save(&wide_path)
+        .expect("save wide png");
+    image::RgbaImage::from_pixel(160, 320, image::Rgba([220, 110, 40, 255]))
+        .save(&tall_path)
+        .expect("save tall png");
+
+    let context = mobile_context();
+    let mut page = make_page(1, None, "Media Page", 0);
+    page.block_count = 4;
+    let blocks = vec![
+        Block {
+            id: 1,
+            page_id: 1,
+            position: 0,
+            kind: BlockKind::Text,
+            content: "Above image".to_owned(),
+            text_styles: Vec::new(),
+            checked: false,
+            column_group: None,
+            column_index: 0,
+            media_width: 1.0,
+        },
+        Block {
+            id: 2,
+            page_id: 1,
+            position: 1,
+            kind: BlockKind::Image,
+            content: wide_path.to_string_lossy().into_owned(),
+            text_styles: Vec::new(),
+            checked: false,
+            column_group: None,
+            column_index: 0,
+            media_width: 1.0,
+        },
+        Block {
+            id: 3,
+            page_id: 1,
+            position: 2,
+            kind: BlockKind::Text,
+            content: "Below image".to_owned(),
+            text_styles: Vec::new(),
+            checked: false,
+            column_group: None,
+            column_index: 0,
+            media_width: 1.0,
+        },
+        Block {
+            id: 4,
+            page_id: 1,
+            position: 3,
+            kind: BlockKind::Image,
+            content: tall_path.to_string_lossy().into_owned(),
+            text_styles: Vec::new(),
+            checked: false,
+            column_group: None,
+            column_index: 0,
+            media_width: 1.0,
+        },
+    ];
+    let outline = blocks
+        .iter()
+        .map(|b| BlockStub {
+            id: b.id,
+            kind: b.kind,
+            chars: b.content.len(),
+            lines: 1,
+            column_group: None,
+            column_index: 0,
+            column_width: 1.0,
+            media_width: b.media_width,
+        })
+        .collect();
+
+    let mut editor = Editor::default();
+    editor.bind(
+        Document {
+            page,
+            outline,
+            properties: Vec::new(),
+        },
+        1,
+        None,
+    );
+    editor.cache.insert(0, blocks);
+
+    let mut output = None;
+    for _ in 0..40 {
+        let (frame_output, _) = run_editor_frame(&context, Vec::new(), &mut editor);
+        let above_bottom = collect_text_rects(&frame_output, "Above image")
+            .first()
+            .map(|r| r.max.y);
+        let below_top = collect_text_rects(&frame_output, "Below image")
+            .first()
+            .map(|r| r.min.y);
+        output = Some(frame_output);
+        if let (Some(a), Some(b)) = (above_bottom, below_top)
+            && b - a < 220.0
+        {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(15));
+    }
+    let output = output.expect("warmed image frame");
+    assert!(
+        !has_text_containing(&output, "Could not load image"),
+        "valid PNG must decode cleanly"
+    );
+
+    let above_bottom = collect_text_rects(&output, "Above image")
+        .first()
+        .expect("Above image label")
+        .max
+        .y;
+    let below_top = collect_text_rects(&output, "Below image")
+        .first()
+        .expect("Below image label")
+        .min
+        .y;
+    let image_block_span = below_top - above_bottom;
+    assert!(
+        image_block_span < 220.0,
+        "2:1 wide image on mobile must shrink vertically instead of fixed 320px box, span={image_block_span}"
+    );
+
+    // Tap the wide image card to open the fullscreen lightbox.
+    let tap_pos = Pos2::new(180.0, (above_bottom + below_top) * 0.5);
+    for event in click_events(tap_pos) {
+        run_editor_frame(&context, vec![event], &mut editor);
+    }
+    let (lightbox_out, _) = run_editor_frame(&context, Vec::new(), &mut editor);
+    assert!(
+        has_text_containing(&lightbox_out, "wide.png  (1 / 2)"),
+        "fullscreen lightbox must display filename and gallery index"
+    );
+    assert!(
+        !collect_text_rects(&lightbox_out, "100%").is_empty(),
+        "fullscreen lightbox must show 100% zoom pill"
+    );
+    assert!(
+        !collect_text_rects(&lightbox_out, "✕ Close").is_empty(),
+        "fullscreen lightbox must show ✕ Close button"
+    );
+
+    // Zoom in via + button -> percentage increases from 100% to 125%.
+    let plus_pos = collect_text_rects(&lightbox_out, "+")
+        .first()
+        .expect("+ zoom button")
+        .center();
+    for event in click_events(plus_pos) {
+        run_editor_frame(&context, vec![event], &mut editor);
+    }
+    let (zoomed_out, _) = run_editor_frame(&context, Vec::new(), &mut editor);
+    assert!(
+        !collect_text_rects(&zoomed_out, "125%").is_empty(),
+        "tapping + in lightbox must zoom to 125%"
+    );
+    assert!(
+        !collect_text_rects(&zoomed_out, "Reset").is_empty(),
+        "zooming in must show Reset button"
+    );
+
+    // Navigate to next image via › button -> shows tall.png (2 / 2) and resets zoom to 100%.
+    let next_pos = collect_text_rects(&zoomed_out, "›")
+        .first()
+        .expect("next gallery button")
+        .center();
+    for event in click_events(next_pos) {
+        run_editor_frame(&context, vec![event], &mut editor);
+    }
+    let (next_out, _) = run_editor_frame(&context, Vec::new(), &mut editor);
+    assert!(
+        has_text_containing(&next_out, "tall.png  (2 / 2)"),
+        "next gallery button must advance to tall.png (2 / 2)"
+    );
+    assert!(
+        !collect_text_rects(&next_out, "100%").is_empty(),
+        "advancing gallery must reset zoom to 100%"
+    );
+
+    // Escape closes the lightbox cleanly.
+    let (closed_out, _) = run_editor_frame(
+        &context,
+        vec![Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }],
+        &mut editor,
+    );
+    assert!(
+        collect_text_rects(&closed_out, "✕ Close").is_empty(),
+        "Escape must close the fullscreen lightbox"
+    );
+}
+
+#[test]
+fn mobile_corrupt_image_shows_error_instead_of_spinning() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let corrupt_path = dir.path().join("broken.png");
+    std::fs::write(&corrupt_path, b"not valid png bytes").expect("write corrupt png");
+
+    let context = mobile_context();
+    let mut page = make_page(2, None, "Corrupt Image", 0);
+    page.block_count = 1;
+    let blocks = vec![Block {
+        id: 10,
+        page_id: 2,
+        position: 0,
+        kind: BlockKind::Image,
+        content: corrupt_path.to_string_lossy().into_owned(),
+        text_styles: Vec::new(),
+        checked: false,
+        column_group: None,
+        column_index: 0,
+        media_width: 1.0,
+    }];
+    let outline = vec![BlockStub {
+        id: 10,
+        kind: BlockKind::Image,
+        chars: blocks[0].content.len(),
+        lines: 1,
+        column_group: None,
+        column_index: 0,
+        column_width: 1.0,
+        media_width: 1.0,
+    }];
+
+    let mut editor = Editor::default();
+    editor.bind(
+        Document {
+            page,
+            outline,
+            properties: Vec::new(),
+        },
+        1,
+        None,
+    );
+    editor.cache.insert(0, blocks);
+
+    let mut output = None;
+    for _ in 0..40 {
+        let (frame_output, _) = run_editor_frame(&context, Vec::new(), &mut editor);
+        let failed_shown = has_text_containing(&frame_output, "Could not load image");
+        output = Some(frame_output);
+        if failed_shown {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(15));
+    }
+    let output = output.expect("corrupt image frame");
+    assert!(
+        has_text_containing(&output, "Could not load image"),
+        "corrupt image must show error card instead of spinning forever"
+    );
+}
+
+#[test]
+fn mobile_media_menu_updates_size_and_shows_actions() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let valid_path = dir.path().join("photo.png");
+    image::RgbaImage::from_pixel(120, 120, image::Rgba([60, 190, 90, 255]))
+        .save(&valid_path)
+        .expect("save valid png");
+
+    let context = mobile_context();
+    let mut page = make_page(3, None, "Media Menu", 0);
+    page.block_count = 1;
+    let blocks = vec![Block {
+        id: 20,
+        page_id: 3,
+        position: 0,
+        kind: BlockKind::Image,
+        content: valid_path.to_string_lossy().into_owned(),
+        text_styles: Vec::new(),
+        checked: false,
+        column_group: None,
+        column_index: 0,
+        media_width: 1.0,
+    }];
+    let outline = vec![BlockStub {
+        id: 20,
+        kind: BlockKind::Image,
+        chars: blocks[0].content.len(),
+        lines: 1,
+        column_group: None,
+        column_index: 0,
+        column_width: 1.0,
+        media_width: 1.0,
+    }];
+
+    let mut editor = Editor::default();
+    editor.bind(
+        Document {
+            page,
+            outline,
+            properties: Vec::new(),
+        },
+        1,
+        None,
+    );
+    editor.cache.insert(0, blocks);
+
+    let mut output = None;
+    for _ in 0..40 {
+        let (frame_output, _) = run_editor_frame(&context, Vec::new(), &mut editor);
+        let ready = !has_text_containing(&frame_output, "Could not load image")
+            && find_media_menu_pos(&frame_output).is_some();
+        output = Some(frame_output);
+        if ready {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(15));
+    }
+    let output = output.expect("media frame");
+    let menu_pos = find_media_menu_pos(&output).expect("media card ⋯ button");
+    for event in click_events(menu_pos) {
+        run_editor_frame(&context, vec![event], &mut editor);
+    }
+    let (menu_out, _) = run_editor_frame(&context, Vec::new(), &mut editor);
+    for expected in [
+        "🔍  View full screen",
+        "Size: Small (40%)",
+        "Size: Medium (70%)",
+        "Size: Full (100%)",
+        "🖼  Replace media…",
+        "🗑  Delete block",
+    ] {
+        assert!(
+            !collect_text_rects(&menu_out, expected).is_empty(),
+            "mobile media menu must include {expected}"
+        );
+    }
+
+    let small_pos = collect_text_rects(&menu_out, "Size: Small (40%)")
+        .first()
+        .expect("Small size menu item")
+        .center();
+    let mut resize_intents = Vec::new();
+    for event in click_events(small_pos) {
+        let (_, frame_intents) = run_editor_frame(&context, vec![event], &mut editor);
+        resize_intents.extend(frame_intents);
+    }
+    assert!(
+        resize_intents.iter().any(|intent| matches!(
+            intent,
+            Intent::BlockChanged(block) if block.id == 20 && (block.media_width - 0.40).abs() < 0.01
+        )),
+        "selecting Size: Small (40%) must emit BlockChanged with media_width=0.40"
+    );
+}
+
+#[test]
+fn mobile_video_block_renders_touch_play_control() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let video_path = dir.path().join("clip.mp4");
+    std::fs::write(&video_path, b"fake mp4").expect("write dummy mp4");
+
+    let context = mobile_context();
+    let mut page = make_page(4, None, "Video Page", 0);
+    page.block_count = 1;
+    let blocks = vec![Block {
+        id: 30,
+        page_id: 4,
+        position: 0,
+        kind: BlockKind::Video,
+        content: video_path.to_string_lossy().into_owned(),
+        text_styles: Vec::new(),
+        checked: false,
+        column_group: None,
+        column_index: 0,
+        media_width: 1.0,
+    }];
+    let outline = vec![BlockStub {
+        id: 30,
+        kind: BlockKind::Video,
+        chars: blocks[0].content.len(),
+        lines: 1,
+        column_group: None,
+        column_index: 0,
+        column_width: 1.0,
+        media_width: 1.0,
+    }];
+
+    let mut editor = Editor::default();
+    editor.bind(
+        Document {
+            page,
+            outline,
+            properties: Vec::new(),
+        },
+        1,
+        None,
+    );
+    editor.cache.insert(0, blocks);
+
+    let mut output = None;
+    for _ in 0..3 {
+        let (frame_output, _) = run_editor_frame(&context, Vec::new(), &mut editor);
+        output = Some(frame_output);
+    }
+    let output = output.expect("video frame");
+    assert!(
+        has_text_containing(&output, "clip.mp4"),
+        "video card must display video filename"
+    );
+    assert!(
+        !collect_text_rects(&output, "▶ Play").is_empty(),
+        "video block must render touch ▶ Play control"
+    );
+}

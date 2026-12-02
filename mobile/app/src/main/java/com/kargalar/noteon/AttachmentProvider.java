@@ -40,7 +40,8 @@ public final class AttachmentProvider extends ContentProvider {
     @Override public String getType(Uri uri) {
         try {
             String name = file(uri).getName();
-            return NoteonActivity.mime(name.substring(name.lastIndexOf('.') + 1));
+            int dot = name.lastIndexOf('.');
+            return NoteonActivity.mime(dot >= 0 ? name.substring(dot + 1) : "");
         } catch (FileNotFoundException error) {
             return null;
         }

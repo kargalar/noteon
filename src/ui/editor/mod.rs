@@ -3,7 +3,7 @@ mod cache;
 pub mod find;
 mod header;
 pub mod links;
-pub(super) mod media;
+pub(crate) mod media;
 mod viewport;
 
 use crate::domain::model::{BlockId, DatabaseData, Document, PageId};

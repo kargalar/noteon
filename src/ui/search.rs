@@ -3,7 +3,7 @@ use std::time::Instant;
 use eframe::egui::{self, RichText, vec2};
 
 use crate::config::SEARCH_DELAY;
-use crate::domain::model::SearchHit;
+use crate::domain::{model::SearchHit, page_link};
 
 use super::text;
 use super::{Intent, palette::Palette, small_label};
@@ -76,15 +76,24 @@ impl Search {
                     input.request_focus();
                     self.focus = false;
                 }
+                let linked_page = page_link::parse(&self.query);
                 if input.changed() {
                     self.generation += 1;
                     self.hits.clear();
                     self.failed = false;
-                    self.loading = !self.query.trim().is_empty();
+                    self.loading = linked_page.is_none() && !self.query.trim().is_empty();
                     self.changed_at = self.loading.then(Instant::now);
                 }
                 ui.add_space(9.0);
                 ui.separator();
+                if let Some(page) = linked_page {
+                    let enter = input.has_focus()
+                        && context.input(|input| input.key_pressed(egui::Key::Enter));
+                    if ui.button("Open page link").clicked() || enter {
+                        intents.push(Intent::OpenPageLink(page));
+                    }
+                    return;
+                }
                 if self.loading {
                     ui.horizontal(|ui| {
                         ui.spinner();
@@ -257,6 +266,38 @@ impl Search {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pasted_page_link_opens_from_workspace_search() {
+        let context = egui::Context::default();
+        let mut search = Search::default();
+        search.open();
+        let palette = Palette::new(false);
+        let _ = context.run(egui::RawInput::default(), |context| {
+            search.show(context, palette);
+        });
+        let input = egui::RawInput {
+            events: vec![
+                egui::Event::Paste(page_link::url(42)),
+                egui::Event::Key {
+                    key: egui::Key::Enter,
+                    physical_key: Some(egui::Key::Enter),
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        };
+        let _ = context.run(input, |context| {
+            assert!(matches!(
+                search.show(context, palette).as_slice(),
+                [Intent::OpenPageLink(42)]
+            ));
+        });
+        assert!(!search.loading);
+        assert!(!search.open);
+    }
 
     #[test]
     fn enter_opens_the_first_workspace_search_result() {

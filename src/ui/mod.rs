@@ -21,6 +21,8 @@ use eframe::egui::{self, Color32, FontId, Response, RichText, Ui, Vec2};
 
 pub enum Intent {
     Open(PageId, Option<usize>),
+    OpenPageLink(PageId),
+    CopyPageLink(PageId),
     OpenTitle(String),
     OpenInTab(PageId),
     OpenInDialog(PageId),

@@ -20,7 +20,11 @@ pub fn copy(context: &Context, blocks: Vec<Block>) {
         .iter()
         .map(|block| match block.kind {
             BlockKind::Database | BlockKind::PageLink => {
-                format!("[{}](noteon://page/{})", block.kind.label(), block.content)
+                format!(
+                    "[{}]({})",
+                    block.kind.label(),
+                    crate::domain::page_link::url(&block.content)
+                )
             }
             _ => block.content.clone(),
         })

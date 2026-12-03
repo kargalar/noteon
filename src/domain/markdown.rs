@@ -278,7 +278,7 @@ pub fn render_block(block: &Block, numbered_index: usize) -> String {
             format!("{fence}\n{}\n{fence}\n\n", block.content)
         }
         BlockKind::Divider => "---\n\n".into(),
-        BlockKind::PageLink => format!("[Page](noteon://page/{})\n\n", block.content),
+        BlockKind::PageLink => format!("[Page]({})\n\n", super::page_link::url(&block.content)),
         BlockKind::Numbered => format!("{numbered_index}. {}\n\n", block.content),
         BlockKind::Quote | BlockKind::Callout => {
             let continuation = block.content.replace('\n', "\n> ");

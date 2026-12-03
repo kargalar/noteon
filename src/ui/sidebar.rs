@@ -883,6 +883,7 @@ fn show_page_menu(
         intents.push(Intent::Action(Action::Duplicate(page.id)));
         ui.close_menu();
     }
+    crate::ui::page_transfer::show_page_file_actions(ui, page.id, intents);
     if let Some(pos) = siblings.iter().position(|&id| id == page.id) {
         if pos > 0 && ui.button("▲  Move up").clicked() {
             intents.push(Intent::Action(Action::ReorderPage {

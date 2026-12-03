@@ -404,10 +404,9 @@ impl NoteonApp {
                                     intents.push(Intent::Action(Action::Duplicate(page_id)));
                                     ui.close_menu();
                                 }
-                                if ui.button(text::EXPORT_MARKDOWN).clicked() {
-                                    intents.push(Intent::Action(Action::Export(page_id)));
-                                    ui.close_menu();
-                                }
+                                crate::ui::page_transfer::show_page_file_actions(
+                                    ui, page_id, intents,
+                                );
                                 if ui.button(text::IMPORT_MARKDOWN).clicked() {
                                     intents.push(Intent::Action(Action::Import));
                                     ui.close_menu();

@@ -1,7 +1,10 @@
 use std::ops::Range;
 
+use crate::domain::{model::PageId, page_link};
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LinkType {
+    Page { id: PageId },
     Web { url: String },
     FilePath { path: String },
 }
@@ -94,6 +97,9 @@ pub fn normalize_web_url(raw: &str) -> String {
 
 pub fn classify_link(s: &str) -> Option<LinkType> {
     let trimmed = s.trim();
+    if let Some(id) = page_link::parse(trimmed) {
+        return Some(LinkType::Page { id });
+    }
     if trimmed.starts_with("http://")
         || trimmed.starts_with("https://")
         || trimmed.starts_with("www.")
@@ -369,6 +375,22 @@ pub fn open_in_file_explorer(raw_path: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn detects_noteon_links_in_plain_text_and_markdown() {
+        let text = "Önce noteon://page/42, sonra [Not](noteon://page/17).";
+        let links = find_links_and_paths(text);
+        assert_eq!(links.len(), 2);
+        assert_eq!(links[0].link_type, LinkType::Page { id: 42 });
+        assert_eq!(links[1].link_type, LinkType::Page { id: 17 });
+        for invalid in [
+            "noteon://page/0",
+            "noteon://page/+1",
+            "noteon://page/1/extra",
+        ] {
+            assert_eq!(classify_link(invalid), None);
+        }
+    }
 
     #[test]
     fn test_web_link_detection() {

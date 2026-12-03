@@ -1014,6 +1014,26 @@ fn markdown_import_export_preserves_todos_headings_and_embedded_fences() {
 }
 
 #[test]
+fn markdown_export_includes_database_records_and_escapes_table_cells() {
+    let (directory, mut repository) = database();
+    let table = repository.create_database(None).unwrap();
+    repository
+        .add_database_property(table, "Notes | Details", "text", &[])
+        .unwrap();
+    let property = repository.database(table).unwrap().properties[1].id;
+    let record = repository.create_database_record(table).unwrap();
+    repository.rename_database_record(record, "A | B").unwrap();
+    repository
+        .set_database_property(record, property, "First\r\nSecond | Third")
+        .unwrap();
+    let output = directory.path().join("database.md");
+    repository.export_markdown(table, &output).unwrap();
+    let exported = std::fs::read_to_string(output).unwrap();
+    assert!(exported.contains("| Name | Status | Notes \\| Details |\n| --- | --- | --- |"));
+    assert!(exported.contains("| A \\| B |  | First<br>Second \\| Third |"));
+}
+
+#[test]
 fn backup_includes_committed_wal_data_and_search_index() {
     let (directory, mut repository) = database();
     let page = repository.create_page(None, "Yedeklenecek").unwrap();

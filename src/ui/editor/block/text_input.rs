@@ -274,6 +274,9 @@ pub(super) fn show_text(
                                             |ui| {
                                                 ui.set_max_width(360.0);
                                                 match &link.link_type {
+                                                    crate::ui::editor::links::LinkType::Page { .. } => {
+                                                        ui.label("Open page in Noteon");
+                                                    }
                                                     crate::ui::editor::links::LinkType::Web { url } => {
                                                         ui.horizontal(|ui| {
                                                             ui.label(RichText::new("🌐").size(15.0));
@@ -338,6 +341,9 @@ pub(super) fn show_text(
                                         let allow_mobile_tap = !crate::ui::mobile::is_mobile(ui.ctx()) || !was_focused;
                                         if clicked && !is_dragging && allow_mobile_tap {
                                             match &link.link_type {
+                                                crate::ui::editor::links::LinkType::Page { id } => {
+                                                    intents.push(Intent::OpenPageLink(*id));
+                                                }
                                                 crate::ui::editor::links::LinkType::Web { url } => {
                                                     intents.push(Intent::OpenUrl(url.clone()));
                                                 }
@@ -357,6 +363,12 @@ pub(super) fn show_text(
                         let context_links = crate::ui::editor::links::find_links_and_paths(&block.content);
                         for link in &context_links {
                             match &link.link_type {
+                                crate::ui::editor::links::LinkType::Page { id } => {
+                                    if ui.button(format!("Open Noteon page {id}")).clicked() {
+                                        intents.push(Intent::OpenPageLink(*id));
+                                        ui.close_menu();
+                                    }
+                                }
                                 crate::ui::editor::links::LinkType::Web { url } => {
                                     let label = if url.chars().count() > 30 {
                                         let prefix: String = url.chars().take(27).collect();

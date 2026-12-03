@@ -84,6 +84,44 @@ fn sidebar_select_single_sets_page_and_anchor() {
 }
 
 #[test]
+fn sidebar_page_menu_copies_the_link_or_exports_the_clicked_page() {
+    use egui::PointerButton;
+    use noteon::ui::text;
+    use noteon::worker::Action;
+
+    let context = egui::Context::default();
+    noteon::ui::theme::configure(&context);
+    noteon::ui::mobile::set_mobile_mode(&context, false);
+    let mut sidebar = Sidebar::default();
+    sidebar.set_pages(test_pages());
+    sidebar.select_single(1);
+    let mut render = |events| render_sidebar(&context, &mut sidebar, events, Modifiers::NONE);
+    let (_, output) = render(Vec::new());
+    let page = page_position(&output, "Page 3");
+    let pointer = |pos, button, pressed| Event::PointerButton {
+        pos,
+        button,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+
+    for label in [text::COPY_PAGE_LINK, text::EXPORT_MARKDOWN] {
+        render(vec![Event::PointerMoved(page)]);
+        render(vec![pointer(page, PointerButton::Secondary, true)]);
+        render(vec![pointer(page, PointerButton::Secondary, false)]);
+        let (_, output) = render(Vec::new());
+        let target = page_position(&output, label);
+        render(vec![Event::PointerMoved(target)]);
+        render(vec![pointer(target, PointerButton::Primary, true)]);
+        let (intents, _) = render(vec![pointer(target, PointerButton::Primary, false)]);
+        assert!(intents.iter().any(|intent| match label {
+            text::COPY_PAGE_LINK => matches!(intent, Intent::CopyPageLink(3)),
+            _ => matches!(intent, Intent::Action(Action::Export(3))),
+        }));
+    }
+}
+
+#[test]
 fn sidebar_ctrl_click_and_shift_click_and_delete() {
     let context = egui::Context::default();
     noteon::ui::theme::configure(&context);

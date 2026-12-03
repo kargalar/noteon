@@ -255,11 +255,30 @@ impl NoteonApp {
         });
         for intent in edits.into_iter().chain(actions) {
             match intent {
-                Intent::Open(id, jump) => {
+                Intent::OpenPageLink(id)
+                    if self
+                        .sidebar
+                        .page(id)
+                        .is_none_or(|page| page.trashed_by.is_some()) =>
+                {
+                    self.notice = Some((
+                        "This page is unavailable in this workspace.".into(),
+                        Instant::now(),
+                    ));
+                }
+                Intent::Open(id, _) | Intent::OpenPageLink(id) => {
+                    let jump = match intent {
+                        Intent::Open(_, jump) => jump,
+                        _ => None,
+                    };
                     self.set_mobile_screen(super::MobileScreen::Document);
                     self.pending_dialog = None;
                     self.page_dialog = None;
                     self.open_page(id, jump, true);
+                }
+                Intent::CopyPageLink(id) => {
+                    crate::ui::page_transfer::copy_page_link(context, id);
+                    self.notice = Some(("Page link copied.".into(), Instant::now()));
                 }
                 Intent::OpenTitle(title) => {
                     if let Some(id) = self.sidebar.find_by_title(&title, self.selected) {

@@ -86,7 +86,8 @@ pub(super) fn layout_styled_text(
 
         if let Some(link) = link_kind {
             match link {
-                crate::ui::editor::links::LinkType::Web { .. } => {
+                crate::ui::editor::links::LinkType::Page { .. }
+                | crate::ui::editor::links::LinkType::Web { .. } => {
                     if style.foreground.is_none() {
                         color = web_color;
                     }
@@ -115,7 +116,10 @@ pub(super) fn layout_styled_text(
         format.italics = style.italic;
         if underline {
             let underline_stroke_color = match link_kind {
-                Some(crate::ui::editor::links::LinkType::Web { .. }) => web_color,
+                Some(
+                    crate::ui::editor::links::LinkType::Page { .. }
+                    | crate::ui::editor::links::LinkType::Web { .. },
+                ) => web_color,
                 Some(crate::ui::editor::links::LinkType::FilePath { .. }) => file_color,
                 _ => color,
             };

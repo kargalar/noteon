@@ -126,8 +126,36 @@ impl Repository {
 
     pub fn export_markdown(&self, page_id: PageId, path: &Path) -> Result<()> {
         let page = self.page(page_id)?;
+        let database = page
+            .is_database
+            .then(|| self.database(page_id))
+            .transpose()?;
         let mut writer = BufWriter::new(File::create(path)?);
         writeln!(writer, "# {}\n", page.display_title())?;
+        if let Some(database) = database {
+            write!(writer, "| Name |")?;
+            for property in &database.properties {
+                write!(writer, " {} |", markdown_table_cell(&property.name))?;
+            }
+            writeln!(
+                writer,
+                "\n|{}",
+                " --- |".repeat(database.properties.len() + 1)
+            )?;
+            for row in &database.rows {
+                write!(
+                    writer,
+                    "| {} |",
+                    markdown_table_cell(row.page.display_title())
+                )?;
+                for property in &database.properties {
+                    let value = row.values.get(&property.id).map_or("", String::as_str);
+                    write!(writer, " {} |", markdown_table_cell(value))?;
+                }
+                writeln!(writer)?;
+            }
+            writeln!(writer)?;
+        }
         let mut numbered_index = 0;
         for start in (0..page.block_count).step_by(BLOCK_BATCH_SIZE) {
             for block in self.blocks(page_id, start, BLOCK_BATCH_SIZE)? {
@@ -142,4 +170,12 @@ impl Repository {
         writer.flush()?;
         Ok(())
     }
+}
+
+fn markdown_table_cell(value: &str) -> String {
+    value
+        .replace('\\', "\\\\")
+        .replace('|', "\\|")
+        .replace("\r\n", "<br>")
+        .replace(['\r', '\n'], "<br>")
 }

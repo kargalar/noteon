@@ -1,4 +1,6 @@
 use crate::domain::model::PageId;
+use crate::domain::page_link;
+use crate::ui::{Intent, text};
 use crate::worker::Action;
 use eframe::egui::{self, Context, Id, Key, Modifiers, Ui};
 
@@ -26,7 +28,7 @@ pub fn copy_pages(context: &Context, pages: Vec<PageId>, titles: &[String], cut:
     let text = pages
         .iter()
         .zip(titles)
-        .map(|(id, title)| format!("[{title}](noteon://page/{id})"))
+        .map(|(id, title)| format!("[{title}]({})", page_link::url(id)))
         .collect::<Vec<_>>()
         .join("\n");
     context.copy_text(text.clone());
@@ -34,6 +36,23 @@ pub fn copy_pages(context: &Context, pages: Vec<PageId>, titles: &[String], cut:
     context.data_mut(|data| {
         data.insert_temp(clipboard_id(), PageClipboard { text, pages, cut });
     });
+}
+
+pub(crate) fn show_page_file_actions(ui: &mut Ui, page: PageId, intents: &mut Vec<Intent>) {
+    if !cfg!(target_os = "android") && ui.button(text::COPY_PAGE_LINK).clicked() {
+        intents.push(Intent::CopyPageLink(page));
+        ui.close_menu();
+    }
+    if ui.button(text::EXPORT_MARKDOWN).clicked() {
+        intents.push(Intent::Action(Action::Export(page)));
+        ui.close_menu();
+    }
+}
+
+pub(crate) fn copy_page_link(context: &Context, page: PageId) {
+    clear_clipboard(context);
+    crate::ui::block_clipboard::clear(context);
+    context.copy_text(page_link::url(page));
 }
 
 pub(super) fn clear_clipboard(context: &Context) {
@@ -139,5 +158,25 @@ pub fn drop_target(
                 copy: false,
             }));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn copying_a_link_replaces_pending_page_transfer_with_plain_text() {
+        let context = Context::default();
+        let output = context.run(egui::RawInput::default(), |context| {
+            copy_pages(context, vec![1], &["Cut page".into()], true);
+            assert!(is_cut(context, 1));
+            copy_page_link(context, 42);
+            assert!(!is_cut(context, 1));
+        });
+        assert!(matches!(
+            output.platform_output.commands.last(),
+            Some(egui::OutputCommand::CopyText(text)) if text == "noteon://page/42"
+        ));
     }
 }

@@ -1,6 +1,7 @@
 //! Shared product copy. Block labels live in BlockKind; storage errors in error.rs.
 pub const NEW_CHILD: &str = "+ Add subpage";
 pub const DUPLICATE: &str = "Duplicate page";
+pub const COPY_PAGE_LINK: &str = "Copy page link";
 pub const EXPORT_MARKDOWN: &str = "Export as Markdown";
 pub const IMPORT_MARKDOWN: &str = "Import Markdown file…";
 pub const MOVE_TO_TRASH: &str = "Move to trash";

@@ -251,7 +251,8 @@ fn show_inner(
                     }));
                 }
                 ui.add_space(if mobile { 6.0 } else { 10.0 });
-                let title_width = ui.available_width().max(0.0);
+                let menu_width = if mobile { 0.0 } else { 38.0 };
+                let title_width = (ui.available_width() - menu_width).max(0.0);
                 show_title(
                     ui,
                     data,
@@ -260,6 +261,11 @@ fn show_inner(
                     title_width,
                     intents,
                 );
+                if !mobile {
+                    ui.persistent_menu_button("···", |ui| {
+                        super::page_transfer::show_page_file_actions(ui, data.page_id, intents);
+                    });
+                }
             });
             ui.add_space(if mobile { 10.0 } else { 16.0 });
         } else {

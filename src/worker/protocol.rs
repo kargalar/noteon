@@ -4,7 +4,8 @@ use std::path::PathBuf;
 use crate::config::SettingKey;
 use crate::domain::model::{
     Block, BlockId, BlockKind, BulkBlockStyleOp, DatabaseData, DatabaseView, DatabaseViewSettings,
-    Document, DropPlacement, Page, PageId, PropertyOption, SaveBatch, SearchHit, TextStyleRange,
+    Document, DropPlacement, Page, PageComment, PageId, PropertyOption, SaveBatch, SearchHit,
+    TextStyleRange,
 };
 use crate::domain::search::PageFindMatch;
 
@@ -45,6 +46,7 @@ pub enum Action {
         parent: Option<PageId>,
         position: Option<usize>,
         replace_block: Option<BlockId>,
+        selected_blocks: Vec<BlockId>,
         copy: bool,
     },
     ReorderPage {
@@ -52,6 +54,7 @@ pub enum Action {
         target: PageId,
         after: bool,
     },
+    AppendEmptyBlock(PageId),
     InsertBlock {
         column_anchor: Option<BlockId>,
         page: PageId,
@@ -71,6 +74,16 @@ pub enum Action {
         position: usize,
         replace_block: Option<BlockId>,
         blocks: Vec<Block>,
+    },
+    ReplaceBlocks {
+        page: PageId,
+        selected_blocks: Vec<BlockId>,
+        blocks: Vec<Block>,
+    },
+    ReplaceBlocksWithMedia {
+        page: PageId,
+        selected_blocks: Vec<BlockId>,
+        sources: Vec<MediaSource>,
     },
     ImportMedia {
         page: PageId,
@@ -94,6 +107,10 @@ pub enum Action {
     DeleteBlocks {
         page: PageId,
         blocks: Vec<BlockId>,
+    },
+    MergeTextBlock {
+        page: PageId,
+        block: BlockId,
     },
     SetBlocksKind {
         page: PageId,
@@ -206,6 +223,12 @@ pub enum Action {
     MoveDatabaseProperty {
         property: i64,
         direction: i32,
+    },
+    ReorderDatabaseProperty {
+        database: PageId,
+        property: i64,
+        target: i64,
+        after: bool,
     },
     DeleteDatabaseProperty(i64),
     SetDatabaseProperty {
@@ -321,6 +344,11 @@ pub enum Request {
         id: u64,
         batch: SaveBatch,
     },
+    SavePageComment {
+        page: PageId,
+        comment: Option<i64>,
+        body: String,
+    },
     Action(Action),
     Sync(Box<crate::sync::ApplyJob>),
     Setting {
@@ -336,10 +364,13 @@ pub enum FailedOperation {
     Document(u64),
     Blocks(usize, u64),
     Database(PageId),
+    DatabaseGalleryColumns(PageId),
     Search(u64),
     FindInPage { generation: u64, revision: u64 },
     Save(u64),
+    PageComment(PageId),
     Action,
+    AssistantUndo,
     Setting,
 }
 
@@ -371,6 +402,11 @@ pub enum Event {
         blocks: Vec<Block>,
     },
     Database(DatabaseData),
+    DatabaseGalleryColumnsSaved(PageId),
+    PageComments {
+        page: PageId,
+        comments: Vec<PageComment>,
+    },
     Search {
         generation: u64,
         hits: Vec<SearchHit>,
@@ -393,6 +429,9 @@ pub enum Event {
         last_page: Option<PageId>,
         notice: String,
     },
+    AssistantSnapshotRestored {
+        recovery: PathBuf,
+    },
     ActionDone {
         pages: Vec<Page>,
         document: Option<Document>,
@@ -400,6 +439,7 @@ pub enum Event {
         page_properties: Option<(PageId, Vec<crate::domain::model::PageProperty>)>,
         focus: Option<usize>,
         focus_at_end: bool,
+        focus_cursor: Option<usize>,
         notice: Option<String>,
         refresh_database: Option<PageId>,
         created_record_document: Option<Document>,

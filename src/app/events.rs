@@ -4,7 +4,7 @@ use crate::ui::palette::Palette;
 use crate::worker::{Event, FailedOperation};
 use eframe::egui;
 
-use super::NoteonApp;
+use super::{MobileScreen, NoteonApp};
 
 impl NoteonApp {
     pub(super) fn receive_events(&mut self, context: &egui::Context) {
@@ -107,12 +107,19 @@ impl NoteonApp {
                         let editor = self.editors.entry(page_id).or_default();
                         editor.bind(document, generation, jump);
                         editor.history = history;
-                        if is_pending_dialog
-                            || (is_selected_without_jump && !crate::ui::mobile::is_mobile(context))
-                        {
+                        let mobile = crate::ui::mobile::is_mobile(context);
+                        let assistant_has_focus = self.assistant.open
+                            && context.memory(|memory| {
+                                memory.has_focus(crate::ui::assistant_panel::input_id(
+                                    self.assistant.current(),
+                                ))
+                            });
+                        if is_pending_dialog {
                             editor.title_focus = true;
-                        } else if crate::ui::mobile::is_mobile(context) && !is_pending_dialog {
+                        } else if mobile || assistant_has_focus {
                             editor.title_focus = false;
+                        } else if is_selected_without_jump {
+                            editor.title_focus = true;
                         }
                         self.touch_editor(page_id);
                         if is_pending_dialog {
@@ -136,6 +143,10 @@ impl NoteonApp {
                     }
                 }
                 Event::Database(mut data) => {
+                    // A refresh may have been queued before the latest column change.
+                    if let Some(pending) = self.pending_gallery_columns.get(&data.page_id) {
+                        data.gallery_columns = pending.columns;
+                    }
                     for row in &mut data.rows {
                         self.saves.overlay_page(&mut row.page);
                     }
@@ -152,6 +163,28 @@ impl NoteonApp {
                     self.database_loading.remove(&data.page_id);
                     self.touch_database(data.page_id);
                     self.databases.insert(data.page_id, data);
+                }
+                Event::DatabaseGalleryColumnsSaved(page) => {
+                    self.gallery_columns_save_finished(page, true);
+                    if let Some(sync) = &self.sync {
+                        sync.notify_local_change();
+                    }
+                }
+                Event::PageComments { page, comments } => {
+                    if let Some(database) = self.databases.get_mut(&page) {
+                        database.comments.clone_from(&comments);
+                    }
+                    if let Some(document) = self
+                        .editors
+                        .get_mut(&page)
+                        .and_then(|editor| editor.document.as_mut())
+                    {
+                        document.comments = comments;
+                    }
+                    crate::ui::page_comments::save_finished(context, page, true);
+                    if let Some(sync) = &self.sync {
+                        sync.notify_local_change();
+                    }
                 }
                 Event::Search { generation, hits } if generation == self.search.generation => {
                     self.search.hits = hits;
@@ -198,6 +231,7 @@ impl NoteonApp {
                 } => {
                     self.busy = false;
                     self.clear_loaded_views();
+                    crate::ui::page_comments::clear_drafts(context);
                     self.sidebar.set_pages(pages);
                     self.sidebar.selected_pages.clear();
                     self.dock = egui_dock::DockState::new(Vec::new());
@@ -210,7 +244,6 @@ impl NoteonApp {
                     self.trashed_pages_history.clear();
                     self.trashed_pages_redo.clear();
                     self.assistant = crate::assistant::Assistant::load(&self.data_directory);
-                    self.assistant_pending = false;
                     let active = |id| {
                         self.sidebar
                             .page(id)
@@ -230,6 +263,18 @@ impl NoteonApp {
                         sync.sync_now();
                     }
                 }
+                Event::AssistantSnapshotRestored { recovery } => {
+                    self.busy = false;
+                    self.assistant.finish_undo(true);
+                    self.trashed_pages_history.clear();
+                    self.trashed_pages_redo.clear();
+                    crate::ui::page_comments::clear_drafts(context);
+                    self.reload_workspace();
+                    self.notice = Some((
+                        format!("AI changes undone. Recovery copy: {}", recovery.display()),
+                        std::time::Instant::now(),
+                    ));
+                }
                 Event::ActionDone {
                     mut pages,
                     document,
@@ -237,6 +282,7 @@ impl NoteonApp {
                     page_properties,
                     focus,
                     focus_at_end,
+                    focus_cursor,
                     notice,
                     refresh_database,
                     created_record_document,
@@ -284,7 +330,7 @@ impl NoteonApp {
                         let in_dialog = self.page_dialog == Some(id);
                         if !in_dialog && !preserve_view {
                             if self.selected != Some(id) {
-                                self.set_mobile_screen(super::MobileScreen::Document);
+                                self.show_document_after_action();
                                 self.history.truncate(self.history_index + 1);
                                 self.history.push(id);
                                 self.history_index = self.history.len() - 1;
@@ -300,12 +346,9 @@ impl NoteonApp {
                             self.loading = false;
                         }
                         self.saves.overlay_page(&mut document.page);
-                        self.editors.entry(id).or_default().bind_with_focus(
-                            document,
-                            self.generation,
-                            focus,
-                            focus_at_end,
-                        );
+                        let editor = self.editors.entry(id).or_default();
+                        editor.bind_with_focus(document, self.generation, focus, focus_at_end);
+                        editor.focus_cursor = focus_cursor;
                         if let Some(hist) = history
                             && let Some(editor) = self.editors.get_mut(&id)
                         {
@@ -348,7 +391,7 @@ impl NoteonApp {
                                 self.page_dialog = Some(id);
                             }
                             crate::domain::model::NewRecordOpenMode::FullPage => {
-                                self.set_mobile_screen(super::MobileScreen::Document);
+                                self.show_document_after_action();
                                 self.page_dialog = None;
                                 if self.selected != Some(id) {
                                     self.history.truncate(self.history_index + 1);
@@ -428,6 +471,13 @@ impl NoteonApp {
                             self.closing = false;
                         }
                         FailedOperation::Action => self.busy = false,
+                        FailedOperation::AssistantUndo => {
+                            self.busy = false;
+                            self.assistant.finish_undo(false);
+                        }
+                        FailedOperation::PageComment(page) => {
+                            crate::ui::page_comments::save_finished(context, page, false);
+                        }
                         FailedOperation::Document(generation) => {
                             if let Some((page, _)) = self.pending_documents.remove(&generation) {
                                 if self.selected == Some(page) {
@@ -449,6 +499,9 @@ impl NoteonApp {
                         }
                         FailedOperation::Database(page) => {
                             self.database_loading.remove(&page);
+                        }
+                        FailedOperation::DatabaseGalleryColumns(page) => {
+                            self.gallery_columns_save_finished(page, false);
                         }
                         FailedOperation::Search(generation)
                             if generation == self.search.generation =>
@@ -481,6 +534,135 @@ impl NoteonApp {
                     self.busy = false;
                 }
                 _ => {}
+            }
+        }
+    }
+
+    fn show_document_after_action(&mut self) {
+        if self.mobile_screen == MobileScreen::Assistant {
+            self.mobile_previous_screen = MobileScreen::Document;
+        } else {
+            self.set_mobile_screen(MobileScreen::Document);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::DATABASE_FILE;
+    use crate::storage::Repository;
+    use crate::ui::{Intent, assistant_panel, mobile};
+    use crate::worker::Action;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn assistant_stays_open_during_page_refresh_and_background_navigation() {
+        for mobile_mode in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let database = directory.path().join(DATABASE_FILE);
+            let mut repository = Repository::open(&database).unwrap();
+            let page = repository
+                .create_page(None, "Before assistant edit")
+                .unwrap();
+            let context = egui::Context::default();
+            mobile::set_mobile_mode(&context, mobile_mode);
+            let creation = eframe::CreationContext::_new_kittest(context.clone());
+            let mut app = NoteonApp::with_data_directory(&creation, Ok(directory.path().into()));
+            let initial = app
+                .worker
+                .as_ref()
+                .unwrap()
+                .events
+                .recv_timeout(Duration::from_secs(3))
+                .unwrap();
+            assert!(matches!(initial, Event::Ready { .. }));
+            app.ready = true;
+            app.sidebar.set_pages(repository.list_pages().unwrap());
+            app.set_mobile_screen(MobileScreen::Document);
+            app.selected = Some(page);
+            app.activate_page_tab(page, false);
+            app.editors
+                .entry(page)
+                .or_default()
+                .bind(repository.document(page).unwrap(), 0, None);
+            app.handle_intents(vec![Intent::ToggleAssistant], &context);
+            app.assistant.note(
+                crate::assistant::Role::Assistant,
+                "I am updating this page.",
+            );
+            app.assistant.chat_mut().input = "Follow-up draft".into();
+            let chat = app.assistant.current();
+            let screen = egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(if mobile_mode { 380.0 } else { 1100.0 }, 720.0),
+            );
+            let render = |app: &mut NoteonApp| {
+                let _ = context.run(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        ..Default::default()
+                    },
+                    |context| {
+                        app.receive_events(context);
+                        app.show(context);
+                    },
+                );
+            };
+            render(&mut app);
+
+            let mut tools = crate::assistant::tools::ToolHost::open(&database).unwrap();
+            tools
+                .call(
+                    "update_page",
+                    &serde_json::json!({ "page_id": page, "title": "After assistant edit" }),
+                )
+                .unwrap();
+            app.reload_workspace();
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                render(&mut app);
+                let refreshed = app
+                    .sidebar
+                    .page(page)
+                    .is_some_and(|row| row.title == "After assistant edit");
+                if refreshed
+                    && (mobile_mode
+                        || app.editors.get(&page).is_some_and(|editor| {
+                            editor
+                                .document
+                                .as_ref()
+                                .is_some_and(|doc| doc.page.title == "After assistant edit")
+                        }))
+                {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "Page did not refresh");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            if mobile_mode {
+                assert_eq!(app.mobile_screen, MobileScreen::Assistant);
+            } else {
+                assert!(app.assistant.open);
+                assert!(context.memory(|memory| memory.has_focus(assistant_panel::input_id(chat))));
+            }
+            assert_eq!(app.assistant.current(), chat);
+            assert_eq!(app.assistant.chat().input, "Follow-up draft");
+
+            app.action(Action::CreatePage(None));
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while app.busy {
+                assert!(Instant::now() < deadline, "Page creation did not finish");
+                render(&mut app);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert_ne!(app.selected, Some(page));
+            if mobile_mode {
+                assert_eq!(app.mobile_screen, MobileScreen::Assistant);
+                app.handle_intents(vec![Intent::ToggleAssistant], &context);
+                assert_eq!(app.mobile_screen, MobileScreen::Document);
+            } else {
+                assert!(app.assistant.open);
             }
         }
     }

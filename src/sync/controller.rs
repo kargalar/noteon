@@ -186,6 +186,7 @@ impl Controller {
                 prompt: request.prompt,
                 model: request.model.trim().to_owned(),
                 effort: request.effort.trim().to_owned(),
+                image_sizes: request.images.iter().map(Vec::len).collect(),
             };
             request_data.validate()?;
             let device = Device::open(&request.data_directory)?;
@@ -200,9 +201,31 @@ impl Controller {
             if cancel.load(Ordering::Acquire) {
                 return Ok(());
             }
-            channel.send(&Request::Assistant(request_data))?;
-            match channel.receive()? {
+            let message = if request.images.is_empty() {
+                Request::Assistant(request_data)
+            } else {
+                Request::AssistantWithImages(request_data)
+            };
+            channel.send(&message)?;
+            let response = channel.receive().map_err(|error| {
+                if request.images.is_empty() {
+                    error
+                } else {
+                    invalid(format!(
+                        "Could not start a session with images. Check that Noteon is up to date on the paired computer. {error}"
+                    ))
+                }
+            })?;
+            match response {
                 Response::AssistantReady => {
+                    for bytes in request.images {
+                        if cancel.load(Ordering::Acquire) {
+                            channel.finish_sending()?;
+                            channel.wait_for_peer_close();
+                            return Ok(());
+                        }
+                        channel.send_file(bytes.as_slice(), bytes.len() as u64)?;
+                    }
                     assistant::mobile(&mut channel, &mut tools, sender, cancel, &request.context)
                 }
                 Response::Error(message) => Err(invalid(message)),
@@ -580,6 +603,7 @@ enum Request {
     Finish,
     Confirm(Vec<Key>),
     Assistant(AssistantRequest),
+    AssistantWithImages(AssistantRequest),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -591,6 +615,8 @@ enum Response {
         scope_hash: String,
         versions: Vec<Version>,
         scope_keys: Option<Vec<Key>>,
+        #[serde(default)]
+        page_comments: bool,
     },
     Page(Option<Box<Snapshot>>),
     PagePatch(Option<Box<SnapshotPatch>>),
@@ -923,6 +949,7 @@ fn serve(server: &Server, stream: TcpStream) -> Result<()> {
                     scope_hash: delta.scope_hash,
                     versions: delta.versions,
                     scope_keys: delta.scope_keys,
+                    page_comments: true,
                 }
             }
             Request::Confirm(keys) => {
@@ -1078,7 +1105,7 @@ fn serve(server: &Server, stream: TcpStream) -> Result<()> {
                 channel.send(&Response::Finished(hashes))?;
                 break;
             }
-            Request::Assistant(request) => {
+            Request::Assistant(request) | Request::AssistantWithImages(request) => {
                 if !guard(&server.device).assistant_allowed(&peer)? {
                     Response::Error(
                         "Enable Codex for this phone in the computer's Sync window.".into(),
@@ -1203,6 +1230,7 @@ fn handle_push(
     if guard(&server.device).secret(peer)?.is_none() {
         return Err(invalid("The device was removed."));
     }
+    let uploaded_digest = snapshot.as_ref().map(Snapshot::digest).transpose()?;
     match server.runtime.apply(Update {
         key: args.key.clone(),
         expected: args.expected,
@@ -1219,7 +1247,7 @@ fn handle_push(
                 guard(&server.store).confirm_if_digest(
                     peer,
                     &args.key,
-                    result.digest.as_deref(),
+                    uploaded_digest.as_deref(),
                 )?;
                 *session_mutated = true;
                 if args.new_root {
@@ -1474,6 +1502,25 @@ struct SessionTotals {
     issue: Option<String>,
     clean: bool,
     confirmed: Vec<Key>,
+    page_comments: bool,
+}
+
+fn remember_push(
+    store: &mut SyncStore,
+    hub: &Key,
+    key: &Key,
+    local: Option<&str>,
+    remote: Option<&str>,
+    totals: &mut SessionTotals,
+) -> Result<()> {
+    if totals.page_comments && remote != local {
+        // The computer merged comments from both sides. Pull the merged page next pass.
+        store.remember(hub, key, local, local)?;
+        totals.clean = false;
+    } else {
+        store.remember(hub, key, local, remote)?;
+    }
+    Ok(())
 }
 
 fn flush_pulls(
@@ -1495,6 +1542,16 @@ fn flush_pulls(
             totals.clean = false;
         } else if applied.stale {
             totals.clean = false;
+        } else if totals.page_comments && applied.digest != remote.digest {
+            // The phone contributed comments; leave its merged snapshot pending for upload.
+            store.remember(
+                hub,
+                &remote.key,
+                remote.digest.as_deref(),
+                remote.digest.as_deref(),
+            )?;
+            totals.clean = false;
+            totals.changed += 1;
         } else {
             store.remember(
                 hub,
@@ -1541,6 +1598,7 @@ fn sync_session(
         scope_hash,
         versions,
         scope_keys,
+        page_comments,
     } = manifest
     else {
         return Err(invalid("Unexpected sync manifest."));
@@ -1556,6 +1614,7 @@ fn sync_session(
         issue: None,
         clean: true,
         confirmed: Vec::new(),
+        page_comments,
     };
     let mut handled_keys = HashSet::with_capacity(versions.len());
     let mut pending_pulls = Vec::new();
@@ -1610,7 +1669,14 @@ fn sync_session(
                 false,
             )? {
                 Transfer::Applied(digest) => {
-                    store.remember(hub, &remote.key, local.as_deref(), digest.as_deref())?;
+                    remember_push(
+                        store,
+                        hub,
+                        &remote.key,
+                        local.as_deref(),
+                        digest.as_deref(),
+                        &mut totals,
+                    )?;
                     totals.changed += 1;
                 }
                 Transfer::Stale => totals.clean = false,
@@ -1668,7 +1734,14 @@ fn sync_session(
             false,
         )? {
             Transfer::Applied(digest) => {
-                store.remember(hub, &key, local.as_deref(), digest.as_deref())?;
+                remember_push(
+                    store,
+                    hub,
+                    &key,
+                    local.as_deref(),
+                    digest.as_deref(),
+                    &mut totals,
+                )?;
                 totals.changed += 1;
             }
             Transfer::Stale => totals.clean = false,
@@ -1714,7 +1787,14 @@ fn sync_session(
             manual_roots.contains(&candidate.key),
         )? {
             Transfer::Applied(digest) => {
-                store.remember(hub, &candidate.key, Some(&local), digest.as_deref())?;
+                remember_push(
+                    store,
+                    hub,
+                    &candidate.key,
+                    Some(&local),
+                    digest.as_deref(),
+                    &mut totals,
+                )?;
                 if manual_roots.contains(&candidate.key) {
                     store.clear_phone_mark(&candidate.key)?;
                 }
@@ -2438,6 +2518,43 @@ mod tests {
         assert!(!mobile_dir.join("attachments").join(".noteon-sync").exists());
         assert_eq!(collect_files(&host_dir.join("attachments")).len(), 2);
         assert_eq!(collect_files(&mobile_dir.join("attachments")).len(), 2);
+
+        let phone_note = phone
+            .save_page_comment(phone_child, None, "Phone comment")
+            .unwrap();
+        thread::sleep(Duration::from_millis(25));
+        computer
+            .save_page_comment(child, None, "Computer comment")
+            .unwrap();
+        assert_eq!(synchronize(&mut phone_store), (1, None));
+        assert_eq!(synchronize(&mut phone_store), (1, None));
+        assert_eq!(synchronize(&mut phone_store), (0, None));
+        assert_eq!(phone.page_comments(phone_child).unwrap().len(), 2);
+        assert_eq!(computer.page_comments(child).unwrap().len(), 2);
+        phone
+            .save_page_comment(phone_child, Some(phone_note[0].id), "Edited phone comment")
+            .unwrap();
+        assert_eq!(synchronize(&mut phone_store), (1, None));
+        let edited = computer
+            .page_comments(child)
+            .unwrap()
+            .into_iter()
+            .find(|comment| comment.body == "Edited phone comment")
+            .unwrap();
+        assert_eq!(edited.created_at, phone_note[0].created_at);
+        assert!(edited.edited_at.is_some());
+        computer
+            .save_page_comment(child, None, "Second computer comment")
+            .unwrap();
+        thread::sleep(Duration::from_millis(25));
+        phone
+            .save_page_comment(phone_child, None, "Second phone comment")
+            .unwrap();
+        assert_eq!(synchronize(&mut phone_store), (1, None));
+        assert_eq!(synchronize(&mut phone_store), (1, None));
+        assert_eq!(synchronize(&mut phone_store), (0, None));
+        assert_eq!(phone.page_comments(phone_child).unwrap().len(), 4);
+        assert_eq!(computer.page_comments(child).unwrap().len(), 4);
 
         computer.trash_page(child).unwrap();
         assert!(synchronize(&mut phone_store).0 > 0);

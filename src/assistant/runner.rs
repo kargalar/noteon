@@ -30,6 +30,7 @@ pub enum RunEvent {
 
 pub struct RunRequest {
     pub prompt: String,
+    pub images: Vec<Vec<u8>>,
     pub data_directory: PathBuf,
     pub model: String,
     pub effort: String,
@@ -145,7 +146,12 @@ fn run(
     if cancellation.load(Ordering::Acquire) {
         return Err(Error::Invalid("Codex stopped.".into()));
     }
-    let mut child = spawn_codex(request, relay)?;
+    let image_directory = stage_images(&request.images)?;
+    let mut child = spawn_codex(
+        request,
+        relay,
+        image_directory.as_ref().map(tempfile::TempDir::path),
+    )?;
     let stdout = child
         .stdout
         .take()
@@ -201,29 +207,46 @@ fn wait_for_exit(shared: &Arc<Mutex<Option<Child>>>) -> Result<bool> {
 pub(crate) fn create_snapshot(data_directory: &Path) -> Result<PathBuf> {
     let directory = data_directory.join("ai-snapshots");
     std::fs::create_dir_all(&directory)?;
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.as_millis());
-    let path = directory.join(format!("before-{stamp}.sqlite"));
-    Repository::open(&data_directory.join(config::DATABASE_FILE))?.backup(&path)?;
-    prune_snapshots(&directory);
+    let key = hex::encode(crate::sync::random::<8>()?);
+    let path = directory.join(format!("before-{key}.sqlite"));
+    Repository::open(&data_directory.join(config::DATABASE_FILE))?
+        .backup_assistant_snapshot(&path, data_directory)?;
     Ok(path)
 }
 
-fn prune_snapshots(directory: &Path) {
-    const KEPT_SNAPSHOTS: usize = 20;
-    let Ok(entries) = std::fs::read_dir(directory) else {
-        return;
-    };
-    let mut files: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
-    files.sort();
-    let excess = files.len().saturating_sub(KEPT_SNAPSHOTS);
-    for path in files.into_iter().take(excess) {
-        let _ = std::fs::remove_file(path);
-    }
+pub(super) fn snapshot_path(directory: &Path, file: &str) -> Option<PathBuf> {
+    let key = file.strip_prefix("before-")?.strip_suffix(".sqlite")?;
+    (key.len() == 16 && key.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .then(|| directory.join("ai-snapshots").join(file))
 }
 
-fn spawn_codex(request: &RunRequest, relay: Option<(&str, &str, &str)>) -> Result<Child> {
+pub(super) fn discard_snapshot(path: &Path) {
+    let _ = std::fs::remove_file(path);
+    let _ = std::fs::remove_dir_all(path.with_extension("media"));
+}
+
+fn stage_images(images: &[Vec<u8>]) -> Result<Option<tempfile::TempDir>> {
+    if images.is_empty() {
+        return Ok(None);
+    }
+    let directory = tempfile::Builder::new()
+        .prefix("noteon-images-")
+        .tempdir()?;
+    for (index, image) in images.iter().enumerate() {
+        std::fs::write(image_path(directory.path(), index), image)?;
+    }
+    Ok(Some(directory))
+}
+
+fn image_path(directory: &Path, index: usize) -> PathBuf {
+    directory.join(format!("image-{index}.jpg"))
+}
+
+fn spawn_codex(
+    request: &RunRequest,
+    relay: Option<(&str, &str, &str)>,
+    image_directory: Option<&Path>,
+) -> Result<Child> {
     let executable = std::env::current_exe()?;
     let mut command = Command::new(locate_codex());
     command
@@ -269,6 +292,13 @@ fn spawn_codex(request: &RunRequest, relay: Option<(&str, &str, &str)>) -> Resul
     command
         .args(["-m", model])
         .args(["-c", &format!("model_reasoning_effort=\"{effort}\"")]);
+    if let Some(directory) = image_directory {
+        for index in 0..request.images.len() {
+            command.arg("--image").arg(image_path(directory, index));
+        }
+        // --image accepts multiple values. End its options before the stdin prompt.
+        command.arg("--");
+    }
     command
         .arg("-")
         .stdin(Stdio::piped())

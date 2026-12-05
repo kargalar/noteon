@@ -1,5 +1,6 @@
 ﻿#[cfg(target_os = "android")]
 pub mod android;
+pub(crate) mod touch;
 
 #[cfg(target_os = "android")]
 pub use android::FileDialog;

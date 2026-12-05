@@ -19,6 +19,7 @@ pub(super) fn show_menu(
     palette: Palette,
     widget_scope: Option<u64>,
     intents: &mut Vec<Intent>,
+    open_block_menu: bool,
 ) -> bool {
     let row_response = ui.interact(
         rect,
@@ -88,9 +89,9 @@ pub(super) fn show_menu(
         && let Some(pointer) = ui.ctx().pointer_interact_pos()
     {
         let side_zone = rect.width() * 0.22;
-        let placement = if pointer.x <= rect.left() + side_zone {
+        let placement = if !mobile && pointer.x <= rect.left() + side_zone {
             DropPlacement::Left
-        } else if pointer.x >= rect.right() - side_zone {
+        } else if !mobile && pointer.x >= rect.right() - side_zone {
             DropPlacement::Right
         } else if block.column_group.is_some() && !ui.input(|input| input.modifiers.shift) {
             if pointer.y < rect.center().y {
@@ -117,7 +118,15 @@ pub(super) fn show_menu(
                 Rect::from_min_max(rect.right_top() - vec2(side_zone, 0.0), rect.right_bottom())
             }
         };
-        ui.painter().rect_filled(preview, 4.0, palette.accent_soft);
+        ui.painter().rect_filled(
+            preview,
+            4.0,
+            if mobile {
+                palette.accent
+            } else {
+                palette.accent_soft
+            },
+        );
 
         let release_payload = row_response
             .dnd_release_payload::<(i64, Vec<i64>)>()
@@ -163,16 +172,20 @@ pub(super) fn show_menu(
         });
     let has_modifiers =
         ui.input(|input| input.modifiers.shift || input.modifiers.command || input.modifiers.ctrl);
-    if !bulk_selection_active
+    if open_block_menu {
+        ui.memory_mut(|memory| memory.open_popup(popup_id));
+    } else if !bulk_selection_active
         && !has_modifiers
-        && (handle.clicked() || handle.secondary_clicked() || right_clicked_on_row)
+        && (handle.clicked()
+            || handle.secondary_clicked() && !(mobile && handle.long_touched())
+            || right_clicked_on_row)
     {
         ui.memory_mut(|memory| memory.toggle_popup(popup_id));
     }
     crate::ui::menus::popup_below_widget(ui, popup_id, &handle, |ui| {
         ui.set_min_width(190.0);
         if is_page_link {
-            if ui.button("✏  Düzenle").clicked() {
+            if !mobile && ui.button("✏  Düzenle").clicked() {
                 ui.ctx().data_mut(|d| {
                     d.insert_temp(editing_id, true);
                     d.insert_temp(started_id, true);

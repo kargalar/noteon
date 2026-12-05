@@ -17,6 +17,7 @@ enum Entity {
     Block = 1,
     DatabaseProperty = 2,
     PageProperty = 3,
+    PageComment = 4,
 }
 
 impl Entity {
@@ -26,15 +27,17 @@ impl Entity {
             Self::Block => "blocks",
             Self::DatabaseProperty => "database_properties",
             Self::PageProperty => "custom_page_properties",
+            Self::PageComment => "page_comments",
         }
     }
 }
 
-const ENTITIES: [Entity; 4] = [
+const ENTITIES: [Entity; 5] = [
     Entity::Page,
     Entity::Block,
     Entity::DatabaseProperty,
     Entity::PageProperty,
+    Entity::PageComment,
 ];
 
 struct Table {
@@ -45,7 +48,7 @@ struct Table {
     references: &'static [(usize, Entity)],
 }
 
-const TABLES: [Table; 7] = [
+const TABLES: [Table; 8] = [
     Table {
         name: "pages",
         owner: "id",
@@ -94,6 +97,13 @@ const TABLES: [Table; 7] = [
         columns: "page_id,property_id,value",
         order: "property_id",
         references: &[(0, Entity::Page), (1, Entity::PageProperty)],
+    },
+    Table {
+        name: "page_comments",
+        owner: "page_id",
+        columns: "id,page_id,body,created_at,edited_at",
+        order: "created_at,id",
+        references: &[(0, Entity::PageComment), (1, Entity::Page)],
     },
 ];
 
@@ -148,6 +158,8 @@ pub(crate) struct SnapshotPatch {
     page_property_values: Vec<Row>,
     custom_page_properties: Vec<Row>,
     custom_page_property_values: Vec<Row>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    comments: Vec<Row>,
 }
 
 impl SnapshotPatch {
@@ -181,6 +193,7 @@ impl SnapshotPatch {
             }
         }
         Ok(Snapshot {
+            comments: self.comments,
             sections: [
                 self.pages,
                 blocks,
@@ -206,6 +219,8 @@ fn row_fingerprint(row: &Row) -> Result<u64> {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct Snapshot {
     sections: [Vec<Row>; 7],
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    comments: Vec<Row>,
 }
 
 impl Snapshot {
@@ -249,6 +264,7 @@ impl Snapshot {
             page_property_values: self.sections[4].clone(),
             custom_page_properties: self.sections[5].clone(),
             custom_page_property_values: self.sections[6].clone(),
+            comments: self.comments.clone(),
         })
     }
 
@@ -290,6 +306,10 @@ impl Snapshot {
             &(&page[..13], &page[14..], &self.sections[1..]),
         )
         .map_err(|error| invalid(error.to_string()))?;
+        if !self.comments.is_empty() {
+            serde_json::to_writer(&mut hasher, &self.comments)
+                .map_err(|error| invalid(error.to_string()))?;
+        }
         Ok(hex::encode(hasher.finalize()))
     }
 
@@ -1299,7 +1319,7 @@ pub(super) fn initialize(connection: &Connection) -> Result<()> {
             |row| row.get::<_, String>(0),
         )
         .ok()
-        .is_some_and(|value| value == "3");
+        .is_some_and(|value| value == "4");
     if initialized {
         return Ok(());
     }
@@ -1371,7 +1391,7 @@ pub(super) fn initialize(connection: &Connection) -> Result<()> {
         }
     }
     let _ = tx.execute(
-        "INSERT OR REPLACE INTO settings(key,value) VALUES('sync_init_version','3')",
+        "INSERT OR REPLACE INTO settings(key,value) VALUES('sync_init_version','4')",
         [],
     );
     tx.commit()?;
@@ -1528,8 +1548,10 @@ fn read_snapshot(
     id: i64,
     discovered: &mut Vec<assets::AssetRecord>,
 ) -> Result<Option<Snapshot>> {
-    let mut sections = std::array::from_fn(|_| Vec::new());
-    for (index, table) in TABLES.iter().enumerate() {
+    let mut sections: [Vec<Row>; 7] = std::array::from_fn(|_| Vec::new());
+    let mut comments = Vec::new();
+    let rows = sections.iter_mut().chain(std::iter::once(&mut comments));
+    for (index, (table, section)) in TABLES.iter().zip(rows).enumerate() {
         let sql = if index == 4 {
             "SELECT page_id,property_id,value FROM page_property_values WHERE page_id=?1
              UNION ALL SELECT page_id,property_id,value FROM sync_pending_values WHERE page_id=?1
@@ -1577,25 +1599,30 @@ fn read_snapshot(
                 }
             }
             transform_special(connection, data, index, &mut row, true, Some(discovered))?;
-            sections[index].push(row);
+            section.push(row);
         }
-        if index == 0 && sections[0].is_empty() {
+        if index == 0 && section.is_empty() {
             return Ok(None);
         }
         // Local numeric IDs can be allocated in a different order on each device.
         match index {
-            1 | 3 | 5 => sections[index].sort_by(|a, b| {
+            1 | 3 | 5 => section.sort_by(|a, b| {
                 let position = if index == 1 { 2 } else { 5 };
                 a[position]
                     .int()
                     .cmp(&b[position].int())
                     .then(a[0].text().cmp(&b[0].text()))
             }),
-            4 | 6 => sections[index].sort_by(|a, b| a[1].text().cmp(&b[1].text())),
+            4 | 6 => section.sort_by(|a, b| a[1].text().cmp(&b[1].text())),
+            7 => section.sort_by(|a, b| {
+                a[3].int()
+                    .cmp(&b[3].int())
+                    .then(a[0].text().cmp(&b[0].text()))
+            }),
             _ => {}
         }
     }
-    Ok(Some(Snapshot { sections }))
+    Ok(Some(Snapshot { sections, comments }))
 }
 
 fn transform_special(
@@ -1968,7 +1995,11 @@ fn write_snapshot(
     snapshot: Snapshot,
     host: bool,
 ) -> Result<()> {
-    for (index, (spec, records)) in TABLES.iter().zip(snapshot.sections).enumerate() {
+    let sections = snapshot
+        .sections
+        .into_iter()
+        .chain(std::iter::once(snapshot.comments));
+    for (index, (spec, records)) in TABLES.iter().zip(sections).enumerate() {
         let columns: Vec<_> = spec.columns.split(',').collect();
         let owner = columns
             .iter()
@@ -2019,7 +2050,7 @@ fn write_snapshot(
                     return Err(invalid("A synced page move would create a folder cycle."));
                 }
             }
-            if matches!(index, 1 | 3 | 5) {
+            if matches!(index, 1 | 3 | 5 | 7) {
                 let row_id = row[0]
                     .int()
                     .ok_or_else(|| invalid("Missing synced row identifier."))?;
@@ -2032,7 +2063,7 @@ fn write_snapshot(
                     .optional()?;
                 if let Some(actual) = actual_owner.filter(|owner| *owner != id) {
                     if index != 1 {
-                        return Err(invalid("The synced property belongs to another page."));
+                        return Err(invalid("The synced entry belongs to another page."));
                     }
                     if host
                         && let Some(key) = identity(connection, Entity::Page, actual)?
@@ -2059,7 +2090,9 @@ fn write_snapshot(
                     .ok_or_else(|| invalid("Invalid synced key."))
             })
             .collect::<Result<Vec<_>>>()?;
-        if index != 0 {
+        // Comment updates never delete comments. This also protects comments when receiving
+        // snapshots from a peer that does not include the comments field.
+        if index != 0 && index != 7 {
             let keep = serde_json::to_string(&keys).map_err(|error| invalid(error.to_string()))?;
             connection.execute(
                 &format!(
@@ -2121,7 +2154,14 @@ fn write_snapshot(
             .map(|column| format!("{}.{column} IS NOT excluded.{column}", spec.name))
             .collect::<Vec<_>>()
             .join(" OR ");
-        let sql = if diff_predicate.is_empty() {
+        let sql = if index == 7 {
+            // Independent comments are unioned. For the same comment, keep the latest edit.
+            "INSERT INTO page_comments(id,page_id,body,created_at,edited_at) VALUES (?,?,?,?,?)
+             ON CONFLICT(id) DO UPDATE SET body=excluded.body,edited_at=excluded.edited_at
+             WHERE (coalesce(excluded.edited_at,excluded.created_at),excluded.body) >
+                   (coalesce(page_comments.edited_at,page_comments.created_at),page_comments.body)"
+                .to_owned()
+        } else if diff_predicate.is_empty() {
             format!(
                 "INSERT INTO {} ({}) VALUES ({placeholders}) ON CONFLICT({}) DO NOTHING",
                 spec.name,
@@ -2508,7 +2548,7 @@ mod tests {
     }
 
     #[test]
-    fn migrates_sync_init_version_2_to_3_with_modified_at_and_triggers() {
+    fn upgrades_legacy_sync_metadata_with_modified_at_and_triggers() {
         use crate::domain::model::{PageEdit, SaveBatch};
 
         let dir = tempfile::tempdir().unwrap();
@@ -2575,7 +2615,7 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(version, "3");
+        assert_eq!(version, "4");
 
         let conflicts_exists: bool = repo
             .connection

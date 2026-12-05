@@ -1,6 +1,8 @@
+mod assistant_snapshots;
 mod blocks;
 mod databases;
 mod files;
+mod page_comments;
 mod page_properties;
 mod pages;
 mod schema;

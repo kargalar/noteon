@@ -147,7 +147,7 @@ pub fn show(
     rect: Rect,
     block: &mut Block,
     focus: bool,
-    focus_at_end: bool,
+    focus_cursor: Option<usize>,
     selected: bool,
     bulk_selection_active: bool,
     selected_blocks: &[BlockId],
@@ -159,7 +159,9 @@ pub fn show(
     find_query: Option<&str>,
     find_active_match: Option<(usize, usize)>,
     page_media: &[super::media::MediaGalleryItem],
+    open_block_menu: bool,
 ) -> bool {
+    let page_link_icon = page_link_icon.map(crate::ui::page_icon_text);
     let mut changed = show_menu(
         ui,
         rect,
@@ -170,7 +172,16 @@ pub fn show(
         palette,
         widget_scope,
         intents,
+        open_block_menu,
     );
+    let mut disabled_ui;
+    let ui = if open_block_menu {
+        // A long-press release belongs to the menu even if egui also reports a click.
+        disabled_ui = ui.new_child(egui::UiBuilder::new().max_rect(rect).disabled());
+        &mut disabled_ui
+    } else {
+        ui
+    };
     if block.kind == BlockKind::Database {
         return changed;
     }
@@ -194,7 +205,7 @@ pub fn show(
                 .filter(|title| !title.is_empty())
                 .unwrap_or("Untitled");
             let icon = linked_page
-                .map(|page| page.icon.as_str())
+                .map(|page| crate::ui::page_icon_text(&page.icon))
                 .filter(|icon| !icon.is_empty())
                 .unwrap_or("↗");
             let galley = ui.painter().layout(
@@ -213,7 +224,7 @@ pub fn show(
                     Intent::Open(page_id, None)
                 });
             }
-            response.persistent_context_menu(|ui| {
+            block_context_menu(&response, |ui| {
                 if ui.button("Open page").clicked() {
                     intents.push(Intent::Open(page_id, None));
                     ui.close_menu();
@@ -272,20 +283,20 @@ pub fn show(
             };
 
             let mobile = crate::ui::mobile::is_mobile(ui.ctx());
-            let edit_w = if mobile { 38.0 } else { 0.0 };
             let link_rect = Rect::from_min_max(
                 body.min + vec2(text_indent(block.kind), 2.0),
-                body.max - vec2(4.0 + edit_w, 2.0),
+                body.max - vec2(4.0, 2.0),
             );
             let link_id = block_widget_id("page-link-surface", block.id, widget_scope);
-            let hover_tip = if let Some(icon) = page_link_icon {
-                format!("'{icon} {display_title}' sayfasını aç (Düzenlemek için sağ tıkla)")
-            } else {
-                format!("'{display_title}' sayfasını aç (Düzenlemek için sağ tıkla)")
-            };
-            let link_resp = ui
-                .interact(link_rect, link_id, Sense::click())
-                .on_hover_text(hover_tip);
+            let mut link_resp = ui.interact(link_rect, link_id, Sense::click());
+            if !mobile {
+                let hover_tip = if let Some(icon) = page_link_icon {
+                    format!("'{icon} {display_title}' sayfasını aç (Düzenlemek için sağ tıkla)")
+                } else {
+                    format!("'{display_title}' sayfasını aç (Düzenlemek için sağ tıkla)")
+                };
+                link_resp = link_resp.on_hover_text(hover_tip);
+            }
 
             if link_resp.hovered() {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -339,22 +350,10 @@ pub fn show(
             if link_resp.clicked() || link_resp.middle_clicked() {
                 intents.push(Intent::OpenTitle(display_title.to_string()));
             }
-            if mobile {
-                let edit_rect = Rect::from_center_size(
-                    pos2(body.right() - 20.0, link_rect.center().y),
-                    vec2(34.0, 34.0),
-                );
-                if ui.put(edit_rect, egui::Button::new("✎")).clicked() {
-                    ui.ctx().data_mut(|d| {
-                        d.insert_temp(editing_id, true);
-                        d.insert_temp(started_id, true);
-                    });
-                }
-            }
 
-            link_resp.persistent_context_menu(|ui| {
+            block_context_menu(&link_resp, |ui| {
                 ui.set_min_width(170.0);
-                if ui.button("✏  Düzenle").clicked() {
+                if !mobile && ui.button("✏  Düzenle").clicked() {
                     ui.ctx().data_mut(|d| {
                         d.insert_temp(editing_id, true);
                         d.insert_temp(started_id, true);
@@ -472,7 +471,7 @@ pub fn show(
                 }
             }
 
-            link_resp.persistent_context_menu(|ui| {
+            block_context_menu(&link_resp, |ui| {
                 ui.set_min_width(170.0);
                 if ui.button("✏  Düzenle").clicked() {
                     ui.ctx().data_mut(|d| {
@@ -541,7 +540,8 @@ pub fn show(
                 TextInputOptions {
                     rect: text_rect,
                     focus: text_focus,
-                    focus_at_end,
+                    focus_cursor,
+                    merge_with_previous: !is_page_link && !is_file_link,
                     palette,
                     widget_scope,
                     highlight: FindHighlight {
@@ -863,6 +863,13 @@ fn show_decoration(ui: &mut Ui, body: Rect, block: &mut Block, palette: Palette)
         _ => {}
     }
     changed
+}
+
+fn block_context_menu(response: &egui::Response, add_contents: impl FnOnce(&mut Ui)) {
+    // Mobile long presses are resolved on release by the document's block gesture.
+    if !response.long_touched() || !crate::ui::mobile::is_mobile(&response.ctx) {
+        response.persistent_context_menu(add_contents);
+    }
 }
 
 pub(super) fn block_widget_id(

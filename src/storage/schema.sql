@@ -77,6 +77,7 @@ CREATE TABLE custom_page_property_values (
     value TEXT NOT NULL DEFAULT '',
     PRIMARY KEY(page_id, property_id)
 );
+{{page_comments}}
 CREATE VIRTUAL TABLE page_search USING fts5(title, content=pages, content_rowid=id, tokenize='unicode61 remove_diacritics 2');
 CREATE VIRTUAL TABLE block_search USING fts5(content, content=blocks, content_rowid=id, tokenize='unicode61 remove_diacritics 2');
 CREATE TRIGGER pages_ai AFTER INSERT ON pages BEGIN

@@ -115,3 +115,5 @@ The sidebar and editor virtualize long lists. Noteon loads page contents on dema
 ## License
 
 Noteon is licensed under the MIT License. See [LICENSE](LICENSE).
+
+See the [icon picker credits](assets/picker-icons.LICENSE.md) and the [Other icon font license](assets/other-icons.LICENSE.md) for bundled icon assets.

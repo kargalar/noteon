@@ -21,209 +21,14 @@ pub const ASSISTANT_PANEL_MIN_WIDTH: f32 = 280.0;
 pub const MIN_FONT_SCALE: f32 = 0.8;
 pub const MAX_FONT_SCALE: f32 = 1.5;
 pub const DEFAULT_FONT_SCALE: f32 = 1.0;
-pub const COLOR_ICONS: &[(&str, &str)] = &[
-    ("smile gülen gülümse", "😀"),
-    ("grin sırıtan", "😃"),
-    ("joy kahkaha sevinç", "😂"),
-    ("laugh gülme", "😆"),
-    ("wink göz kırpma", "😉"),
-    ("love aşık", "😍"),
-    ("heart eyes kalpli göz", "🥰"),
-    ("thinking düşünen", "🤔"),
-    ("idea fikir yıldızlı", "🤩"),
-    ("cool havalı gözlük", "😎"),
-    ("relaxed rahat mutlu", "😊"),
-    ("blush utangaç", "☺️"),
-    ("sunglasses bıyıklı gözlüklü", "🥸"),
-    ("sleep uyku", "😴"),
-    ("cry ağlayan", "😢"),
-    ("sad üzgün", "🙁"),
-    ("worried endişeli", "😟"),
-    ("angry kızgın", "😠"),
-    ("fire ateş alev", "🔥"),
-    ("heart kalp kırmızı", "❤️"),
-    ("orange heart turuncu kalp", "🧡"),
-    ("yellow heart sarı kalp", "💛"),
-    ("green heart yeşil kalp", "💚"),
-    ("blue heart mavi kalp", "💙"),
-    ("purple heart mor kalp", "💜"),
-    ("black heart siyah kalp", "🖤"),
-    ("white heart beyaz kalp", "🤍"),
-    ("broken heart kırık kalp", "💔"),
-    ("star yıldız", "⭐"),
-    ("glowing star parlayan yıldız", "🌟"),
-    ("shooting star kayan yıldız", "🌠"),
-    ("crescent hilal ay", "🌙"),
-    ("sun güneş", "☀️"),
-    ("cloud bulut", "☁️"),
-    ("rainbow gökkuşağı", "🌈"),
-    ("lightning şimşek yıldırım", "⚡"),
-    ("snowflake kar tanesi", "❄️"),
-    ("comet kuyruklu yıldız", "☄️"),
-    ("earth dünya gezegen", "🌍"),
-    ("moon dolunay ay", "🌕"),
-    ("flower çiçek", "🌸"),
-    ("blossom papatya çiçek", "🌼"),
-    ("rose gül", "🌹"),
-    ("tulip lale", "🌷"),
-    ("sunflower ayçiçeği", "🌻"),
-    ("four leaf clover dört yapraklı yonca", "🍀"),
-    ("leaf yaprak", "🍃"),
-    ("tree ağaç", "🌳"),
-    ("palm palmiye", "🌴"),
-    ("cactus kaktüs", "🌵"),
-    ("mushroom mantar", "🍄"),
-    ("herb ot bitki", "🌿"),
-    ("seedling filiz fidan", "🌱"),
-    ("maple leaf akçaağaç yaprağı", "🍁"),
-    ("cat kedi", "🐱"),
-    ("dog köpek", "🐶"),
-    ("fox tilki", "🦊"),
-    ("bear ayı", "🐻"),
-    ("panda panda", "🐼"),
-    ("koala koala", "🐨"),
-    ("lion aslan", "🦁"),
-    ("tiger kaplan", "🐯"),
-    ("rabbit tavşan", "🐰"),
-    ("mouse fare", "🐭"),
-    ("hamster hamster", "🐹"),
-    ("unicorn tekboynuz", "🦄"),
-    ("butterfly kelebek", "🦋"),
-    ("bee arı", "🐝"),
-    ("ladybug uğur böceği", "🐞"),
-    ("turtle kaplumbağa", "🐢"),
-    ("fish balık", "🐟"),
-    ("dolphin yunus", "🐬"),
-    ("whale balina", "🐳"),
-    ("octopus ahtapot", "🐙"),
-    ("bird kuş", "🐦"),
-    ("penguin penguen", "🐧"),
-    ("eagle kartal", "🦅"),
-    ("owl baykuş", "🦉"),
-    ("food yemek tabak", "🍽️"),
-    ("apple elma", "🍎"),
-    ("pear armut", "🍐"),
-    ("peach şeftali", "🍑"),
-    ("cherry kiraz", "🍒"),
-    ("strawberry çilek", "🍓"),
-    ("grapes üzüm", "🍇"),
-    ("watermelon karpuz", "🍉"),
-    ("lemon limon", "🍋"),
-    ("banana muz", "🍌"),
-    ("avocado avokado", "🥑"),
-    ("carrot havuç", "🥕"),
-    ("pizza pizza", "🍕"),
-    ("burger hamburger", "🍔"),
-    ("sushi suşi", "🍣"),
-    ("bread ekmek", "🍞"),
-    ("cake pasta kek", "🎂"),
-    ("cookie kurabiye", "🍪"),
-    ("coffee kahve", "☕"),
-    ("tea çay", "🍵"),
-    ("water su damla", "💧"),
-    ("sports futbol top", "⚽"),
-    ("basketball basketbol", "🏀"),
-    ("football amerikan futbolu", "🏈"),
-    ("baseball beyzbol", "⚾"),
-    ("tennis tenis", "🎾"),
-    ("volleyball voleybol", "🏐"),
-    ("gaming oyun konsol", "🎮"),
-    ("trophy kupa ödül", "🏆"),
-    ("medal madalya", "🏅"),
-    ("target hedef", "🎯"),
-    ("dice zar", "🎲"),
-    ("puzzle bulmaca yapboz", "🧩"),
-    ("music müzik nota", "🎵"),
-    ("notes notalar müzik", "🎶"),
-    ("guitar gitar", "🎸"),
-    ("piano piyano", "🎹"),
-    ("microphone mikrofon", "🎤"),
-    ("headphones kulaklık", "🎧"),
-    ("movie film sinema", "🎬"),
-    ("camera kamera fotoğraf", "📷"),
-    ("art sanat palet boya", "🎨"),
-    ("paintbrush fırça boya", "🖌️"),
-    ("book kitap", "📚"),
-    ("open book açık kitap", "📖"),
-    ("bookmark yer imi", "🔖"),
-    ("pencil kurşun kalem", "✏️"),
-    ("pen tükenmez kalem", "🖊️"),
-    ("notebook defter", "📓"),
-    ("memo not kağıt", "📝"),
-    ("paperclip ataş raptiye", "📎"),
-    ("folder klasör", "📁"),
-    ("file dosya sayfa", "📄"),
-    ("calendar takvim ajanda", "📅"),
-    ("clipboard pano", "📋"),
-    ("chart grafik pasta", "📊"),
-    ("graph grafik yükseliş", "📈"),
-    ("money para dolar torba", "💰"),
-    ("coin madeni para", "🪙"),
-    ("credit card kredi kartı", "💳"),
-    ("gift hediye", "🎁"),
-    ("package paket koli", "📦"),
-    ("key anahtar", "🔑"),
-    ("lock kilit", "🔒"),
-    ("link bağlantı link", "🔗"),
-    ("magnifier büyüteç arama", "🔍"),
-    ("light bulb ampul fikir", "💡"),
-    ("tools araçlar tamir çekiç", "🛠️"),
-    ("gear dişli ayarlar", "⚙️"),
-    ("computer bilgisayar laptop", "💻"),
-    ("desktop masaüstü bilgisayar ekran", "🖥️"),
-    ("phone telefon cep telefonu", "📱"),
-    ("robot robot", "🤖"),
-    ("rocket roket uzay", "🚀"),
-    ("car araba otomobil", "🚗"),
-    ("bicycle bisiklet", "🚲"),
-    ("airplane uçak seyahat", "✈️"),
-    ("train tren metro", "🚆"),
-    ("ship gemi vapur", "🚢"),
-    ("house ev yuva", "🏠"),
-    ("office ofis bina plaza", "🏢"),
-    ("school okul eğitim", "🏫"),
-    ("hospital hastane sağlık", "🏥"),
-    ("globe dünya küre internet", "🌐"),
-    ("pin raptiye konum pin", "📍"),
-    ("map harita", "🗺️"),
-    ("clock saat zaman", "🕒"),
-    ("hourglass kum saati", "⌛"),
-    ("check mark onay tik doğru", "✅"),
-    ("cross mark çarpı yanlış iptal", "❌"),
-    ("warning uyarı dikkat", "⚠️"),
-    ("question soru soru işareti", "❓"),
-    ("info bilgi", "ℹ️"),
-    ("exclamation ünlem", "❗"),
-    ("plus artı ekle", "➕"),
-    ("minus eksi çıkar", "➖"),
-    ("arrow ok yön sağ", "➡️"),
-    ("refresh yenile döngü", "🔄"),
-    ("search ara büyüteç", "🔎"),
-    ("crown taç kral kraliçe", "👑"),
-    ("glasses gözlük", "👓"),
-    ("clothing tişört giysi kıyafet", "👕"),
-    ("shoe ayakkabı spor", "👟"),
-    ("gift box kurdele fiyonk", "🎀"),
-    ("party kutlama parti şapka", "🎉"),
-    ("confetti konfeti kutlama", "🎊"),
-    ("balloon balon", "🎈"),
-    ("flag bayrak kırmızı bayrak", "🚩"),
-    ("pinwheel dönme dolap rüzgar gülü", "🎡"),
-    ("travel seyahat bavul valiz", "🧳"),
-    ("camping kamp çadır", "⛺"),
-    ("mountain dağ zirve", "⛰️"),
-    ("beach plaj kumsal sahil", "🏖️"),
-    ("wave dalga deniz sörf", "🌊"),
-    ("umbrella şemsiye yağmur", "☂️"),
-    ("rain yağmur bulut", "🌧️"),
-];
+pub const COLOR_ICONS: &[(&str, &str)] = include!("ui/icons/color.rs");
 
-pub const MONOCHROME_ICONS: &[(&str, &str)] = &[
+const LEGACY_MONOCHROME_ICONS: &[(&str, &str)] = &[
     ("sparkles", "✦"),
     ("four star", "✧"),
     ("page", "▤"),
     ("check", "☑"),
-    ("diamond", "◇"),
+    ("white diamond", "◇"),
     ("menu", "☰"),
     ("circle", "○"),
     ("star", "★"),
@@ -238,7 +43,6 @@ pub const MONOCHROME_ICONS: &[(&str, &str)] = &[
     ("ballot x", "☒"),
     ("empty box", "☐"),
     ("black diamond", "◆"),
-    ("white diamond", "◇"),
     ("lozenge", "◈"),
     ("hexagon", "⬡"),
     ("hexagon filled", "⬢"),
@@ -279,10 +83,28 @@ pub const MONOCHROME_ICONS: &[(&str, &str)] = &[
     ("asterisk", "※"),
 ];
 
+pub(crate) const MONOCHROME_GLYPHS: &[(&str, &str, &str)] = include!("ui/icons/monochrome.rs");
+
+pub const MONOCHROME_ICONS: &[(&str, &str)] = &{
+    let mut icons = [("", ""); LEGACY_MONOCHROME_ICONS.len() + MONOCHROME_GLYPHS.len()];
+    let mut index = 0;
+    while index < LEGACY_MONOCHROME_ICONS.len() {
+        icons[index] = LEGACY_MONOCHROME_ICONS[index];
+        index += 1;
+    }
+    let mut glyph_index = 0;
+    while glyph_index < MONOCHROME_GLYPHS.len() {
+        let (name, value, _) = MONOCHROME_GLYPHS[glyph_index];
+        icons[index + glyph_index] = (name, value);
+        glyph_index += 1;
+    }
+    icons
+};
+
 pub const PAGE_ICONS: &[(&str, &str)] = COLOR_ICONS;
 
 pub fn is_color_icon(icon: &str) -> bool {
-    COLOR_ICONS.iter().any(|(_, ic)| *ic == icon)
+    COLOR_ICONS.iter().any(|&(_, candidate)| candidate == icon)
 }
 
 #[derive(Clone, Copy)]
@@ -423,7 +245,12 @@ mod tests {
 
     #[test]
     fn test_all_color_icons_have_twemoji() {
-        for (name, icon) in COLOR_ICONS {
+        let mut seen = std::collections::HashSet::new();
+        for &(name, icon) in COLOR_ICONS {
+            assert!(
+                seen.insert(icon.replace('\u{fe0f}', "")),
+                "Duplicate: {name}"
+            );
             assert!(
                 crate::ui::emoji_image_source(icon).is_some(),
                 "Emoji for '{}' ({}) should resolve to a valid Twemoji SVG",
@@ -431,5 +258,6 @@ mod tests {
                 icon
             );
         }
+        assert!(seen.len() >= 194 * 5);
     }
 }

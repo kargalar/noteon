@@ -1,8 +1,8 @@
 use eframe::egui;
 
-use crate::assistant::{PageContext, Role};
+use crate::assistant::{PageContext, UndoTarget, runner};
 use crate::ui::assistant_panel::AssistantAction;
-use crate::worker::Action;
+use crate::worker::{Action, Request};
 
 use super::NoteonApp;
 
@@ -11,28 +11,36 @@ impl NoteonApp {
         if self.assistant.poll() {
             self.reload_workspace();
         }
-        if !self.assistant_pending || self.busy || self.closing {
+        if self.assistant.is_running()
+            || !(self.assistant.has_queued() || self.assistant.undo_pending())
+            || !self.ready
+            || self.busy
+            || self.closing
+            || self.allow_close
+            || context.input(|input| input.viewport().close_requested())
+            || self.saves.failed
+            || !self.pending_gallery_columns.is_empty()
+        {
             return;
         }
-        if self.saves.failed {
-            self.assistant_pending = false;
-            self.assistant.note(
-                Role::Error,
-                "Save the pending edits before using the assistant.",
-            );
-        } else if self.saves.is_idle() {
-            self.assistant_pending = false;
-            let page = self.active_page_context();
-            if cfg!(target_os = "android") {
-                self.assistant.submit_using(
-                    context,
-                    &self.data_directory,
-                    page,
-                    crate::sync::Controller::start_assistant,
-                );
-            } else {
-                self.assistant.submit(context, &self.data_directory, page);
+        self.flush(true);
+        if self.saves.is_idle() {
+            if self.assistant.undo_pending() {
+                if let Some(path) = self.assistant.start_undo() {
+                    self.busy = self.send(Request::Action(Action::RestoreSnapshot(path)));
+                    if !self.busy {
+                        self.assistant.finish_undo(false);
+                    }
+                }
+                return;
             }
+            let start = if cfg!(target_os = "android") {
+                crate::sync::Controller::start_assistant
+            } else {
+                runner::start
+            };
+            self.assistant
+                .start_next(context, &self.data_directory, start);
         }
     }
 
@@ -40,11 +48,8 @@ impl NoteonApp {
         for action in actions {
             match action {
                 AssistantAction::Send => self.send_assistant_request(),
-                AssistantAction::Stop => {
-                    self.assistant_pending = false;
-                    self.assistant.cancel();
-                }
-                AssistantAction::Undo => self.undo_assistant_changes(),
+                AssistantAction::Stop => self.assistant.cancel(),
+                AssistantAction::Undo(target) => self.undo_assistant_changes(target),
                 AssistantAction::Clear => self.assistant.clear(),
                 AssistantAction::Close => self.assistant.open = false,
                 AssistantAction::ToggleSettings => {
@@ -58,11 +63,10 @@ impl NoteonApp {
     }
 
     fn send_assistant_request(&mut self) {
-        if !self.ready || self.busy || self.closing || self.assistant.is_running() {
+        if !self.ready || self.closing || self.allow_close {
             return;
         }
-        self.flush(true);
-        self.assistant_pending = !self.assistant.input.trim().is_empty();
+        self.assistant.enqueue(self.active_page_context());
     }
 
     fn active_page_context(&self) -> Option<PageContext> {
@@ -74,23 +78,16 @@ impl NoteonApp {
         })
     }
 
-    fn undo_assistant_changes(&mut self) {
-        if self.busy || !self.ready || self.closing {
+    fn undo_assistant_changes(&mut self, target: UndoTarget) {
+        if !self.ready || self.closing || self.allow_close {
             return;
         }
-        self.flush(true);
-        let Some(snapshot) = self.assistant.pop_undo_snapshot() else {
-            return;
-        };
-        self.clear_loaded_views();
-        self.action_in_batch(Action::RestoreSnapshot(snapshot), true);
-        self.assistant.note(
-            Role::Activity,
-            "Restored the workspace to before the last AI change",
-        );
+        if let Err(error) = self.assistant.queue_undo(target, &self.data_directory) {
+            self.error = Some(error.to_string());
+        }
     }
 
-    fn reload_workspace(&mut self) {
+    pub(super) fn reload_workspace(&mut self) {
         self.flush(true);
         self.clear_loaded_views();
         self.action_in_batch(Action::Reload, true);

@@ -44,6 +44,7 @@ fn editor_with_icon(content: &str, count: usize, icon: &str) -> Editor {
                 })
                 .collect(),
             properties: Vec::new(),
+            comments: Vec::new(),
         },
         1,
         None,
@@ -74,22 +75,36 @@ fn frame(
     events: Vec<Event>,
     modifiers: Modifiers,
 ) -> Vec<Intent> {
+    frame_with_output(
+        context,
+        editor,
+        events,
+        modifiers,
+        egui::vec2(1280.0, 860.0),
+    )
+    .0
+}
+
+fn frame_with_output(
+    context: &egui::Context,
+    editor: &mut Editor,
+    events: Vec<Event>,
+    modifiers: Modifiers,
+    size: egui::Vec2,
+) -> (Vec<Intent>, egui::FullOutput) {
     let input = egui::RawInput {
-        screen_rect: Some(egui::Rect::from_min_size(
-            egui::Pos2::ZERO,
-            egui::vec2(1280.0, 860.0),
-        )),
+        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
         events,
         modifiers,
         ..Default::default()
     };
     let mut intents = Vec::new();
-    let _ = context.run(input, |context| {
+    let output = context.run(input, |context| {
         egui::CentralPanel::default().show(context, |ui| {
             intents.extend(editor.show(ui, Palette::new(false), &[]));
         });
     });
-    intents
+    (intents, output)
 }
 
 fn enter(modifiers: Modifiers) -> Event {
@@ -100,6 +115,16 @@ fn enter(modifiers: Modifiers) -> Event {
         repeat: false,
         modifiers,
     }
+}
+
+fn primary_click(pos: egui::Pos2) -> Vec<Event> {
+    let button = |pressed| Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    vec![Event::PointerMoved(pos), button(true), button(false)]
 }
 
 #[test]
@@ -195,6 +220,7 @@ fn embedded_tables_resize_the_containing_row_before_following_blocks_are_drawn()
                     id,
                     DatabaseData {
                         page_id: id,
+                        comments: Vec::new(),
                         title: format!("Table {id}"),
                         icon: String::new(),
                         view: DatabaseView::Table,
@@ -494,6 +520,51 @@ fn columns_stack_their_blocks_independently() {
 }
 
 #[test]
+fn ctrl_a_in_focused_title_selects_only_the_title() {
+    let title = "Başlık 🐦";
+    let title_id = egui::Id::new(("title", 1_i64));
+    for mobile in [false, true] {
+        for modifiers in [Modifiers::CTRL, Modifiers::COMMAND] {
+            let context = egui::Context::default();
+            noteon::ui::mobile::set_mobile_mode(&context, mobile);
+            let mut editor = editor("Block", 3);
+            editor.document.as_mut().unwrap().page.title = title.into();
+            frame(&context, &mut editor, Vec::new(), Modifiers::NONE);
+            context.memory_mut(|memory| memory.request_focus(title_id));
+            editor.selected_blocks.insert(1);
+            editor.anchor_block = Some(1);
+
+            frame(
+                &context,
+                &mut editor,
+                vec![Event::Key {
+                    key: Key::A,
+                    physical_key: Some(Key::A),
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                }],
+                modifiers,
+            );
+
+            assert!(context.memory(|memory| memory.has_focus(title_id)));
+            let endpoints = egui::text_edit::TextEditState::load(&context, title_id)
+                .unwrap()
+                .cursor
+                .char_range()
+                .unwrap()
+                .sorted();
+            assert_eq!(
+                endpoints.map(|cursor| cursor.index),
+                [0, title.chars().count()]
+            );
+            assert!(editor.selected_blocks.is_empty());
+            assert_eq!(editor.anchor_block, None);
+        }
+    }
+}
+
+#[test]
 fn ctrl_a_selects_all_blocks_including_unloaded_blocks() {
     for modifiers in [Modifiers::CTRL, Modifiers::COMMAND] {
         let context = egui::Context::default();
@@ -581,7 +652,7 @@ fn multiline_paste_creates_ordered_blocks_with_markdown_types() {
     let intents = frame(
         &context,
         &mut editor,
-        vec![Event::Paste("# Heading\r\n\r\nParagraph\r\n- Item\r\n- [x] Done\r\n```rust\r\nfirst();\r\nsecond();\r\n```".into())],
+        vec![Event::Paste("# Heading\r\n\r\nParagraph\r\nSecond line\r\n- Item\r\n- [x] Done\r\n```rust\r\nfirst();\r\nsecond();\r\n```".into())],
         Modifiers::NONE,
     );
     let first = &editor.cache.blocks[&0];
@@ -601,7 +672,7 @@ fn multiline_paste_creates_ordered_blocks_with_markdown_types() {
     assert_eq!(blocks.len(), 4);
     assert_eq!(
         (blocks[0].0, blocks[0].1.as_str()),
-        (BlockKind::Text, "Paragraph")
+        (BlockKind::Text, "Paragraph\nSecond line")
     );
     assert_eq!(
         (blocks[1].0, blocks[1].1.as_str()),
@@ -648,24 +719,62 @@ fn multiline_paste_replaces_unicode_selection_and_preserves_surrounding_styles()
         vec![Event::Paste("bir\niki".into())],
         Modifiers::NONE,
     );
-    assert_eq!(editor.cache.blocks[&0].content, "öbir");
+    assert_eq!(editor.cache.blocks[&0].content, "öbir\nikiç");
     assert_eq!(editor.cache.blocks[&0].text_styles[0].end, 1);
-    let blocks = intents
-        .iter()
-        .find_map(|intent| match intent {
-            Intent::Action(noteon::worker::Action::InsertBlocks { blocks, .. }) => Some(blocks),
-            _ => None,
-        })
-        .unwrap();
-    assert_eq!(blocks[0].1, "ikiç");
     assert_eq!(
-        blocks[0].3,
-        vec![TextStyleRange {
-            start: 3,
-            end: 4,
+        editor.cache.blocks[&0].text_styles[1],
+        TextStyleRange {
+            start: 8,
+            end: 9,
             style
-        }]
+        }
     );
+    assert!(
+        !intents
+            .iter()
+            .any(|intent| matches!(intent, Intent::Action(_)))
+    );
+}
+
+#[test]
+fn paste_replaces_single_or_multiple_selected_blocks_with_paragraphs() {
+    use noteon::worker::Action;
+    for selected in [vec![2], vec![2, 4]] {
+        let context = egui::Context::default();
+        let mut editor = editor("Existing", 5);
+        frame(&context, &mut editor, Vec::new(), Modifiers::NONE);
+        editor.selected_blocks.extend(selected.iter().copied());
+        let intents = frame(
+            &context,
+            &mut editor,
+            vec![Event::Paste(
+                "İlk dize\r\nİkinci dize\r\n \t\r\nSon dize".into(),
+            )],
+            Modifiers::CTRL,
+        );
+        let [(selection, blocks)] = intents
+            .iter()
+            .filter_map(|intent| match intent {
+                Intent::Action(Action::ReplaceBlocks {
+                    page: 1,
+                    selected_blocks,
+                    blocks,
+                }) => Some((selected_blocks, blocks)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()[..]
+        else {
+            panic!("expected a single replacement action");
+        };
+        assert_eq!(selection, &selected);
+        assert_eq!(
+            blocks
+                .iter()
+                .map(|block| block.content.as_str())
+                .collect::<Vec<_>>(),
+            ["İlk dize\nİkinci dize", "Son dize"]
+        );
+    }
 }
 
 #[test]
@@ -871,6 +980,68 @@ fn text_format_toolbar_dismisses_on_click_outside_and_escape() {
 }
 
 #[test]
+fn dragging_document_scrollbar_preserves_block_selection() {
+    let context = egui::Context::default();
+    let mut editor = editor("Scrollable block", 60);
+    editor.selected_blocks.extend([1, 2]);
+    let mut area_id = egui::Id::NULL;
+    let _ = context.run(egui::RawInput::default(), |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            area_id = ui.make_persistent_id(egui::Id::new(("document", 1_i64)));
+        });
+    });
+    for _ in 0..3 {
+        frame(&context, &mut editor, Vec::new(), Modifiers::NONE);
+    }
+    let scrollbar_id = area_id.with(1_usize);
+    let track = context.read_response(scrollbar_id).unwrap().rect;
+    let start = track.center_top() + egui::vec2(0.0, 24.0);
+    let end = start + egui::vec2(-510.0, 200.0);
+    let press = |pos, pressed| Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    frame(
+        &context,
+        &mut editor,
+        vec![Event::PointerMoved(start), press(start, true)],
+        Modifiers::NONE,
+    );
+    assert!(
+        context
+            .read_response(scrollbar_id)
+            .unwrap()
+            .is_pointer_button_down_on()
+    );
+    assert_eq!(editor.selected_blocks, [1, 2].into_iter().collect());
+
+    frame(
+        &context,
+        &mut editor,
+        vec![Event::PointerMoved(end)],
+        Modifiers::NONE,
+    );
+    assert!(context.is_being_dragged(scrollbar_id));
+    assert!(
+        egui::scroll_area::State::load(&context, area_id)
+            .unwrap()
+            .offset
+            .y
+            > 0.0
+    );
+
+    frame(
+        &context,
+        &mut editor,
+        vec![press(end, false)],
+        Modifiers::NONE,
+    );
+    assert_eq!(editor.selected_blocks, [1, 2].into_iter().collect());
+}
+
+#[test]
 fn marquee_drag_from_margin_selects_blocks_and_delete_removes_them() {
     let context = egui::Context::default();
     let mut editor = editor("Satır içeriği", 4);
@@ -928,6 +1099,288 @@ fn marquee_drag_from_margin_selects_blocks_and_delete_removes_them() {
 }
 
 #[test]
+fn clicking_blank_content_respects_page_width_on_desktop_and_mobile() {
+    use noteon::worker::Action;
+
+    for mobile in [false, true] {
+        let size = if mobile {
+            egui::vec2(390.0, 800.0)
+        } else {
+            egui::vec2(1280.0, 860.0)
+        };
+        for full_width in [false, true] {
+            let context = egui::Context::default();
+            noteon::ui::mobile::set_mobile_mode(&context, mobile);
+            let mut editor = editor("Existing block", 1);
+            editor.document.as_mut().unwrap().page.full_width = full_width;
+            let render = |editor: &mut Editor, events| {
+                frame_with_output(&context, editor, events, Modifiers::NONE, size).0
+            };
+            render(&mut editor, Vec::new());
+            let center_of = |name| {
+                context
+                    .read_response(egui::Id::new((name, 1_i64)))
+                    .unwrap()
+                    .rect
+                    .center()
+            };
+            let deep_blank = size.y - 25.0;
+            let block = center_of("row");
+            for (position, should_append) in [
+                (center_of("title"), false),
+                (block, false),
+                (egui::pos2(size.x / 2.0, deep_blank), true),
+                (egui::pos2(12.0, deep_blank), full_width),
+                (egui::pos2(size.x - 12.0, deep_blank), full_width),
+                (egui::pos2(12.0, block.y), full_width && !mobile),
+            ] {
+                let intents = render(&mut editor, primary_click(position));
+                assert_eq!(
+                    intents
+                        .iter()
+                        .filter(|intent| matches!(
+                            intent,
+                            Intent::Action(Action::AppendEmptyBlock(1))
+                        ))
+                        .count(),
+                    usize::from(should_append),
+                    "mobile={mobile}, full_width={full_width}, click={position:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn clicking_below_a_short_column_appends_and_focuses_the_offscreen_new_block() {
+    use noteon::storage::Repository;
+    use noteon::worker::{Action, Event as WorkerEvent, Request, Worker};
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("test.sqlite");
+    let mut repository = Repository::open(&path).unwrap();
+    let page = repository.create_page(None, "Page").unwrap();
+    let mut contents = vec![(BlockKind::Text, "Existing block".to_owned(), false); 60];
+    contents[0].1 = "Tall column\n".repeat(12);
+    repository.append_blocks(page, 1, &contents).unwrap();
+    let first_blocks = repository.blocks(page, 0, 2).unwrap();
+    let [short, tall] = [first_blocks[0].id, first_blocks[1].id];
+    repository
+        .group_blocks_in_columns(page, &[short, tall])
+        .unwrap();
+
+    let context = egui::Context::default();
+    let mut editor = Editor::default();
+    let document = repository.document(page).unwrap();
+    let old_len = document.outline.len();
+    editor.bind(document, 1, None);
+    editor
+        .cache
+        .insert(0, repository.blocks(page, 0, 40).unwrap());
+    frame(&context, &mut editor, Vec::new(), Modifiers::NONE);
+    let row = |block| {
+        context
+            .read_response(egui::Id::new(("row", block)))
+            .unwrap()
+            .rect
+    };
+    let short_rect = row(short);
+    let tail_y = short_rect.bottom() + 24.0;
+    assert!(tail_y < row(tall).bottom());
+    let intents = frame(
+        &context,
+        &mut editor,
+        primary_click(egui::pos2(short_rect.center().x, tail_y)),
+        Modifiers::NONE,
+    );
+    let action = intents
+        .into_iter()
+        .find_map(|intent| match intent {
+            Intent::Action(action @ Action::AppendEmptyBlock(id)) if id == page => Some(action),
+            _ => None,
+        })
+        .expect("blank space in the short column should append a block");
+
+    let worker = Worker::start(path, context.clone()).unwrap();
+    let receive = || {
+        worker
+            .events
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap()
+    };
+    assert!(matches!(receive(), WorkerEvent::Ready { .. }));
+    worker.send(Request::Action(action)).unwrap();
+    let WorkerEvent::ActionDone {
+        document: Some(document),
+        focus,
+        focus_at_end,
+        ..
+    } = receive()
+    else {
+        panic!("Expected the updated document");
+    };
+    assert_eq!(document.outline.len(), old_len + 1);
+    assert_eq!(focus, Some(old_len));
+    let new_block = document.outline.last().unwrap();
+    assert_eq!(new_block.kind, BlockKind::Text);
+    assert_eq!(new_block.chars, 0);
+    assert!(new_block.column_group.is_none());
+    let new_block_id = egui::Id::new(("block", new_block.id));
+    assert!(context.read_response(new_block_id).is_none());
+
+    editor.bind_with_focus(document, 2, focus, focus_at_end);
+    for intent in frame(&context, &mut editor, Vec::new(), Modifiers::NONE) {
+        if let Intent::LoadBlocks { start, .. } = intent {
+            editor
+                .cache
+                .insert(start, repository.blocks(page, start, 128).unwrap());
+        }
+    }
+    frame(&context, &mut editor, Vec::new(), Modifiers::NONE);
+    assert!(context.memory(|memory| memory.has_focus(new_block_id)));
+    assert!(
+        context
+            .screen_rect()
+            .intersects(context.read_response(new_block_id).unwrap().rect)
+    );
+}
+
+#[test]
+fn ctrl_marquee_toggles_blocks_relative_to_the_selection_at_press() {
+    let context = egui::Context::default();
+    let mut editor = editor("Block", 4);
+    editor.selected_blocks.extend([1, 3]);
+    frame(&context, &mut editor, Vec::new(), Modifiers::NONE);
+
+    let row_center = |block_id: i64| {
+        context
+            .read_response(egui::Id::new(("row", block_id)))
+            .unwrap()
+            .rect
+            .center()
+    };
+    let first = row_center(1);
+    let second = row_center(2);
+    let start = egui::pos2(24.0, first.y);
+    let press = |pos, pressed, modifiers| Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers,
+    };
+    frame(
+        &context,
+        &mut editor,
+        vec![
+            Event::PointerMoved(start),
+            press(start, true, Modifiers::CTRL),
+        ],
+        Modifiers::CTRL,
+    );
+    assert_eq!(editor.selected_blocks, [1, 3].into_iter().collect());
+
+    frame(
+        &context,
+        &mut editor,
+        vec![Event::PointerMoved(second)],
+        Modifiers::CTRL,
+    );
+    assert_eq!(editor.selected_blocks, [2, 3].into_iter().collect());
+
+    frame(&context, &mut editor, Vec::new(), Modifiers::CTRL);
+    assert_eq!(editor.selected_blocks, [2, 3].into_iter().collect());
+
+    frame(
+        &context,
+        &mut editor,
+        vec![Event::PointerMoved(first)],
+        Modifiers::NONE,
+    );
+    assert_eq!(editor.selected_blocks, [3].into_iter().collect());
+
+    frame(
+        &context,
+        &mut editor,
+        vec![press(second, false, Modifiers::NONE)],
+        Modifiers::NONE,
+    );
+    assert_eq!(editor.selected_blocks, [2, 3].into_iter().collect());
+
+    frame(
+        &context,
+        &mut editor,
+        vec![
+            Event::PointerMoved(start),
+            press(start, true, Modifiers::NONE),
+        ],
+        Modifiers::NONE,
+    );
+    frame(
+        &context,
+        &mut editor,
+        vec![press(second, false, Modifiers::NONE)],
+        Modifiers::NONE,
+    );
+    assert_eq!(editor.selected_blocks, [1, 2].into_iter().collect());
+}
+
+#[test]
+fn floating_block_selection_bar_updates_and_clears_selection() {
+    let bar_id = egui::Id::new(("block-selection-bar", 1_i64, None::<u64>));
+    let text_center = |output: &egui::FullOutput, label: &str| {
+        output.shapes.iter().find_map(|shape| {
+            let egui::Shape::Text(text) = &shape.shape else {
+                return None;
+            };
+            (text.galley.text() == label).then(|| text.pos + text.galley.size() / 2.0)
+        })
+    };
+
+    for mobile in [false, true] {
+        let context = egui::Context::default();
+        noteon::ui::mobile::set_mobile_mode(&context, mobile);
+        let size = if mobile {
+            egui::vec2(390.0, 800.0)
+        } else {
+            egui::vec2(1280.0, 860.0)
+        };
+        let render = |editor: &mut Editor, events| {
+            frame_with_output(&context, editor, events, Modifiers::NONE, size).1
+        };
+        let mut editor = editor("Block", 3);
+        editor.selected_blocks.extend([1, 2]);
+        editor.anchor_block = Some(1);
+        editor.touch_selecting = mobile;
+        render(&mut editor, Vec::new());
+        let output = render(&mut editor, Vec::new());
+        let bar = context.memory(|memory| memory.area_rect(bar_id)).unwrap();
+        assert!((bar.center().x - size.x / 2.0).abs() < 1.0);
+        assert!((0.0..50.0).contains(&(size.y - bar.bottom())));
+        assert!(bar.contains(text_center(&output, "2 blocks selected").unwrap()));
+
+        editor.selected_blocks.remove(&2);
+        let output = render(&mut editor, Vec::new());
+        assert!(text_center(&output, "1 block selected").is_some());
+        let close = text_center(&output, "×").unwrap();
+        let click = |pressed| Event::PointerButton {
+            pos: close,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        render(&mut editor, vec![Event::PointerMoved(close), click(true)]);
+        assert_eq!(editor.selected_blocks, [1].into_iter().collect());
+        render(&mut editor, vec![click(false)]);
+        assert!(editor.selected_blocks.is_empty());
+        assert_eq!(editor.anchor_block, None);
+        assert!(!editor.touch_selecting);
+
+        let output = render(&mut editor, Vec::new());
+        assert!(text_center(&output, "1 block selected").is_none());
+    }
+}
+
+#[test]
 fn ctrl_click_embedded_record_selects_only_the_record() {
     use noteon::domain::model::{DatabaseData, DatabaseRow, DatabaseView, DatabaseViewSettings};
     use noteon::ui::editor::DatabaseContext;
@@ -945,6 +1398,7 @@ fn ctrl_click_embedded_record_selects_only_the_record() {
         100,
         DatabaseData {
             page_id: 100,
+            comments: Vec::new(),
             title: "Table".into(),
             icon: String::new(),
             view: DatabaseView::Table,
@@ -1543,6 +1997,34 @@ fn empty_block_backspace_removes_block() {
 }
 
 #[test]
+fn backspace_merges_only_at_the_start_without_a_text_selection() {
+    use noteon::worker::Action;
+    for (start, end, merges) in [(0, 0, true), (0, 1, false), (2, 2, false)] {
+        let context = egui::Context::default();
+        let mut editor = editor("Metin", 2);
+        frame(&context, &mut editor, Vec::new(), Modifiers::NONE);
+        let id = egui::Id::new(("block", 2_i64));
+        context.memory_mut(|memory| memory.request_focus(id));
+        let mut state = egui::text_edit::TextEditState::load(&context, id).unwrap();
+        state
+            .cursor
+            .set_char_range(Some(egui::text::CCursorRange::two(
+                egui::text::CCursor::new(start),
+                egui::text::CCursor::new(end),
+            )));
+        state.store(&context, id);
+        let intents = frame(&context, &mut editor, vec![backspace()], Modifiers::NONE);
+        assert_eq!(
+            intents.iter().any(|intent| matches!(
+                intent,
+                Intent::Action(Action::MergeTextBlock { page: 1, block: 2 })
+            )),
+            merges
+        );
+    }
+}
+
+#[test]
 fn focused_block_ctrl_x_without_selection_cuts_entire_block() {
     let context = egui::Context::default();
     let mut editor = editor("Kesilecek blok metni", 1);
@@ -1555,6 +2037,90 @@ fn focused_block_ctrl_x_without_selection_cuts_entire_block() {
             .any(|intent| matches!(intent, Intent::Action(noteon::worker::Action::DeleteBlock { block, .. }) if *block == 1)),
         "Expected DeleteBlock intent on Ctrl+X without selection"
     );
+}
+
+#[test]
+fn new_page_title_is_empty_and_only_shows_the_hint_when_unfocused() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut repository =
+        noteon::storage::Repository::open(&directory.path().join("test.sqlite")).unwrap();
+    let page = repository.create_page(None, "").unwrap();
+    let title_id = egui::Id::new(("title", page));
+    for mobile in [false, true] {
+        let context = egui::Context::default();
+        noteon::ui::mobile::set_mobile_mode(&context, mobile);
+        noteon::ui::theme::configure(&context);
+        let mut editor = Editor::default();
+        editor.bind_with_focus(repository.document(page).unwrap(), 1, None, false);
+        let mut frame = |events| {
+            let mut intents = Vec::new();
+            let output = context.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        if mobile {
+                            egui::vec2(390.0, 800.0)
+                        } else {
+                            egui::vec2(1000.0, 800.0)
+                        },
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        intents = editor.show(ui, Palette::new(false), &[]);
+                    });
+                },
+            );
+            let rect = context.read_response(title_id).unwrap().rect;
+            let hint = output.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text)
+                    if text.galley.text() == "Untitled" && rect.contains(text.pos) =>
+                {
+                    Some(text.fallback_color)
+                }
+                _ => None,
+            });
+            (rect, hint, intents)
+        };
+        let (_, hint, _) = frame(Vec::new());
+        assert!(context.memory(|memory| memory.has_focus(title_id)));
+        assert!(hint.is_none());
+
+        context.memory_mut(|memory| memory.surrender_focus(title_id));
+        let (rect, hint, _) = frame(Vec::new());
+        assert!(hint.is_some_and(|color| (1..255).contains(&color.a())));
+
+        let pos = rect.center();
+        let (_, hint, _) = frame(vec![
+            Event::PointerMoved(pos),
+            Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+        ]);
+        assert!(context.memory(|memory| memory.has_focus(title_id)));
+        assert!(hint.is_none());
+        let (_, _, intents) = frame(vec![
+            Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            },
+            Event::Text("Başlığım".into()),
+        ]);
+        assert!(intents.iter().any(|intent| matches!(
+            intent,
+            Intent::PageChanged(edit) if edit.id == page && edit.title == "Başlığım"
+        )));
+        context.memory_mut(|memory| memory.surrender_focus(title_id));
+        let (_, hint, _) = frame(Vec::new());
+        assert!(hint.is_none());
+    }
 }
 
 #[test]
@@ -1631,7 +2197,10 @@ fn enter_creates_new_block_below() {
 
 #[test]
 fn enter_and_multiline_paste_keep_the_originating_column() {
-    for event in [enter(Modifiers::NONE), Event::Paste("First\nSecond".into())] {
+    for event in [
+        enter(Modifiers::NONE),
+        Event::Paste("First\n\nSecond".into()),
+    ] {
         let context = egui::Context::default();
         let mut editor = editor("Text", 2);
         for position in 0..2 {

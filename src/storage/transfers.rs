@@ -2,7 +2,11 @@ use std::collections::{HashMap, HashSet};
 
 use rusqlite::{OptionalExtension, Transaction, params};
 
-use super::{Repository, blocks::normalize_page_blocks, sql_index};
+use super::{
+    Repository,
+    blocks::{delete_block_rows, normalize_page_blocks},
+    read_usize, sql_index,
+};
 use crate::domain::model::{
     Block, BlockId, BlockKind, DatabaseViewSettings, PageId, parse_property_options,
     serialize_property_options,
@@ -18,8 +22,29 @@ impl Repository {
         replace_block: Option<BlockId>,
         blocks: &[Block],
     ) -> Result<()> {
+        self.paste_blocks_inner(page, position, replace_block, &[], blocks)?;
+        Ok(())
+    }
+
+    pub(crate) fn replace_selected_blocks(
+        &mut self,
+        page: PageId,
+        selection: &[BlockId],
+        blocks: &[Block],
+    ) -> Result<Option<usize>> {
+        self.paste_blocks_inner(page, 0, None, selection, blocks)
+    }
+
+    fn paste_blocks_inner(
+        &mut self,
+        page: PageId,
+        position: usize,
+        replace_block: Option<BlockId>,
+        selection: &[BlockId],
+        blocks: &[Block],
+    ) -> Result<Option<usize>> {
         if blocks.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
         let transaction = self.connection.transaction()?;
         let count: i64 = transaction.query_row(
@@ -27,7 +52,11 @@ impl Repository {
             [page],
             |row| row.get(0),
         )?;
-        let position = if let Some(block) = replace_block {
+        let (position, group, column, width) = if !selection.is_empty() {
+            let layout = selected_block_layout(&transaction, page, selection)?;
+            delete_block_rows(&transaction, page, selection)?;
+            layout
+        } else if let Some(block) = replace_block {
             let position = transaction.query_row(
                 "SELECT position FROM blocks WHERE id=?1 AND page_id=?2 AND kind='text' AND content=''",
                 params![block, page],
@@ -35,9 +64,14 @@ impl Repository {
             ).optional()?.ok_or_else(|| Error::Invalid("The destination block is no longer empty.".into()))?;
             transaction.execute("DELETE FROM blocks WHERE id=?1", [block])?;
             normalize_page_blocks(&transaction, page)?;
-            position
+            (position, None, 0, 1.0)
         } else {
-            sql_index(position.min(usize::try_from(count).unwrap_or(0)))?
+            (
+                sql_index(position.min(usize::try_from(count).unwrap_or(0)))?,
+                None,
+                0,
+                1.0,
+            )
         };
         let mut pages = HashMap::new();
         let mut properties = HashMap::new();
@@ -90,17 +124,24 @@ impl Repository {
             let styles = serde_json::to_string(&block.text_styles)
                 .map_err(|error| Error::Invalid(format!("Invalid text formatting: {error}")))?;
             transaction.execute(
-                "INSERT INTO blocks(page_id,position,kind,content,checked,media_width,text_styles) VALUES(?1,?2,?3,?4,?5,?6,?7)",
-                params![page, position + sql_index(offset)?, block.kind.as_str(), content, block.checked, block.media_width, styles],
+                "INSERT INTO blocks(page_id,position,kind,content,checked,media_width,text_styles,column_group,layout_column,column_width)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+                params![page, position + sql_index(offset)?, block.kind.as_str(), content, block.checked, block.media_width, styles, group, column, width],
             )?;
         }
+        let last_id = transaction.last_insert_rowid();
         normalize_page_blocks(&transaction, page)?;
+        let last_position = transaction.query_row(
+            "SELECT position FROM blocks WHERE id=?1",
+            [last_id],
+            |row| read_usize(row, 0),
+        )?;
         transaction.execute(
             "UPDATE pages SET updated_at=unixepoch() WHERE id=?1",
             [page],
         )?;
         transaction.commit()?;
-        Ok(())
+        Ok(Some(last_position))
     }
 
     /// Atomically move or clone complete page trees and insert page blocks at the destination.
@@ -111,6 +152,18 @@ impl Repository {
         position: Option<usize>,
         replace_block: Option<i64>,
         copy: bool,
+    ) -> Result<Vec<PageId>> {
+        self.transfer_pages_with_selection(pages, parent, position, replace_block, copy, &[])
+    }
+
+    pub(crate) fn transfer_pages_with_selection(
+        &mut self,
+        pages: &[PageId],
+        parent: Option<PageId>,
+        position: Option<usize>,
+        replace_block: Option<i64>,
+        copy: bool,
+        selection: &[BlockId],
     ) -> Result<Vec<PageId>> {
         if pages.is_empty() {
             return Err(Error::Invalid("Select at least one page.".into()));
@@ -173,7 +226,16 @@ impl Repository {
             .transpose()?
             .unwrap_or(false);
         let mut position = position.unwrap_or(usize::MAX);
-        if let Some(parent) = parent.filter(|_| !destination_is_database)
+        if !selection.is_empty() {
+            let parent = parent
+                .filter(|_| !destination_is_database)
+                .ok_or_else(|| Error::Invalid("The destination does not contain blocks.".into()))?;
+            let (start, _, _, _) = selected_block_layout(&transaction, parent, selection)?;
+            position = usize::try_from(start)
+                .map_err(|_| Error::Invalid("Invalid block position.".into()))?;
+            delete_block_rows(&transaction, parent, selection)?;
+            normalize_page_blocks(&transaction, parent)?;
+        } else if let Some(parent) = parent.filter(|_| !destination_is_database)
             && let Some(block) = replace_block
         {
             let actual_position = transaction.query_row(
@@ -245,6 +307,29 @@ impl Repository {
         transaction.commit()?;
         Ok(result)
     }
+}
+
+fn selected_block_layout(
+    transaction: &Transaction<'_>,
+    page: PageId,
+    selection: &[BlockId],
+) -> Result<(i64, Option<i64>, i64, f32)> {
+    let mut statement = transaction.prepare_cached(
+        "SELECT position,column_group,layout_column,column_width FROM blocks WHERE id=?1 AND page_id=?2",
+    )?;
+    let mut first = None;
+    for id in selection {
+        let layout = statement
+            .query_row(params![id, page], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })
+            .optional()?
+            .ok_or_else(|| Error::Invalid("The block selection changed.".into()))?;
+        if first.is_none_or(|(position, _, _, _)| layout.0 < position) {
+            first = Some(layout);
+        }
+    }
+    first.ok_or_else(|| Error::Invalid("Select at least one block.".into()))
 }
 
 fn remove_page_block(

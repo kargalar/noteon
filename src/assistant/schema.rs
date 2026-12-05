@@ -81,6 +81,22 @@ fn page_tools() -> Vec<Value> {
             &["page_id"],
         ),
         tool(
+            "list_page_images",
+            "Find the cover and image blocks on any Noteon page, including database and record pages. Use next_offset to list more image blocks.",
+            json!({
+                "page_id": page_id,
+                "offset": { "type": "integer", "minimum": 0, "description": "Number of image blocks to skip." },
+                "limit": { "type": "integer", "minimum": 1, "maximum": 100, "default": 50 }
+            }),
+            &["page_id"],
+        ),
+        tool(
+            "view_page_image",
+            "See the actual pixels of a Noteon page image. Pass an image block ID from list_page_images or read_page. Omit block_id to see the page cover.",
+            json!({ "page_id": page_id, "block_id": { "type": "integer" } }),
+            &["page_id"],
+        ),
+        tool(
             "create_page",
             "Create a page (optionally under parent_id) with optional icon (emoji) and Markdown body.",
             json!({ "title": { "type": "string" }, "parent_id": page_id, "icon": { "type": "string" }, "markdown": { "type": "string" } }),
@@ -91,6 +107,21 @@ fn page_tools() -> Vec<Value> {
             "Change a page's title, icon (emoji), favorite flag or priority (0-3).",
             json!({ "page_id": page_id, "title": { "type": "string" }, "icon": { "type": "string" }, "favorite": { "type": "boolean" }, "priority": { "type": "integer" } }),
             &["page_id"],
+        ),
+        tool(
+            "set_page_cover_image",
+            "Set a page cover from an existing Noteon image block or cover. Use null as the source to remove the cover.",
+            json!({
+                "page_id": page_id,
+                "source": { "anyOf": [
+                    { "type": "object", "properties": {
+                        "page_id": page_id,
+                        "block_id": { "type": "integer", "description": "Omit to use the source page's cover." }
+                    }, "required": ["page_id"] },
+                    { "type": "null" }
+                ] }
+            }),
+            &["page_id", "source"],
         ),
         tool(
             "move_page",
@@ -127,11 +158,11 @@ fn page_tools() -> Vec<Value> {
 
 fn block_tools() -> Vec<Value> {
     let page_id = json!({ "type": "integer" });
-    let block_kinds = json!({ "type": "string", "enum": ["text", "h1", "h2", "h3", "bullet", "numbered", "todo", "quote", "callout", "code", "divider"] });
+    let block_kinds = json!({ "type": "string", "enum": ["text", "h1", "h2", "h3", "bullet", "numbered", "todo", "quote", "callout", "code", "divider", "image"] });
     vec![
         tool(
             "insert_content",
-            "Insert Markdown (or explicit blocks) into a page at a position (default: end). Supports headings, lists, - [ ] to-dos, quotes, code fences.",
+            "Insert Markdown or explicit blocks at a page position (default: end). To reuse a Noteon image block, pass kind=image and its content path from read_page.",
             json!({ "page_id": page_id, "markdown": { "type": "string" }, "position": { "type": "integer" },
                     "blocks": { "type": "array", "items": { "type": "object", "properties": { "kind": block_kinds, "content": { "type": "string" }, "checked": { "type": "boolean" } } } } }),
             &["page_id"],
@@ -144,7 +175,7 @@ fn block_tools() -> Vec<Value> {
         ),
         tool(
             "update_blocks",
-            "Edit existing blocks by id: content, kind and/or checked. Setting content clears inline formatting of that block.",
+            "Edit existing blocks by id: content, kind and/or checked. To replace an image, use the content path of an existing Noteon image block from read_page.",
             json!({ "page_id": page_id, "edits": { "type": "array", "items": { "type": "object", "properties": { "block_id": { "type": "integer" }, "content": { "type": "string" }, "kind": block_kinds, "checked": { "type": "boolean" } }, "required": ["block_id"] } } }),
             &["page_id", "edits"],
         ),

@@ -4,7 +4,7 @@ use eframe::egui;
 use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect, vec2};
 use noteon::domain::model::{
     Block, BlockKind, BlockStub, DatabaseData, DatabaseProperty, DatabaseRow, DatabaseView,
-    DatabaseViewSettings, Document, Page, PageId, PageProperty, PropertyOption,
+    DatabaseViewSettings, Document, DropPlacement, Page, PageId, PageProperty, PropertyOption,
 };
 use noteon::ui::editor::Editor;
 use noteon::ui::mobile::set_mobile_mode;
@@ -107,6 +107,16 @@ fn click_events(pos: Pos2) -> Vec<Event> {
     ]
 }
 
+fn touch_event(phase: egui::TouchPhase, pos: Pos2) -> Event {
+    Event::Touch {
+        device_id: egui::TouchDeviceId(0),
+        id: egui::TouchId(0),
+        phase,
+        pos,
+        force: None,
+    }
+}
+
 fn make_page(id: PageId, parent_id: Option<PageId>, title: &str, sort_order: i64) -> Page {
     Page {
         id,
@@ -160,6 +170,7 @@ fn sample_database(view: DatabaseView) -> DatabaseData {
 
     DatabaseData {
         page_id: 1,
+        comments: Vec::new(),
         title: "Mobile DB".to_owned(),
         icon: String::new(),
         view,
@@ -234,7 +245,7 @@ fn run_database_frame_at(
                 ui,
                 data,
                 None,
-                &[],
+                true,
                 false,
                 palette,
                 &mut intents,
@@ -243,6 +254,426 @@ fn run_database_frame_at(
         });
     });
     (output, intents)
+}
+
+#[test]
+fn mobile_table_resizes_columns_from_header_grips() {
+    for (boundary, column) in [(140.0, "name"), (240.0, "created"), (320.0, "status")] {
+        let context = mobile_context();
+        let mut data = sample_database(DatabaseView::Table);
+        data.view_settings.table_name_width = Some(140.0);
+        data.view_settings.table_created_width = Some(100.0);
+        data.view_settings.table_column_widths.insert(101, 80.0);
+        let mut props = HashMap::new();
+        let mut titles = HashMap::new();
+        let mut values = HashMap::new();
+        let mut frame = |events| {
+            run_database_frame(
+                &context,
+                events,
+                &mut data,
+                &mut props,
+                &mut titles,
+                &mut values,
+            )
+        };
+        frame(Vec::new());
+        let (output, _) = frame(Vec::new());
+        let header = collect_text_rects(&output, "Aa  Name")[0];
+        let row = collect_text_rects(&output, "Alpha Task")[0];
+        let start = Pos2::new(
+            context.style().spacing.window_margin.leftf() + boundary,
+            header.center().y,
+        );
+        let end = start + vec2(24.0, 0.0);
+        frame(vec![
+            touch_event(egui::TouchPhase::Start, start),
+            Event::PointerMoved(start),
+            Event::PointerButton {
+                pos: start,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+        ]);
+        frame(vec![
+            touch_event(egui::TouchPhase::Move, end),
+            Event::PointerMoved(end),
+        ]);
+        let (output, intents) = frame(vec![
+            touch_event(egui::TouchPhase::End, end),
+            Event::PointerButton {
+                pos: end,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            },
+            Event::PointerGone,
+        ]);
+        assert!(
+            intents.iter().any(|intent| match intent {
+                Intent::Action(Action::SetDatabaseViewSettings { page: 1, settings }) =>
+                    match column {
+                        "name" => settings.table_name_width == Some(164.0),
+                        "created" => settings.table_created_width == Some(124.0),
+                        _ => settings.table_column_widths.get(&101) == Some(&104.0),
+                    },
+                _ => false,
+            }),
+            "resize from the {column} grip must save its new width"
+        );
+        assert_eq!(
+            collect_text_rects(&output, "Alpha Task")[0].left(),
+            row.left()
+        );
+    }
+}
+
+#[test]
+fn mobile_table_holding_a_column_header_opens_its_editor() {
+    for (header, width, sort_key) in [
+        ("Aa  Name", 140.0, "title"),
+        ("🕒  Created", 100.0, "created_at"),
+        ("◌  Status", 80.0, "101"),
+    ] {
+        let context = mobile_context();
+        let mut data = sample_database(DatabaseView::Table);
+        data.view_settings.table_name_width = Some(140.0);
+        data.view_settings.table_created_width = Some(100.0);
+        data.view_settings.table_column_widths.insert(101, 80.0);
+        let mut props = HashMap::new();
+        let mut titles = HashMap::new();
+        let mut values = HashMap::new();
+        let mut frame = |events, time| {
+            run_database_frame_at(
+                &context,
+                events,
+                Some(time),
+                &mut data,
+                &mut props,
+                &mut titles,
+                &mut values,
+            )
+        };
+        frame(Vec::new(), 0.0);
+        let (output, _) = frame(Vec::new(), 0.05);
+        assert!(collect_text_rects(&output, "⋯").is_empty());
+        let pos = collect_text_rects(&output, header)[0].center();
+        frame(
+            vec![
+                touch_event(egui::TouchPhase::Start, pos),
+                Event::PointerMoved(pos),
+                Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+            1.0,
+        );
+        frame(Vec::new(), 1.4);
+        let (held, _) = frame(Vec::new(), 1.45);
+        assert_eq!(
+            collect_text_rects(&held, "Column width").is_empty(),
+            sort_key == "101",
+            "{header} should wait for release when it can be dragged"
+        );
+        let (_, release) = frame(
+            vec![
+                touch_event(egui::TouchPhase::End, pos),
+                Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Modifiers::NONE,
+                },
+                Event::PointerGone,
+            ],
+            1.5,
+        );
+        let (output, _) = frame(Vec::new(), 1.55);
+        assert!(
+            !release
+                .iter()
+                .any(|intent| matches!(intent, Intent::Action(Action::SetDatabaseSort { .. })))
+        );
+        assert_eq!(
+            has_text_containing(&output, "EDIT PROPERTY"),
+            sort_key == "101"
+        );
+        let width_label = collect_text_rects(&output, &format!("{width:.0} px"))[0];
+        let plus = collect_text_rects(&output, "+")
+            .into_iter()
+            .find(|rect| (rect.center().y - width_label.center().y).abs() < 4.0)
+            .expect("width stepper")
+            .center();
+        let mut width_intents = Vec::new();
+        for (index, event) in click_events(plus).into_iter().enumerate() {
+            width_intents.extend(frame(vec![event], 1.7 + index as f64 * 0.05).1);
+        }
+        assert!(
+            width_intents.iter().any(|intent| match intent {
+                Intent::Action(Action::SetDatabaseViewSettings { page: 1, settings }) => {
+                    let next = Some(width + 24.0);
+                    match sort_key {
+                        "title" => settings.table_name_width == next,
+                        "created_at" => settings.table_created_width == next,
+                        _ => settings.table_column_widths.get(&101).copied() == next,
+                    }
+                }
+                _ => false,
+            }),
+            "{header} should save the new width"
+        );
+
+        let (mut output, _) = frame(Vec::new(), 2.0);
+        if sort_key == "101" {
+            let name = collect_text_rects(&output, "Status")[0].center();
+            for (index, event) in click_events(name).into_iter().enumerate() {
+                frame(vec![event], 2.1 + index as f64 * 0.05);
+            }
+            frame(vec![Event::Text(" updated".into())], 2.3);
+            let (edited, intents) = frame(
+                vec![Event::Key {
+                    key: egui::Key::Enter,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                }],
+                2.35,
+            );
+            assert!(intents.iter().any(|intent| matches!(
+                intent,
+                Intent::Action(Action::RenameDatabaseProperty { property: 101, name })
+                    if name.contains("updated")
+            )));
+            output = edited;
+        }
+        let sort = collect_text_rects(&output, "▼  Sort descending")[0].center();
+        let mut sort_intents = Vec::new();
+        for (index, event) in click_events(sort).into_iter().enumerate() {
+            sort_intents.extend(frame(vec![event], 2.5 + index as f64 * 0.05).1);
+        }
+        assert!(sort_intents.iter().any(|intent| matches!(
+            intent,
+            Intent::Action(Action::SetDatabaseSort { page: 1, key, descending: true })
+                if key == sort_key
+        )));
+    }
+}
+
+#[test]
+fn mobile_table_property_drag_requires_a_hold_and_reorders_across_visible_and_offscreen_columns() {
+    for (hold, reverse, scroll) in [
+        (false, true, false),
+        (true, false, false),
+        (true, true, false),
+        (true, false, true),
+    ] {
+        let context = mobile_context();
+        let mut data = sample_database(DatabaseView::Table);
+        data.sort_key = "title".to_owned();
+        data.view_settings.table_name_width = Some(140.0);
+        data.view_settings.table_show_created_at = false;
+        data.view_settings
+            .table_column_widths
+            .extend([(101, 100.0), (102, 100.0)]);
+        data.properties.push(DatabaseProperty {
+            id: 103,
+            name: "Extra".to_owned(),
+            kind: "text".to_owned(),
+            options: Vec::new(),
+        });
+        let mut props = HashMap::new();
+        let mut titles = HashMap::new();
+        let mut values = HashMap::new();
+        let mut frame = |events, time| {
+            run_database_frame_at(
+                &context,
+                events,
+                Some(time),
+                &mut data,
+                &mut props,
+                &mut titles,
+                &mut values,
+            )
+        };
+        frame(Vec::new(), 0.0);
+        let (initial, _) = frame(Vec::new(), 0.05);
+        let status = collect_text_rects(&initial, "◌  Status")[0];
+        let start = Pos2::new(if reverse { 285.0 } else { 185.0 }, status.center().y);
+        let end = Pos2::new(
+            if scroll {
+                377.0
+            } else if reverse {
+                170.0
+            } else {
+                315.0
+            },
+            start.y,
+        );
+        frame(
+            vec![
+                touch_event(egui::TouchPhase::Start, start),
+                Event::PointerMoved(start),
+                Event::PointerButton {
+                    pos: start,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+            1.0,
+        );
+        if hold {
+            frame(Vec::new(), 1.4);
+        }
+        let (dragged, drag_intents) = frame(
+            vec![
+                touch_event(egui::TouchPhase::Move, end),
+                Event::PointerMoved(end),
+            ],
+            if hold { 1.45 } else { 1.1 },
+        );
+        assert!(drag_intents.is_empty());
+        assert!(collect_text_rects(&dragged, "Column width").is_empty());
+        if hold {
+            assert_eq!(
+                collect_text_rects(&dragged, "◌  Status")[0].left(),
+                status.left()
+            );
+        }
+        if scroll {
+            for step in 0..24 {
+                let (_, intents) = frame(Vec::new(), 1.5 + f64::from(step) / 60.0);
+                assert!(intents.is_empty());
+            }
+        }
+
+        let (released, intents) = frame(
+            vec![
+                touch_event(egui::TouchPhase::End, end),
+                Event::PointerButton {
+                    pos: end,
+                    button: PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Modifiers::NONE,
+                },
+                Event::PointerGone,
+            ],
+            2.0,
+        );
+        assert!(collect_text_rects(&released, "Column width").is_empty());
+        if hold {
+            let (expected_property, expected_target) = if reverse {
+                (102, 101)
+            } else if scroll {
+                (101, 103)
+            } else {
+                (101, 102)
+            };
+            assert!(
+                matches!(intents.as_slice(), [Intent::Action(Action::ReorderDatabaseProperty {
+                database: 1, property, target, after,
+            })] if (*property, *target, *after) == (expected_property, expected_target, !reverse))
+            );
+        } else {
+            assert!(intents.is_empty());
+            assert!(collect_text_rects(&released, "◌  Status")[0].left() < status.left());
+        }
+    }
+}
+
+#[test]
+fn mobile_table_swipes_follow_the_gesture_axis_throughout_the_table() {
+    for (origin, delta) in [
+        ("Aa  Name", vec2(-26.0, 0.0)),
+        ("Alpha Task", vec2(-26.0, -3.0)),
+        ("Done", vec2(-26.0, 0.0)),
+        ("+ New", vec2(-26.0, 0.0)),
+        ("Count 40", vec2(-26.0, 0.0)),
+        ("Alpha Task", vec2(-2.0, -24.0)),
+    ] {
+        let context = mobile_context();
+        let mut data = sample_database(DatabaseView::Table);
+        data.view_settings.table_show_created_at = false;
+        data.properties[0].kind = "text".to_owned();
+        for id in 13..50 {
+            let mut row = data.rows[0].clone();
+            row.page.id = id;
+            row.page.title = format!("Task {id}");
+            data.rows.push(row);
+        }
+        let mut props = HashMap::new();
+        let mut titles = HashMap::new();
+        let mut values = HashMap::new();
+        let mut frame = |events| {
+            run_database_frame(
+                &context,
+                events,
+                &mut data,
+                &mut props,
+                &mut titles,
+                &mut values,
+            )
+        };
+        frame(Vec::new());
+        let (output, _) = frame(Vec::new());
+        let row = collect_text_rects(&output, "Alpha Task")[0];
+        let start = collect_text_rects(&output, origin).last().unwrap().center();
+        let end = start + delta;
+        frame(vec![
+            touch_event(egui::TouchPhase::Start, start),
+            Event::PointerMoved(start),
+            Event::PointerButton {
+                pos: start,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+        ]);
+        frame(vec![
+            touch_event(egui::TouchPhase::Move, end),
+            Event::PointerMoved(end),
+        ]);
+        let (output, _) = frame(Vec::new());
+        let shifted = collect_text_rects(&output, "Alpha Task")[0];
+        assert!(!has_text_containing(&output, "Column width"));
+        if delta.x.abs() > delta.y.abs() {
+            assert!(
+                shifted.left() < row.left() - 16.0,
+                "swiping from {origin} must scroll the table"
+            );
+            assert_eq!(shifted.top(), row.top());
+        } else {
+            assert!(
+                shifted.top() < row.top() - 16.0,
+                "vertical swipe must scroll the rows"
+            );
+            assert_eq!(shifted.left(), row.left());
+        }
+        let (_, intents) = frame(vec![
+            touch_event(egui::TouchPhase::End, end),
+            Event::PointerButton {
+                pos: end,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            },
+            Event::PointerGone,
+        ]);
+        assert!(!intents.iter().any(|intent| matches!(
+            intent,
+            Intent::Open(..)
+                | Intent::Action(
+                    Action::SetDatabaseViewSettings { .. }
+                        | Action::ReorderDatabaseRecords { .. }
+                        | Action::CreateDatabaseRecord(_)
+                )
+        )));
+    }
 }
 
 #[test]
@@ -869,6 +1300,70 @@ fn mobile_gallery_single_tap_opens_record_and_clamps_columns() {
 }
 
 #[test]
+fn mobile_gallery_pinch_accumulates_and_keeps_the_record_closed() {
+    let context = mobile_context();
+    let mut data = sample_database(DatabaseView::Gallery);
+    let page = data.page_id;
+    let mut prop_drafts = HashMap::new();
+    let mut title_drafts = HashMap::new();
+    let mut value_drafts = HashMap::new();
+    let mut frame = |events| {
+        run_database_frame(
+            &context,
+            events,
+            &mut data,
+            &mut prop_drafts,
+            &mut title_drafts,
+            &mut value_drafts,
+        )
+    };
+    frame(Vec::new());
+    let (output, _) = frame(Vec::new());
+    let first = collect_text_rects(&output, "Alpha Task")[0].center();
+    let second = |phase, distance| Event::Touch {
+        device_id: egui::TouchDeviceId(0),
+        id: egui::TouchId(1),
+        phase,
+        pos: first + vec2(distance, 0.0),
+        force: None,
+    };
+    let primary = |pressed| Event::PointerButton {
+        pos: first,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    use egui::TouchPhase::{End, Move, Start};
+    frame(vec![
+        touch_event(Start, first),
+        Event::PointerMoved(first),
+        primary(true),
+    ]);
+    frame(vec![second(Start, 70.0)]);
+    for distance in [75.0, 80.0] {
+        assert!(frame(vec![second(Move, distance)]).1.is_empty());
+    }
+    let (_, intents) = frame(vec![second(Move, 90.0)]);
+    assert!(matches!(
+        intents.as_slice(),
+        [Intent::Action(Action::SetDatabaseGalleryColumns { page: id, columns: 1 })] if *id == page
+    ));
+    let (_, intents) = frame(vec![second(Move, 65.0)]);
+    assert!(matches!(
+        intents.as_slice(),
+        [Intent::Action(Action::SetDatabaseGalleryColumns { page: id, columns: 2 })] if *id == page
+    ));
+    frame(vec![second(End, 65.0)]);
+    let (_, intents) = frame(vec![
+        touch_event(End, first),
+        primary(false),
+        Event::PointerGone,
+    ]);
+    assert!(intents.is_empty());
+    assert_eq!(data.gallery_columns, 2);
+}
+
+#[test]
 fn mobile_board_uses_group_tabs_single_tap_and_card_menu() {
     let context = mobile_context();
     let mut data = sample_database(DatabaseView::Board);
@@ -1017,6 +1512,315 @@ fn run_editor_frame(
     (output, intents)
 }
 
+fn mobile_block_test_editor(link: bool) -> Editor {
+    let mut page = make_page(1, None, "Mobile document", 0);
+    let blocks: Vec<_> = (0..24)
+        .map(|position| Block {
+            id: position as i64 + 1,
+            page_id: 1,
+            position,
+            kind: BlockKind::Text,
+            content: if link && position == 0 {
+                "↗ Linked destination".to_owned()
+            } else {
+                format!("Block {position}")
+            },
+            text_styles: Vec::new(),
+            checked: false,
+            column_group: None,
+            column_index: 0,
+            media_width: 1.0,
+        })
+        .collect();
+    page.block_count = blocks.len();
+    let outline = blocks
+        .iter()
+        .map(|block| BlockStub {
+            id: block.id,
+            kind: BlockKind::Text,
+            chars: block.content.chars().count(),
+            lines: 1,
+            column_group: None,
+            column_index: 0,
+            column_width: 1.0,
+            media_width: 1.0,
+        })
+        .collect();
+    let mut editor = Editor::default();
+    editor.bind(
+        Document {
+            page,
+            outline,
+            properties: Vec::new(),
+            comments: Vec::new(),
+        },
+        1,
+        None,
+    );
+    editor.cache.insert(0, blocks);
+    editor
+}
+
+fn run_mobile_block_frame(
+    context: &egui::Context,
+    editor: &mut Editor,
+    time: f64,
+    events: Vec<Event>,
+) -> (egui::FullOutput, Vec<Intent>) {
+    let mut intents = Vec::new();
+    let output = context.run(mobile_input_at(events, time), |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            intents = editor.show(ui, Palette::new(false), &[]);
+        });
+    });
+    (output, intents)
+}
+
+#[test]
+fn mobile_subpage_link_opens_from_the_right_side_without_an_edit_button() {
+    let context = mobile_context();
+    let mut editor = mobile_block_test_editor(true);
+    let (output, _) = run_editor_frame(&context, Vec::new(), &mut editor);
+    assert!(collect_text_rects(&output, "✎").is_empty());
+    let link = context
+        .read_response(egui::Id::new(("page-link-surface", 1_i64)))
+        .unwrap()
+        .rect;
+    let start = link.right_center() - vec2(18.0, 0.0);
+    let mut intents = Vec::new();
+    for event in click_events(start) {
+        intents.extend(run_editor_frame(&context, vec![event], &mut editor).1);
+    }
+    assert!(intents.iter().any(|intent| {
+        matches!(intent, Intent::OpenTitle(title) if title == "Linked destination")
+    }));
+}
+
+#[test]
+fn mobile_block_hold_release_opens_menu_and_hold_drag_reorders() {
+    for (hold_time, drag, link) in [(0.45, false, true), (0.9, false, false), (0.9, true, false)] {
+        let context = mobile_context();
+        let mut editor = mobile_block_test_editor(link);
+        let mut frame = |time, events| run_mobile_block_frame(&context, &mut editor, time, events);
+        frame(0.0, Vec::new());
+        let (output, _) = frame(0.1, Vec::new());
+        let source = if link {
+            "↗  Linked destination"
+        } else {
+            "Block 0"
+        };
+        let start = collect_text_rects(&output, source)[0].center();
+        let target = collect_text_rects(&output, "Block 2")[0];
+        let end = if drag {
+            target.center() + vec2(0.0, 12.0)
+        } else {
+            start
+        };
+        frame(
+            1.0,
+            vec![
+                touch_event(egui::TouchPhase::Start, start),
+                Event::PointerMoved(start),
+                Event::PointerButton {
+                    pos: start,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+        frame(1.4, Vec::new());
+        let (held_output, held_intents) = frame(1.0 + hold_time, Vec::new());
+        assert!(!has_text_containing(&held_output, "BLOCK TYPE"));
+        assert!(!has_text_containing(&held_output, "Yukarı taşı"));
+        assert!(held_intents.is_empty());
+        if drag {
+            let (output, intents) = frame(
+                2.0,
+                vec![
+                    touch_event(egui::TouchPhase::Move, end),
+                    Event::PointerMoved(end),
+                ],
+            );
+            assert!(!has_text_containing(&output, "BLOCK TYPE"));
+            assert_eq!(
+                collect_text_rects(&output, "Block 2")[0].top(),
+                target.top()
+            );
+            assert!(
+                !intents
+                    .iter()
+                    .any(|intent| matches!(intent, Intent::Action(Action::ArrangeBlocks { .. })))
+            );
+        }
+        let release_at = if drag { 2.05 } else { 1.0 + hold_time + 0.02 };
+        let (_, intents) = frame(
+            release_at,
+            vec![
+                touch_event(egui::TouchPhase::End, end),
+                Event::PointerButton {
+                    pos: end,
+                    button: PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Modifiers::NONE,
+                },
+                Event::PointerGone,
+            ],
+        );
+        let (output, _) = frame(release_at + 0.03, Vec::new());
+        assert_eq!(has_text_containing(&output, "BLOCK TYPE"), !drag);
+        if link {
+            assert!(collect_text_rects(&output, "✏  Düzenle").is_empty());
+        }
+        assert!(
+            !intents
+                .iter()
+                .any(|intent| matches!(intent, Intent::OpenTitle(_)))
+        );
+        assert_eq!(
+            intents
+                .iter()
+                .filter(|intent| matches!(
+                    intent,
+                    Intent::Action(Action::ArrangeBlocks {
+                        page: 1,
+                        sources,
+                        target: 3,
+                        placement: DropPlacement::After,
+                    }) if sources == &[1]
+                ))
+                .count(),
+            usize::from(drag)
+        );
+    }
+}
+
+#[test]
+fn mobile_block_touch_scrolls_on_swipe_and_near_drag_edges() {
+    for hold in [false, true] {
+        let context = mobile_context();
+        let mut editor = mobile_block_test_editor(false);
+        let mut frame = |time, events| run_mobile_block_frame(&context, &mut editor, time, events);
+        frame(0.0, Vec::new());
+        let (output, _) = frame(0.1, Vec::new());
+        let block = collect_text_rects(&output, "Block 6")[0];
+        let start = block.center();
+        let end = if hold {
+            Pos2::new(start.x, 834.0)
+        } else {
+            start - vec2(0.0, 100.0)
+        };
+        frame(
+            1.0,
+            vec![
+                touch_event(egui::TouchPhase::Start, start),
+                Event::PointerMoved(start),
+                Event::PointerButton {
+                    pos: start,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+        let mut time = 1.08;
+        if hold {
+            time = 1.45;
+            frame(time, Vec::new());
+        }
+        frame(
+            time + 0.02,
+            vec![
+                touch_event(egui::TouchPhase::Move, end),
+                Event::PointerMoved(end),
+            ],
+        );
+        for step in 1..=8 {
+            frame(time + 0.02 + step as f64 * 0.05, Vec::new());
+        }
+        let (output, _) = frame(time + 0.45, Vec::new());
+        assert!(collect_text_rects(&output, "Block 6")[0].top() < block.top() - 20.0);
+        let (output, intents) = frame(
+            time + 0.48,
+            vec![
+                touch_event(
+                    if hold {
+                        egui::TouchPhase::Cancel
+                    } else {
+                        egui::TouchPhase::End
+                    },
+                    end,
+                ),
+                Event::PointerButton {
+                    pos: end,
+                    button: PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Modifiers::NONE,
+                },
+                Event::PointerGone,
+            ],
+        );
+        assert!(!has_text_containing(&output, "BLOCK TYPE"));
+        assert!(
+            !intents
+                .iter()
+                .any(|intent| matches!(intent, Intent::Action(Action::ArrangeBlocks { .. })))
+        );
+    }
+}
+
+#[test]
+fn swiping_a_focused_mobile_block_hands_off_to_kinetic_page_scrolling() {
+    let context = mobile_context();
+    let mut editor = mobile_block_test_editor(false);
+    let mut frame = |step, events| {
+        run_mobile_block_frame(&context, &mut editor, f64::from(step) / 60.0, events).0
+    };
+    frame(0, Vec::new());
+    let text_id = egui::Id::new(("block", 9_i64));
+    context.memory_mut(|memory| memory.request_focus(text_id));
+    let output = frame(1, Vec::new());
+    let measure = |output: &egui::FullOutput| collect_text_rects(output, "Block 8")[0].top();
+    let start = collect_text_rects(&output, "Block 8")[0].center();
+    let button = |pos, pressed| Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    frame(
+        2,
+        vec![
+            touch_event(egui::TouchPhase::Start, start),
+            Event::PointerMoved(start),
+            button(start, true),
+        ],
+    );
+    let mut position = start;
+    for step in 3..=6 {
+        position.y -= 16.0;
+        frame(
+            step,
+            vec![
+                touch_event(egui::TouchPhase::Move, position),
+                Event::PointerMoved(position),
+            ],
+        );
+    }
+    // The native input hook delivers PointerGone in the pass after the touch release.
+    let release = frame(
+        7,
+        vec![
+            touch_event(egui::TouchPhase::End, position),
+            button(position, false),
+        ],
+    );
+    assert!(measure(&release) < measure(&output) - 50.0);
+    let first = frame(8, vec![Event::PointerGone]);
+    let later = frame(9, Vec::new());
+    assert!(measure(&later) < measure(&first) && measure(&first) < measure(&release));
+}
+
 #[test]
 fn mobile_editor_shows_header_actions_stacks_columns_and_evaluates_number_on_blur() {
     let context = mobile_context();
@@ -1058,6 +1862,7 @@ fn mobile_editor_shows_header_actions_stacks_columns_and_evaluates_number_on_blu
             page,
             outline,
             properties,
+            comments: Vec::new(),
         },
         1,
         None,
@@ -1221,6 +2026,93 @@ fn mobile_sidebar_uses_touch_row_height_and_move_into_menu() {
 }
 
 #[test]
+fn mobile_sidebar_scrolls_large_move_menu_without_laying_out_every_destination() {
+    let context = mobile_context();
+    let mut sidebar = Sidebar::default();
+    let mut trashed_child = make_page(3, Some(1), "Trashed child", 0);
+    trashed_child.trashed_by = Some(3);
+    let mut pages = vec![
+        make_page(1, None, "Source", 0),
+        make_page(2, Some(1), "Child", 0),
+        trashed_child,
+        make_page(4, Some(3), "Grandchild", 0),
+        make_page(10, None, "Destination folder", 1),
+    ];
+    pages.extend((11..=2010).map(|id| make_page(id, Some(10), &format!("Destination {id}"), id)));
+    sidebar.set_pages(pages);
+    let palette = Palette::new(false);
+    let mut frame = |events| {
+        let mut intents = Vec::new();
+        let mut layouts = 0;
+        let output = context.run(mobile_input(events), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                intents.extend(sidebar.show(ui, None, false, palette, true));
+                layouts = ui.fonts(|fonts| fonts.num_galleys_in_cache());
+            });
+        });
+        (output, intents, layouts)
+    };
+
+    frame(Vec::new());
+    let (output, _, _) = frame(Vec::new());
+    for event in click_events(collect_text_rects(&output, "…")[0].center()) {
+        frame(vec![event]);
+    }
+    let (output, _, _) = frame(Vec::new());
+    let menu_item = collect_text_rects(&output, "📁  Move into page…")[0].center();
+    for event in click_events(menu_item) {
+        frame(vec![event]);
+    }
+    let (output, _, layouts) = frame(Vec::new());
+    assert!(collect_text_rects(&output, "Child").is_empty());
+    assert!(collect_text_rects(&output, "Trashed child").is_empty());
+    assert!(collect_text_rects(&output, "Grandchild").is_empty());
+    assert!(layouts < 100, "menu laid out {layouts} text runs");
+
+    let start = collect_text_rects(&output, "Destination 14")[0].center();
+    let end = start - vec2(0.0, 225.0);
+    frame(vec![
+        touch_event(egui::TouchPhase::Start, start),
+        Event::PointerMoved(start),
+        Event::PointerButton {
+            pos: start,
+            button: PointerButton::Primary,
+            pressed: true,
+            modifiers: Modifiers::NONE,
+        },
+    ]);
+    frame(vec![
+        touch_event(egui::TouchPhase::Move, end),
+        Event::PointerMoved(end),
+    ]);
+    for _ in 0..12 {
+        frame(Vec::new());
+    }
+    frame(vec![
+        touch_event(egui::TouchPhase::End, end),
+        Event::PointerButton {
+            pos: end,
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        },
+        Event::PointerGone,
+    ]);
+    let (output, _, _) = frame(Vec::new());
+    assert!(collect_text_rects(&output, "Destination 11").is_empty());
+    let destination = collect_text_rects(&output, "Destination 22")[0].center();
+    let mut intents = Vec::new();
+    for event in click_events(destination) {
+        intents.extend(frame(vec![event]).1);
+    }
+    assert!(
+        intents
+            .iter()
+            .any(|intent| matches!(intent, Intent::Action(Action::MovePage(1, Some(22)))))
+    );
+}
+
+#[test]
 fn mobile_page_properties_stay_compact_and_whole_page_scrolls() {
     let context = mobile_context();
     let mut page = make_page(1, None, "Scrollable Mobile Page", 0);
@@ -1296,6 +2188,7 @@ fn mobile_page_properties_stay_compact_and_whole_page_scrolls() {
             page,
             outline,
             properties,
+            comments: Vec::new(),
         },
         1,
         None,
@@ -1309,11 +2202,10 @@ fn mobile_page_properties_stay_compact_and_whole_page_scrolls() {
     }
     let output = output.expect("warm-up frame");
 
-    let title_y_before = collect_text_rects(&output, "Scrollable Mobile Page")
-        .first()
-        .expect("page title")
-        .min
-        .y;
+    let title_rects = collect_text_rects(&output, "Scrollable Mobile Page");
+    assert_eq!(title_rects.len(), 2, "breadcrumb and page title");
+    let breadcrumb_rect = title_rects[0];
+    let title_y_before = title_rects[1].min.y;
     let props_header_y = collect_text_rects(&output, "▾  PROPERTIES  ·  5")
         .first()
         .expect("properties header")
@@ -1367,8 +2259,10 @@ fn mobile_page_properties_stay_compact_and_whole_page_scrolls() {
         &mut editor,
     );
     let (scrolled_output, _) = run_editor_frame(&context, Vec::new(), &mut editor);
-    let title_moved_up = collect_text_rects(&scrolled_output, "Scrollable Mobile Page")
-        .first()
+    let scrolled_titles = collect_text_rects(&scrolled_output, "Scrollable Mobile Page");
+    assert_eq!(scrolled_titles.first(), Some(&breadcrumb_rect));
+    let title_moved_up = scrolled_titles
+        .get(1)
         .is_none_or(|r| r.min.y < title_y_before - 100.0);
     assert!(
         title_moved_up,
@@ -1521,6 +2415,7 @@ fn mobile_image_block_opens_zoomable_fullscreen_lightbox_and_closes_on_escape() 
             page,
             outline,
             properties: Vec::new(),
+            comments: Vec::new(),
         },
         1,
         None,
@@ -1605,7 +2500,7 @@ fn mobile_image_block_opens_zoomable_fullscreen_lightbox_and_closes_on_escape() 
 
     // Navigate to next image via › button -> shows tall.png (2 / 2) and resets zoom to 100%.
     let next_pos = collect_text_rects(&zoomed_out, "›")
-        .first()
+        .last()
         .expect("next gallery button")
         .center();
     for event in click_events(next_pos) {
@@ -1677,6 +2572,7 @@ fn mobile_corrupt_image_shows_error_instead_of_spinning() {
             page,
             outline,
             properties: Vec::new(),
+            comments: Vec::new(),
         },
         1,
         None,
@@ -1740,6 +2636,7 @@ fn mobile_media_menu_updates_size_and_shows_actions() {
             page,
             outline,
             properties: Vec::new(),
+            comments: Vec::new(),
         },
         1,
         None,
@@ -1833,6 +2730,7 @@ fn mobile_video_block_renders_touch_play_control() {
             page,
             outline,
             properties: Vec::new(),
+            comments: Vec::new(),
         },
         1,
         None,

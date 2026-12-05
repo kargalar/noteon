@@ -3,7 +3,8 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::domain::model::{BlockKind, PROPERTY_TYPES};
 use crate::error::{Error, Result};
 
-const SCHEMA_VERSION: i32 = 15;
+const SCHEMA_VERSION: i32 = 16;
+const PAGE_COMMENTS_SCHEMA: &str = include_str!("page_comments.sql");
 
 pub fn migrate(connection: &Connection) -> Result<()> {
     let version: i32 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
@@ -18,6 +19,7 @@ pub fn migrate(connection: &Connection) -> Result<()> {
     if version == 0 {
         let schema = include_str!("schema.sql")
             .replace("{{property_types}}", &property_type_values())
+            .replace("{{page_comments}}", PAGE_COMMENTS_SCHEMA)
             .replace("{{schema_version}}", &SCHEMA_VERSION.to_string());
         connection.execute_batch(&schema)?;
         return Ok(());
@@ -203,6 +205,12 @@ pub fn migrate(connection: &Connection) -> Result<()> {
     if version <= 14 {
         migrate_property_types(connection)?;
     }
+    if version <= 15 {
+        let transaction = connection.unchecked_transaction()?;
+        transaction.execute_batch(PAGE_COMMENTS_SCHEMA)?;
+        transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        transaction.commit()?;
+    }
     Ok(())
 }
 
@@ -287,7 +295,7 @@ fn migrate_property_types(connection: &Connection) -> Result<()> {
                 "Property migration found invalid references.".into(),
             ));
         }
-        transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        transaction.pragma_update(None, "user_version", 15)?;
         transaction.commit()?;
         Ok(())
     })();
@@ -345,6 +353,29 @@ fn imported_attachment_path(content: &str) -> Option<std::path::PathBuf> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn existing_pages_get_an_empty_comment_list_when_migrated() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workspace.sqlite");
+        let connection = Connection::open(&path).unwrap();
+        let schema = include_str!("schema.sql")
+            .replace("{{property_types}}", &property_type_values())
+            .replace("{{schema_version}}", "15")
+            .replace("{{page_comments}}", "");
+        connection.execute_batch(&schema).unwrap();
+        connection
+            .execute("INSERT INTO pages(id,title) VALUES(1,'Existing page')", [])
+            .unwrap();
+        drop(connection);
+
+        let mut repository = crate::storage::Repository::open(&path).unwrap();
+        assert!(repository.document(1).unwrap().comments.is_empty());
+        repository
+            .save_page_comment(1, None, "First comment")
+            .unwrap();
+        assert_eq!(repository.document(1).unwrap().comments.len(), 1);
+    }
+
     fn legacy_property_schema() -> String {
         include_str!("schema.sql")
             .replace(
@@ -352,6 +383,7 @@ mod tests {
                 "'text','number','date','status','select','multi-select','checkbox'",
             )
             .replace("{{schema_version}}", "14")
+            .replace("{{page_comments}}", "")
     }
 
     #[test]

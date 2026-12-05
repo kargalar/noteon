@@ -1,4 +1,4 @@
-use rusqlite::{OptionalExtension, Row, params};
+use rusqlite::{OptionalExtension, Row, Transaction, params};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -45,6 +45,16 @@ impl Repository {
         source: &Path,
         data_directory: &Path,
     ) -> Result<BlockKind> {
+        let (kind, destination) = self.store_media_file(page, source, data_directory)?;
+        self.insert_media_block(page, position, column_anchor, kind, &destination)
+    }
+
+    pub(crate) fn store_media_file(
+        &self,
+        page: PageId,
+        source: &Path,
+        data_directory: &Path,
+    ) -> Result<(BlockKind, std::path::PathBuf)> {
         let kind = BlockKind::from_media_path(source).ok_or_else(|| {
             Error::Invalid("This file type is not supported as an image or video.".into())
         })?;
@@ -64,7 +74,7 @@ impl Repository {
             let _ = std::fs::remove_file(&destination);
             return Err(error.into());
         }
-        self.insert_media_block(page, position, column_anchor, kind, &destination)
+        Ok((kind, destination))
     }
 
     pub(crate) fn import_clipboard_image(
@@ -75,13 +85,7 @@ impl Repository {
         image: &image::RgbaImage,
         data_directory: &Path,
     ) -> Result<BlockKind> {
-        let destination = self.media_destination(page, "png", data_directory)?;
-        if let Err(error) = image.save(&destination) {
-            let _ = std::fs::remove_file(&destination);
-            return Err(Error::Invalid(format!(
-                "Could not save clipboard image: {error}"
-            )));
-        }
+        let destination = self.store_clipboard_image(page, image, data_directory)?;
         self.insert_media_block(
             page,
             position,
@@ -89,6 +93,22 @@ impl Repository {
             BlockKind::Image,
             &destination,
         )
+    }
+
+    pub(crate) fn store_clipboard_image(
+        &self,
+        page: PageId,
+        image: &image::RgbaImage,
+        data_directory: &Path,
+    ) -> Result<std::path::PathBuf> {
+        let destination = self.media_destination(page, "png", data_directory)?;
+        if let Err(error) = image.save(&destination) {
+            let _ = std::fs::remove_file(&destination);
+            return Err(Error::Invalid(format!(
+                "Could not save clipboard image: {error}"
+            )));
+        }
+        Ok(destination)
     }
 
     pub(crate) fn replace_block_media(
@@ -443,6 +463,7 @@ impl Repository {
             page,
             outline,
             properties: self.page_properties(id)?,
+            comments: self.page_comments(id)?,
         })
     }
 
@@ -459,6 +480,39 @@ impl Repository {
                 read_block,
             )?
             .collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub(crate) fn page_image_blocks(
+        &self,
+        page: PageId,
+        offset: i64,
+        limit: i64,
+    ) -> Result<Vec<(BlockId, i64, String)>> {
+        let mut statement = self.connection.prepare_cached(
+            "SELECT id,position,content FROM blocks WHERE page_id=?1 AND kind='image' ORDER BY position LIMIT ?2 OFFSET ?3",
+        )?;
+        Ok(statement
+            .query_map(params![page, limit, offset], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub(crate) fn page_image_block_path(&self, page: PageId, id: BlockId) -> Result<Option<String>> {
+        Ok(self.connection.query_row(
+            "SELECT content FROM blocks WHERE page_id=?1 AND id=?2 AND kind='image'",
+            params![page, id],
+            |row| row.get(0),
+        ).optional()?)
+    }
+
+    pub(crate) fn references_page_image(&self, path: &str) -> Result<bool> {
+        Ok(self.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM blocks WHERE kind='image' AND content=?1
+             UNION ALL SELECT 1 FROM pages WHERE cover_image=?1)",
+            [path],
+            |row| row.get(0),
+        )?)
     }
 
     pub fn page_snapshot(&self, page_id: PageId) -> Result<PageSnapshot> {
@@ -689,38 +743,7 @@ impl Repository {
             return Ok(());
         }
         let transaction = self.connection.transaction()?;
-        {
-            let mut check_stmt = transaction.prepare_cached(
-                "SELECT content FROM blocks WHERE id=?1 AND page_id=?2 AND kind='text'",
-            )?;
-            for id in ids {
-                if let Ok(content) =
-                    check_stmt.query_row(params![id, page], |row| row.get::<_, String>(0))
-                    && content.trim_start().starts_with('↗')
-                {
-                    let title = content
-                        .trim_start()
-                        .trim_start_matches("↗ ")
-                        .trim_start_matches('↗')
-                        .trim();
-                    let child_id: Option<PageId> = transaction
-                            .query_row(
-                                "SELECT id FROM pages WHERE parent_id=?1 AND trashed_by IS NULL AND (title=?2 OR (?2='Untitled' AND title='')) LIMIT 1",
-                                params![page, title],
-                                |row| row.get(0),
-                            )
-                            .ok();
-                    if let Some(cid) = child_id {
-                        transaction.execute("UPDATE pages SET trashed_by=?1 WHERE id=?1", [cid])?;
-                    }
-                }
-            }
-            let mut delete_stmt =
-                transaction.prepare_cached("DELETE FROM blocks WHERE id=?1 AND page_id=?2")?;
-            for id in ids {
-                delete_stmt.execute(params![id, page])?;
-            }
-        }
+        delete_block_rows(&transaction, page, ids)?;
         normalize_page_blocks(&transaction, page)?;
         transaction.execute(
             "INSERT INTO blocks(page_id,position) SELECT ?1,0 WHERE NOT EXISTS(SELECT 1 FROM blocks WHERE page_id=?1)",
@@ -732,6 +755,78 @@ impl Repository {
         )?;
         transaction.commit()?;
         Ok(())
+    }
+
+    pub(crate) fn merge_text_block(
+        &mut self,
+        page: PageId,
+        id: BlockId,
+    ) -> Result<Option<(usize, usize)>> {
+        let transaction = self.connection.transaction()?;
+        let current = transaction
+            .query_row(
+                "SELECT id,page_id,position,kind,content,checked,column_group,layout_column,media_width,text_styles
+                 FROM blocks WHERE id=?1 AND page_id=?2 AND kind='text' AND content<>''",
+                params![id, page],
+                read_block,
+            )
+            .optional()?;
+        let Some(current) = current else {
+            return Ok(None);
+        };
+        let previous = transaction
+            .query_row(
+                "SELECT id,page_id,position,kind,content,checked,column_group,layout_column,media_width,text_styles
+                 FROM blocks WHERE page_id=?1 AND position=?2-1",
+                params![page, sql_index(current.position)?],
+                read_block,
+            )
+            .optional()?;
+        let Some(mut previous) = previous.filter(|previous| {
+            previous.column_group == current.column_group
+                && previous.column_index == current.column_index
+                && !matches!(
+                    previous.kind,
+                    BlockKind::Divider
+                        | BlockKind::Database
+                        | BlockKind::PageLink
+                        | BlockKind::Image
+                        | BlockKind::Video
+                        | BlockKind::Code
+                )
+                && !previous.content.trim_start().starts_with(['↗', '📎', '📁'])
+        }) else {
+            return Ok(None);
+        };
+        if current.content.trim_start().starts_with(['↗', '📎', '📁']) {
+            return Ok(None);
+        }
+        let cursor = previous.content.chars().count();
+        previous.content.push_str(&current.content);
+        previous
+            .text_styles
+            .extend(current.text_styles.into_iter().map(|mut range| {
+                range.start += cursor;
+                range.end += cursor;
+                range
+            }));
+        let styles = serde_json::to_string(&previous.text_styles)
+            .map_err(|error| Error::Invalid(format!("Invalid text formatting: {error}")))?;
+        transaction.execute(
+            "UPDATE blocks SET content=?1,text_styles=?2 WHERE id=?3",
+            params![previous.content, styles, previous.id],
+        )?;
+        transaction.execute("DELETE FROM blocks WHERE id=?1", [id])?;
+        transaction.execute(
+            "UPDATE blocks SET position=position-1 WHERE page_id=?1 AND position>?2",
+            params![page, sql_index(current.position)?],
+        )?;
+        transaction.execute(
+            "UPDATE pages SET updated_at=unixepoch() WHERE id=?1",
+            [page],
+        )?;
+        transaction.commit()?;
+        Ok(Some((previous.position, cursor)))
     }
 
     pub fn set_blocks_kind(
@@ -1084,10 +1179,34 @@ impl Repository {
     }
 }
 
-pub(super) fn normalize_page_blocks(
-    transaction: &rusqlite::Transaction<'_>,
+pub(super) fn delete_block_rows(
+    transaction: &Transaction<'_>,
     page: PageId,
+    ids: &[BlockId],
 ) -> Result<()> {
+    let mut text = transaction
+        .prepare_cached("SELECT content FROM blocks WHERE id=?1 AND page_id=?2 AND kind='text'")?;
+    let mut delete = transaction.prepare_cached("DELETE FROM blocks WHERE id=?1 AND page_id=?2")?;
+    for id in ids {
+        let content = text
+            .query_row(params![id, page], |row| row.get::<_, String>(0))
+            .optional()?;
+        if let Some(content) = content
+            && let Some(title) = content.trim_start().strip_prefix('↗')
+        {
+            transaction.execute(
+                "UPDATE pages SET trashed_by=id
+                 WHERE id=(SELECT id FROM pages WHERE parent_id=?1 AND trashed_by IS NULL
+                           AND (title=?2 OR (?2='Untitled' AND title='')) LIMIT 1)",
+                params![page, title.trim()],
+            )?;
+        }
+        delete.execute(params![id, page])?;
+    }
+    Ok(())
+}
+
+pub(super) fn normalize_page_blocks(transaction: &Transaction<'_>, page: PageId) -> Result<()> {
     let mut rows = {
         let mut stmt = transaction.prepare_cached(
             "SELECT id,column_group,column_width,layout_column FROM blocks WHERE page_id=?1 ORDER BY position",

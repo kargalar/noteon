@@ -1,4 +1,4 @@
-use std::io::{BufRead, Write};
+use std::io::{BufRead, Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::sync::{
     Arc,
@@ -11,6 +11,7 @@ use eframe::egui;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::assistant::attachments::{MAX_IMAGES, valid_image_size, validate_jpeg};
 use crate::assistant::runner::{self, RunEvent, RunHandle, RunRequest};
 use crate::assistant::{CodexQuota, EFFORT_LEVELS, mcp, tools::ToolHost};
 use crate::error::Result;
@@ -31,6 +32,8 @@ pub(super) struct AssistantRequest {
     pub prompt: String,
     pub model: String,
     pub effort: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub image_sizes: Vec<usize>,
 }
 
 impl AssistantRequest {
@@ -50,6 +53,11 @@ impl AssistantRequest {
             return Err(invalid(
                 "Choose a supported Codex model and reasoning effort.",
             ));
+        }
+        if self.image_sizes.len() > MAX_IMAGES
+            || !self.image_sizes.iter().copied().all(valid_image_size)
+        {
+            return Err(invalid("Invalid assistant image attachments."));
         }
         Ok(())
     }
@@ -207,11 +215,21 @@ pub(super) fn host(
     context: egui::Context,
     allowed: impl FnMut() -> Result<bool>,
 ) -> Result<()> {
+    let mut images = Vec::with_capacity(request.image_sizes.len());
+    for size in request.image_sizes {
+        let mut bytes = vec![0; size];
+        channel.file_reader(size as u64).read_exact(&mut bytes)?;
+        images.push(bytes);
+    }
+    if let Err(error) = images.iter().try_for_each(|bytes| validate_jpeg(bytes)) {
+        return channel.send(&Packet::Finished(Err(error.to_string())));
+    }
     let workspace = tempfile::Builder::new().prefix("noteon-codex-").tempdir()?;
     let broker = Broker::start()?;
     let run = runner::start_relay(
         RunRequest {
             prompt: request.prompt,
+            images,
             model: request.model,
             effort: request.effort,
             data_directory: workspace.path().to_owned(),
@@ -273,7 +291,7 @@ pub(super) fn mobile(
     cancel: &AtomicBool,
     context: &egui::Context,
 ) -> Result<()> {
-    loop {
+    let result = loop {
         let packet = channel.receive()?;
         let canceled = cancel.load(Ordering::Acquire);
         let mut response = None;
@@ -294,10 +312,10 @@ pub(super) fn mobile(
                     let _ = sender.send(RunEvent::Quota(quota));
                 }
                 Packet::Heartbeat => {}
-                Packet::Finished(result) => return result.map_err(invalid),
+                Packet::Finished(result) => break result.map_err(invalid),
             }
         } else if matches!(packet, Packet::Finished(_)) {
-            return Ok(());
+            break Ok(());
         }
         context.request_repaint();
         channel.send(&Reply {
@@ -305,19 +323,23 @@ pub(super) fn mobile(
             tool: response,
         })?;
         if canceled {
-            return Ok(());
+            break Ok(());
         }
-    }
+    };
+    // The computer releases its assistant session when it closes this connection.
+    channel.wait_for_peer_close();
+    result
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::storage::Repository;
+    use base64::{Engine, engine::general_purpose::STANDARD};
     use serde_json::json;
 
     #[test]
-    fn assistant_edits_the_phone_workspace_through_both_encrypted_connections() {
+    fn assistant_reads_images_and_edits_the_phone_workspace_over_the_relay() {
         let computer = tempfile::tempdir().unwrap();
         let phone = tempfile::tempdir().unwrap();
         let pc_path = computer.path().join(crate::config::DATABASE_FILE);
@@ -329,6 +351,12 @@ mod tests {
         let mut phone_repository = Repository::open(&phone_path).unwrap();
         let phone_page = phone_repository.create_page(None, "Phone notes").unwrap();
         assert_eq!(pc_page, phone_page);
+        let photo = phone.path().join("phone-photo.png");
+        image::RgbImage::new(27, 18).save(&photo).unwrap();
+        phone_repository
+            .import_media_block(phone_page, 0, &photo, phone.path())
+            .unwrap();
+        let block = phone_repository.blocks(phone_page, 0, 1).unwrap()[0].id;
         let context = egui::Context::default();
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let address = listener.local_addr().unwrap();
@@ -353,6 +381,17 @@ mod tests {
                         Channel::connect(TcpStream::connect(loopback)?, &local_key, &local_secret)?;
                     codex_mcp.send(&json!({
                         "id":1, "jsonrpc":"2.0", "method":"tools/call", "params": {
+                            "name":"view_page_image", "arguments": {"page_id":phone_page, "block_id":block}
+                        }
+                    }))?;
+                    let response = codex_mcp.receive::<Value>()?;
+                    let image = &response["result"]["content"][1];
+                    assert_eq!(image["type"], "image");
+                    let data = STANDARD.decode(image["data"].as_str().unwrap()).unwrap();
+                    let decoded = image::load_from_memory(&data).unwrap();
+                    assert_eq!((decoded.width(), decoded.height()), (27, 18));
+                    codex_mcp.send(&json!({
+                        "id":2, "jsonrpc":"2.0", "method":"tools/call", "params": {
                             "name":"update_page", "arguments": {"page_id":phone_page, "title":"Updated by assistant"}
                         }
                     }))?;
@@ -379,6 +418,9 @@ mod tests {
         server.join().unwrap();
 
         assert!(
+            matches!(events.try_recv().unwrap(), RunEvent::ToolCall(name) if name == "view_page_image")
+        );
+        assert!(
             matches!(events.try_recv().unwrap(), RunEvent::ToolCall(name) if name == "update_page")
         );
         assert!(
@@ -400,6 +442,7 @@ mod tests {
             prompt: "Summarize.".into(),
             model: "gpt-6-luna".into(),
             effort: "high".into(),
+            image_sizes: Vec::new(),
         };
         assert!(request.validate().is_ok());
         request.effort = "high\nfoo=\"bar\"".into();
@@ -407,5 +450,36 @@ mod tests {
         request.effort = "medium".into();
         request.model = "-c=mcp_servers.noteon.command".into();
         assert!(request.validate().is_err());
+    }
+
+    #[test]
+    fn relay_rejects_invalid_image_data_before_starting_codex() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let id = Key::new().unwrap();
+        let secret = random::<32>().unwrap();
+        let bytes = vec![0; 70 * 1024];
+        let request = AssistantRequest {
+            prompt: "Describe the image.".into(),
+            model: "gpt-6-luna".into(),
+            effort: "high".into(),
+            image_sizes: vec![bytes.len()],
+        };
+        assert!(request.validate().is_ok());
+        let server = std::thread::spawn(move || {
+            let stream = listener.accept().unwrap().0;
+            let (mut channel, ()) = Channel::accept(stream, |_| Ok((secret, ()))).unwrap();
+            host(&mut channel, request, egui::Context::default(), || Ok(true)).unwrap();
+        });
+        let mut client =
+            Channel::connect(TcpStream::connect(address).unwrap(), &id, &secret).unwrap();
+        client
+            .send_file(bytes.as_slice(), bytes.len() as u64)
+            .unwrap();
+        assert!(matches!(
+            client.receive::<Packet>().unwrap(),
+            Packet::Finished(Err(error)) if error.contains("Invalid assistant image attachment")
+        ));
+        server.join().unwrap();
     }
 }

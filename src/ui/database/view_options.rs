@@ -20,8 +20,15 @@ pub(super) fn sort_key_label(data: &DatabaseData) -> String {
     }
 }
 
-pub(super) fn show_view_options(ui: &mut Ui, data: &mut DatabaseData, intents: &mut Vec<Intent>) {
+pub(super) fn show_view_options(
+    ui: &mut Ui,
+    data: &mut DatabaseData,
+    gallery_column_limit: u8,
+    intents: &mut Vec<Intent>,
+) {
     let mut changed = false;
+    let gallery_columns = data.gallery_columns;
+    let mut selected_gallery_columns = gallery_columns;
     let properties = &data.properties;
     let board_properties: Vec<_> = properties
         .iter()
@@ -94,20 +101,15 @@ pub(super) fn show_view_options(ui: &mut Ui, data: &mut DatabaseData, intents: &
                 if mobile {
                     ui.label("Items per row");
                     ui.horizontal_wrapped(|ui| {
-                        for columns in 1..=2 {
+                        for columns in 1..=gallery_column_limit {
                             if ui
                                 .selectable_label(
-                                    data.gallery_columns == columns,
+                                    gallery_columns.min(gallery_column_limit) == columns,
                                     format!("{columns} col"),
                                 )
                                 .clicked()
-                                && data.gallery_columns != columns
                             {
-                                data.gallery_columns = columns;
-                                intents.push(Intent::Action(Action::SetDatabaseGalleryColumns {
-                                    page: data.page_id,
-                                    columns,
-                                }));
+                                selected_gallery_columns = columns;
                             }
                         }
                     });
@@ -116,24 +118,17 @@ pub(super) fn show_view_options(ui: &mut Ui, data: &mut DatabaseData, intents: &
                         ui.label("Items per row");
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             egui::ComboBox::from_id_salt(("gallery-columns-options", data.page_id))
-                                .selected_text(format!("{} items/row", data.gallery_columns))
+                                .selected_text(format!("{gallery_columns} items/row"))
                                 .show_ui(ui, |ui| {
                                     for columns in 1..=6 {
                                         if ui
                                             .selectable_label(
-                                                data.gallery_columns == columns,
+                                                gallery_columns == columns,
                                                 format!("{columns} items/row"),
                                             )
                                             .clicked()
-                                            && data.gallery_columns != columns
                                         {
-                                            data.gallery_columns = columns;
-                                            intents.push(Intent::Action(
-                                                Action::SetDatabaseGalleryColumns {
-                                                    page: data.page_id,
-                                                    columns,
-                                                },
-                                            ));
+                                            selected_gallery_columns = columns;
                                         }
                                     }
                                 });
@@ -187,6 +182,7 @@ pub(super) fn show_view_options(ui: &mut Ui, data: &mut DatabaseData, intents: &
             ui.close_menu();
         }
     });
+    super::set_gallery_columns(data, selected_gallery_columns, intents);
     if changed {
         intents.push(Intent::Action(Action::SetDatabaseViewSettings {
             page: data.page_id,

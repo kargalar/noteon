@@ -161,7 +161,24 @@ impl Worker {
                                 &batch,
                             ),
                         ),
+                        Request::SavePageComment {
+                            page,
+                            comment,
+                            body,
+                        } => (
+                            FailedOperation::PageComment(page),
+                            repository
+                                .save_page_comment(page, comment, &body)
+                                .map(|comments| Event::PageComments { page, comments }),
+                        ),
                         Request::Action(action) => {
+                            let operation = match &action {
+                                Action::SetDatabaseGalleryColumns { page, .. } => {
+                                    FailedOperation::DatabaseGalleryColumns(*page)
+                                }
+                                Action::RestoreSnapshot(_) => FailedOperation::AssistantUndo,
+                                _ => FailedOperation::Action,
+                            };
                             let result = if saves.has_failed_changes() {
                                 Err(Error::Invalid(
                                     "Save pending changes before continuing.".into(),
@@ -174,7 +191,7 @@ impl Worker {
                                     action,
                                 )
                             };
-                            (FailedOperation::Action, result)
+                            (operation, result)
                         }
                         Request::Sync(job) => {
                             let mut result = if job.expires <= std::time::Instant::now() {

@@ -351,6 +351,7 @@ fn selected_record_copy_and_cut_paste_as_page_blocks_in_the_editor() {
                     position,
                     replace_block,
                     copy,
+                    ..
                 }) = intent
                 {
                     Some((pages, parent, position, replace_block, copy))
@@ -759,6 +760,53 @@ fn name_cell_whitespace_focuses_editing_and_only_the_hover_button_opens_the_page
             .iter()
             .any(|intent| matches!(intent, Intent::Open(id, None) if *id == record))
     );
+}
+
+#[test]
+fn name_cell_open_button_overlays_the_full_width_title_field() {
+    let (_directory, mut repository) = repository();
+    let table = repository.create_database(None).unwrap();
+    let record = create_record(&mut repository, table);
+    repository
+        .rename_database_record(
+            record,
+            "A record title that extends all the way across the name column",
+        )
+        .unwrap();
+    let mut data = repository.database(table).unwrap();
+    data.view_settings.table_name_width = Some(180.0);
+    let context = egui::Context::default();
+    let field_id = egui::Id::new(("table-row-title-edit", record));
+    let mut frame = |events| {
+        let mut intents = Vec::new();
+        let output = context.run(input(events), |context| {
+            egui::CentralPanel::default()
+                .show(context, |ui| show_database(ui, &mut data, &mut intents));
+        });
+        (intents, output)
+    };
+
+    let (_, idle) = frame(Vec::new());
+    assert!(text_rect(&idle, "↗").is_none());
+    let idle_field = context.read_response(field_id).unwrap().rect;
+    let (_, hovered) = frame(vec![Event::PointerMoved(idle_field.center())]);
+    let open = text_rect(&hovered, "↗").unwrap().center();
+    let hovered_field = context.read_response(field_id).unwrap().rect;
+    assert_eq!(hovered_field, idle_field);
+    assert!(
+        hovered_field.contains(open),
+        "the button must overlap the title field"
+    );
+
+    frame(vec![Event::PointerMoved(open)]);
+    frame(vec![pointer(open, true)]);
+    let (intents, _) = frame(vec![pointer(open, false)]);
+    assert!(
+        intents
+            .iter()
+            .any(|intent| matches!(intent, Intent::Open(id, None) if *id == record))
+    );
+    assert_ne!(context.memory(|memory| memory.focused()), Some(field_id));
 }
 
 #[test]

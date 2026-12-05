@@ -87,6 +87,17 @@ impl Repository {
         Ok(destination.to_string_lossy().into_owned())
     }
 
+    pub(crate) fn set_page_cover_image(&self, page: PageId, path: Option<&str>) -> Result<()> {
+        let changed = self.connection.execute(
+            "UPDATE pages SET cover=0,cover_image=?1,cover_x=0.5,cover_y=0.5,updated_at=unixepoch() WHERE id=?2",
+            params![path, page],
+        )?;
+        if changed != 1 {
+            return Err(Error::Invalid(format!("Page {page} was not found.")));
+        }
+        Ok(())
+    }
+
     pub fn import_markdown(&mut self, path: &Path) -> Result<PageId> {
         let file = File::open(path)?;
         let mut source = String::new();

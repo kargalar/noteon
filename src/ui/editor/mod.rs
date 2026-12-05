@@ -6,13 +6,13 @@ pub mod links;
 pub(crate) mod media;
 mod viewport;
 
-use crate::domain::model::{BlockId, DatabaseData, Document, PageId};
+use crate::domain::model::{Block, BlockId, BlockKind, DatabaseData, Document, PageId};
 use crate::domain::virtual_layout::VirtualLayout;
 use crate::ui::{Intent, palette::Palette, text};
 use crate::worker::Action;
 pub use cache::BlockCache;
 use eframe::egui::{Pos2, RichText, Ui};
-pub(crate) use header::show_history_menu;
+pub(crate) use header::{PageActionLayout, PageActions, show_page_navigation, show_page_path};
 use std::collections::{HashMap, HashSet};
 
 #[derive(Default)]
@@ -24,6 +24,7 @@ pub struct Editor {
     pub jump_to: Option<usize>,
     pub focus_position: Option<usize>,
     pub focus_at_end: bool,
+    pub(crate) focus_cursor: Option<usize>,
     pub rendered_blocks: usize,
     pub visual_rows: Vec<Vec<usize>>,
     pub position_to_row: Vec<usize>,
@@ -44,6 +45,7 @@ pub struct Editor {
     last_header_height: f32,
     scroll_offset: f32,
     reset_scroll: bool,
+    mobile_block_press: Option<viewport::MobileBlockPress>,
 }
 
 pub struct DatabaseContext<'a> {
@@ -77,6 +79,8 @@ impl Editor {
         if same_page {
             let valid_ids: HashSet<_> = document.outline.iter().map(|stub| stub.id).collect();
             self.selected_blocks.retain(|id| valid_ids.contains(id));
+            self.marquee_base_selection
+                .retain(|id| valid_ids.contains(id));
             if let Some(anchor) = self.anchor_block
                 && !valid_ids.contains(&anchor)
             {
@@ -104,10 +108,12 @@ impl Editor {
         self.title_focus = !same_page && document.page.title.is_empty();
         self.document = Some(document);
         self.column_resize_preview.clear();
+        self.mobile_block_press = None;
         self.cache = BlockCache::default();
         self.generation = generation;
         self.focus_position = focus;
         self.focus_at_end = false;
+        self.focus_cursor = None;
         self.jump_to = focus.or(if same_page { None } else { Some(0) });
         self.last_width = 0.0;
         self.reset_scroll = same_page && focus.is_none();
@@ -179,7 +185,7 @@ impl Editor {
         self.show_with_widget_scope(
             ui,
             palette,
-            breadcrumbs,
+            Some(breadcrumbs),
             None,
             &mut DatabaseContext {
                 record_database_id: record_properties.map(|(database, _)| database.page_id),
@@ -211,7 +217,7 @@ impl Editor {
         self.show_with_widget_scope(
             ui,
             palette,
-            breadcrumbs,
+            Some(breadcrumbs),
             Some(tab_instance),
             &mut DatabaseContext {
                 record_database_id: record_properties.map(|(database, _)| database.page_id),
@@ -234,34 +240,64 @@ impl Editor {
         tab_instance: u64,
         context: &mut DatabaseContext<'_>,
     ) -> Vec<Intent> {
-        self.show_with_widget_scope(ui, palette, breadcrumbs, Some(tab_instance), context)
+        self.show_with_widget_scope(ui, palette, Some(breadcrumbs), Some(tab_instance), context)
+    }
+
+    pub(crate) fn show_document_in_tab(
+        &mut self,
+        ui: &mut Ui,
+        palette: Palette,
+        tab_instance: u64,
+        context: &mut DatabaseContext<'_>,
+    ) -> Vec<Intent> {
+        self.show_with_widget_scope(ui, palette, None, Some(tab_instance), context)
     }
 
     fn show_with_widget_scope(
         &mut self,
         ui: &mut Ui,
         palette: Palette,
-        breadcrumbs: &[crate::ui::BreadcrumbItem],
+        breadcrumbs: Option<&[crate::ui::BreadcrumbItem]>,
         widget_scope: Option<u64>,
         context: &mut DatabaseContext<'_>,
     ) -> Vec<Intent> {
+        let pane = ui.max_rect().intersect(ui.clip_rect());
         let Some(document) = self.document.as_mut() else {
             return empty_workspace(ui, palette);
         };
         let page_id = document.page.id;
-        if crate::ui::selection::select_all(
-            ui,
-            ui.id()
-                .with(("page-block-selection", page_id, widget_scope)),
-            false,
-        ) {
+        let title_id = header::title_widget_id(page_id, widget_scope);
+        if ui.memory(|memory| memory.has_focus(title_id))
+            && crate::ui::selection::consume_select_all(ui)
+        {
+            header::select_title_text(ui, title_id, &document.page.title);
+            self.selected_blocks.clear();
+            self.anchor_block = None;
+            self.bulk_menu_pos = None;
+        }
+        let selection_id = ui
+            .id()
+            .with(("page-block-selection", page_id, widget_scope));
+        if crate::ui::selection::select_all(ui, selection_id, false) {
             self.selected_blocks = document.outline.iter().map(|stub| stub.id).collect();
             self.anchor_block = document.outline.first().map(|stub| stub.id);
             self.focus_position = None;
             self.title_focus = false;
         }
         let mobile = crate::ui::mobile::is_mobile(ui.ctx());
-        let mut intents = if mobile {
+        let mut intents = Vec::new();
+        if let Some(breadcrumbs) = breadcrumbs {
+            header::show_page_bar(
+                ui,
+                &document.page,
+                palette,
+                breadcrumbs,
+                true,
+                &self.history,
+                &mut intents,
+            );
+        }
+        intents.extend(if mobile {
             if self.touch_selecting {
                 let outline_ids: Vec<_> = document.outline.iter().map(|stub| stub.id).collect();
                 ui.horizontal_wrapped(|ui| {
@@ -299,7 +335,7 @@ impl Editor {
                 });
                 ui.weak("Tap block handles (⠿) to select them.");
             }
-            self.show_mobile_document(ui, palette, breadcrumbs, widget_scope, context)
+            self.show_mobile_document(ui, palette, widget_scope, context)
         } else {
             let record_properties = context
                 .record_database_id
@@ -317,13 +353,11 @@ impl Editor {
                 &mut self.title_focus,
                 header::HeaderOptions {
                     palette,
-                    breadcrumbs,
                     widget_scope,
                     highlight: find::FindHighlight {
                         query: find_q,
                         active_match: find_title_range,
                     },
-                    history: &self.history,
                 },
                 header::RecordPropertiesContext {
                     record: record_properties,
@@ -334,61 +368,101 @@ impl Editor {
             );
             intents.extend(self.show_blocks(ui, canvas, palette, context));
             intents
-        };
+        });
         if !ui.ctx().wants_keyboard_input()
-            && crate::ui::selection::is_active(
-                ui,
-                ui.id()
-                    .with(("page-block-selection", page_id, widget_scope)),
-            )
+            && crate::ui::selection::is_active(ui, selection_id)
             && let Some(document) = &self.document
         {
-            let position = document
+            let first_selected = document
                 .outline
                 .iter()
-                .position(|stub| self.selected_blocks.contains(&stub.id))
-                .unwrap_or(document.outline.len());
-            let replace_block = self
-                .cache
-                .blocks
-                .get(&position)
-                .filter(|block| {
-                    block.kind == crate::domain::model::BlockKind::Text && block.content.is_empty()
-                })
+                .position(|stub| self.selected_blocks.contains(&stub.id));
+            let position = first_selected.unwrap_or(document.outline.len());
+            let replace_empty = first_selected
+                .filter(|_| self.selected_blocks.len() == 1)
+                .and_then(|position| self.cache.blocks.get(&position))
+                .filter(|block| block.kind == BlockKind::Text && block.content.is_empty())
                 .map(|block| block.id);
+            let selection = || {
+                document
+                    .outline
+                    .iter()
+                    .filter(|stub| self.selected_blocks.contains(&stub.id))
+                    .map(|stub| stub.id)
+                    .collect()
+            };
             if let Some(action) =
-                crate::ui::block_clipboard::take_paste(ui, page_id, position, replace_block)
+                crate::ui::block_clipboard::take_paste(ui, page_id, position, replace_empty)
                     .or_else(|| {
                         crate::ui::page_transfer::take_paste(
                             ui,
                             page_id,
                             Some(position),
-                            replace_block,
+                            replace_empty,
                         )
                     })
             {
+                let action = if first_selected.is_none() || replace_empty.is_some() {
+                    action
+                } else {
+                    match action {
+                        Action::PasteBlocks { blocks, .. } => Action::ReplaceBlocks {
+                            page: page_id,
+                            selected_blocks: selection(),
+                            blocks,
+                        },
+                        Action::TransferPages {
+                            pages,
+                            parent,
+                            position,
+                            replace_block,
+                            copy,
+                            ..
+                        } => Action::TransferPages {
+                            pages,
+                            parent,
+                            position,
+                            replace_block,
+                            selected_blocks: selection(),
+                            copy,
+                        },
+                        _ => unreachable!("only block and page clipboard actions are returned"),
+                    }
+                };
                 intents.push(Intent::Action(action));
+            } else if first_selected.is_some() {
+                let sources = crate::ui::block_clipboard::take_media_sources(ui);
+                if !sources.is_empty() {
+                    intents.push(Intent::Action(Action::ReplaceBlocksWithMedia {
+                        page: page_id,
+                        selected_blocks: selection(),
+                        sources,
+                    }));
+                } else if let Some(text) = crate::ui::block_clipboard::take_text_paste(ui, false) {
+                    let blocks = crate::domain::markdown::parse_pasted_blocks(&text)
+                        .into_iter()
+                        .map(|(kind, content, checked)| {
+                            Block::from_clipboard(page_id, kind, content, checked)
+                        })
+                        .collect();
+                    intents.push(Intent::Action(Action::ReplaceBlocks {
+                        page: page_id,
+                        selected_blocks: selection(),
+                        blocks,
+                    }));
+                }
             } else {
-                let column_anchor = document
-                    .outline
-                    .get(position)
-                    .filter(|stub| stub.column_group.is_some())
-                    .map(|stub| stub.id);
                 intents.extend(
-                    crate::ui::block_clipboard::take_media_paste(
-                        ui,
-                        page_id,
-                        position,
-                        column_anchor,
-                    )
-                    .into_iter()
-                    .map(Intent::Action),
+                    crate::ui::block_clipboard::take_media_paste(ui, page_id, position, None)
+                        .into_iter()
+                        .map(Intent::Action),
                 );
             }
         }
         if self.find.show_bar(ui, page_id, widget_scope, palette) {
             self.scroll_to_find_match();
         }
+        self.show_block_selection_bar(ui, pane, page_id, widget_scope, palette);
         intents
     }
 }

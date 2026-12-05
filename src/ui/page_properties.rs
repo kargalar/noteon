@@ -9,7 +9,7 @@ mod value;
 use crate::ui::menus::{PersistentContextMenu, PersistentMenuUi};
 use eframe::egui::{self, Color32, FontId, RichText, Stroke, Ui, vec2};
 
-use crate::domain::model::{PageId, PageProperty};
+use crate::domain::model::{PageComment, PageId, PageProperty};
 use crate::ui::{Intent, palette::Palette};
 use crate::worker::Action;
 
@@ -61,6 +61,7 @@ pub fn show(
     target: PagePropertyTarget,
     created_at: i64,
     properties: &[PageProperty],
+    comments: &[PageComment],
     mut record_context: Option<&mut RecordPropertyContext<'_>>,
     busy: bool,
     palette: Palette,
@@ -182,6 +183,7 @@ pub fn show(
                                 d.insert_persisted(collapse_id, collapsed);
                             });
                         }
+                        super::page_comments::show(ui, page, comments, busy, palette, intents);
                     });
                 });
 

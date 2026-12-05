@@ -42,16 +42,7 @@ pub(super) fn handle_paste(
     if block.kind == BlockKind::Code {
         return false;
     }
-    let pasted = ui.input_mut(|input| {
-        let index = input.events.iter().position(
-            |event| matches!(event, egui::Event::Paste(text) if text.contains(['\n', '\r'])),
-        )?;
-        match input.events.remove(index) {
-            egui::Event::Paste(text) => Some(text),
-            _ => None,
-        }
-    });
-    let Some(pasted) = pasted else {
+    let Some(pasted) = crate::ui::block_clipboard::take_text_paste(ui, true) else {
         return false;
     };
     let mut state = egui::text_edit::TextEditState::load(ui.ctx(), editor_id).unwrap_or_default();
@@ -67,7 +58,7 @@ pub(super) fn handle_paste(
     );
     let (prefix, suffix) = split_at_selection(&block.content, selection.clone());
     let (prefix_styles, suffix_styles) = split_text_styles(&block.text_styles, selection);
-    let mut pasted_blocks = crate::domain::markdown::parse_blocks(&pasted).into_iter();
+    let mut pasted_blocks = crate::domain::markdown::parse_pasted_blocks(&pasted).into_iter();
     let (kind, content, checked) = pasted_blocks.next().expect("parser always returns a block");
     if prefix.is_empty() {
         block.kind = kind;

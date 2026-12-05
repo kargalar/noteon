@@ -1,5 +1,4 @@
 use crate::ui::editor::find::FindHighlight;
-use crate::ui::menus::PersistentContextMenu;
 use eframe::egui::{self, Key, KeyboardShortcut, Modifiers, Rect, RichText, Ui};
 
 use crate::domain::model::{Block, BlockKind};
@@ -12,12 +11,13 @@ use super::commands::{SlashCommandTarget, handle_enter, show_command_suggestions
 use super::text_format::{adjust_text_styles, show_text_format_toolbar};
 use super::text_layout::layout_styled_text;
 use super::text_selection::update_multi_click_selection;
-use super::{block_widget_id, font};
+use super::{block_context_menu, block_widget_id, font};
 
 pub(super) struct TextInputOptions<'a> {
     pub(super) rect: Rect,
     pub(super) focus: bool,
-    pub(super) focus_at_end: bool,
+    pub(super) focus_cursor: Option<usize>,
+    pub(super) merge_with_previous: bool,
     pub(super) palette: Palette,
     pub(super) widget_scope: Option<u64>,
     pub(super) highlight: FindHighlight<'a>,
@@ -32,7 +32,8 @@ pub(super) fn show_text(
     let TextInputOptions {
         rect: text_rect,
         focus,
-        focus_at_end,
+        focus_cursor,
+        merge_with_previous,
         palette,
         widget_scope,
         highlight,
@@ -52,14 +53,45 @@ pub(super) fn show_text(
             ui.set_clip_rect(text_rect.intersect(ui.clip_rect()));
             ui.scope(|ui| {
                     let editor_id = block_widget_id("block", block.id, widget_scope);
+                    let snapshot_id =
+                        block_widget_id("text-content-snapshot", block.id, widget_scope);
                     let was_focused = ui.ctx().memory(|m| m.has_focus(editor_id));
                     if (was_focused || focus)
                         && handle_paste(ui, block, editor_id, intents)
                     {
+                        ui.ctx().data_mut(|data| {
+                            data.insert_temp(snapshot_id, block.content.clone());
+                        });
                         changed = true;
                         return;
                     }
                     let was_empty = block.content.is_empty();
+                    if was_focused
+                        && merge_with_previous
+                        && block.kind == BlockKind::Text
+                        && !was_empty
+                        && block.position > 0
+                        && egui::text_edit::TextEditState::load(ui.ctx(), editor_id)
+                            .and_then(|state| state.cursor.char_range())
+                            .is_some_and(|range| range.primary.index == 0 && range.secondary.index == 0)
+                        && ui.input_mut(|input| {
+                            let Some(index) = input.events.iter().position(|event| matches!(
+                                event,
+                                egui::Event::Key { key: Key::Backspace, pressed: true, modifiers, .. }
+                                    if modifiers.is_none()
+                            )) else {
+                                return false;
+                            };
+                            input.events.remove(index);
+                            true
+                        })
+                    {
+                        intents.push(Intent::Action(Action::MergeTextBlock {
+                            page: block.page_id,
+                            block: block.id,
+                        }));
+                        return;
+                    }
 
                     let backspace_event = ui.input(|i| {
                         i.events.iter().any(|e| match e {
@@ -96,8 +128,6 @@ pub(super) fn show_text(
                         }
                     }
 
-                    let snapshot_id =
-                        block_widget_id("text-content-snapshot", block.id, widget_scope);
                     let previous_content =
                         ui.ctx().data(|data| data.get_temp::<String>(snapshot_id));
                     let styles = &block.text_styles;
@@ -176,11 +206,7 @@ pub(super) fn show_text(
                     if focus {
                         output.response.request_focus();
                         let char_count = block.content.chars().count();
-                        let cursor = if focus_at_end {
-                            egui::text::CCursor::new(char_count)
-                        } else {
-                            egui::text::CCursor::new(0)
-                        };
+                        let cursor = egui::text::CCursor::new(focus_cursor.unwrap_or(0).min(char_count));
                         output
                             .state
                             .cursor
@@ -339,7 +365,7 @@ pub(super) fn show_text(
                                         let is_dragging =
                                             ui.input(|i| i.pointer.is_decidedly_dragging());
                                         let allow_mobile_tap = !crate::ui::mobile::is_mobile(ui.ctx()) || !was_focused;
-                                        if clicked && !is_dragging && allow_mobile_tap {
+                                        if ui.is_enabled() && clicked && !is_dragging && allow_mobile_tap {
                                             match &link.link_type {
                                                 crate::ui::editor::links::LinkType::Page { id } => {
                                                     intents.push(Intent::OpenPageLink(*id));
@@ -358,7 +384,7 @@ pub(super) fn show_text(
                             }
                     }
 
-                    output.response.persistent_context_menu(|ui| {
+                    block_context_menu(&output.response, |ui| {
                         ui.set_min_width(200.0);
                         let context_links = crate::ui::editor::links::find_links_and_paths(&block.content);
                         for link in &context_links {

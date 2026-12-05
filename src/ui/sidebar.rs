@@ -23,6 +23,11 @@ enum TreeRow {
     },
 }
 
+struct MoveTargets {
+    source: PageId,
+    indices: Vec<usize>,
+}
+
 #[derive(Default)]
 pub struct Sidebar {
     pub pages: Vec<Page>,
@@ -30,6 +35,7 @@ pub struct Sidebar {
     children: HashMap<Option<PageId>, Vec<PageId>>,
     expanded: HashSet<PageId>,
     rows: Vec<TreeRow>,
+    move_targets: Option<MoveTargets>,
     pub selected_pages: HashSet<PageId>,
     pub anchor_page: Option<PageId>,
     pub anchor_row_index: Option<usize>,
@@ -39,6 +45,7 @@ pub struct Sidebar {
 impl Sidebar {
     pub fn set_pages(&mut self, pages: Vec<Page>) {
         self.pages = pages;
+        self.move_targets = None;
         self.by_id = self
             .pages
             .iter()
@@ -76,6 +83,37 @@ impl Sidebar {
 
     pub fn page(&self, id: PageId) -> Option<&Page> {
         self.by_id.get(&id).map(|index| &self.pages[*index])
+    }
+
+    fn move_targets(&self, source: &Page) -> MoveTargets {
+        // Include the full hierarchy when ruling out moves into a descendant.
+        let mut children = HashMap::<PageId, Vec<PageId>>::new();
+        for page in &self.pages {
+            if let Some(parent) = page.parent_id {
+                children.entry(parent).or_default().push(page.id);
+            }
+        }
+        let mut excluded = HashSet::from([source.id]);
+        let mut pending = vec![source.id];
+        while let Some(id) = pending.pop() {
+            if let Some(children) = children.get(&id) {
+                pending.extend(children.iter().copied().filter(|id| excluded.insert(*id)));
+            }
+        }
+        if let Some(parent) = source.parent_id {
+            excluded.insert(parent);
+        }
+        let indices = self
+            .pages
+            .iter()
+            .enumerate()
+            .filter(|(_, page)| page.trashed_by.is_none() && !excluded.contains(&page.id))
+            .map(|(index, _)| index)
+            .collect();
+        MoveTargets {
+            source: source.id,
+            indices,
+        }
     }
 
     pub fn update_title(&mut self, id: PageId, title: &str, icon: &str) {
@@ -251,6 +289,7 @@ impl Sidebar {
             ui.input(|i| i.pointer.primary_pressed() || i.pointer.secondary_pressed());
         let press_pos = ui.input(|i| i.pointer.interact_pos().or(i.pointer.latest_pos()));
         let mut page_hit = false;
+        let mut move_targets = self.move_targets.take();
 
         if !trash && !self.selected_pages.is_empty() && !ui.ctx().wants_keyboard_input() {
             let delete_pressed = ui.input_mut(|i| {
@@ -319,8 +358,6 @@ impl Sidebar {
                                 let is_page_selected = !trash
                                     && (self.selected_pages.contains(id)
                                         || (!self.touch_selecting && self.selected_pages.is_empty() && selected == Some(*id)));
-                                let is_multi_selected = self.selected_pages.contains(id)
-                                    && self.selected_pages.len() > 1;
                                 let row = PageRow {
                                     page,
                                     depth: *depth,
@@ -329,20 +366,7 @@ impl Sidebar {
                                     active: is_page_selected,
                                     index,
                                 };
-                                let siblings = self
-                                    .children
-                                    .get(&page.parent_id)
-                                    .map(Vec::as_slice)
-                                    .unwrap_or(&[]);
-                                let res = row.show(
-                                    ui,
-                                    palette,
-                                    intents,
-                                    &self.pages,
-                                    siblings,
-                                    is_multi_selected,
-                                    &self.selected_pages,
-                                );
+                                let res = row.show(ui, palette, intents, self, &mut move_targets);
                                 if let Some(pos) = press_pos
                                     && res.rect.contains(pos) {
                                         page_hit = true;
@@ -399,6 +423,7 @@ impl Sidebar {
                     }
                 }
             });
+        self.move_targets = move_targets;
         if pointer_pressed
             && !page_hit
             && !self.touch_selecting
@@ -631,16 +656,13 @@ struct PageRowResult {
 }
 
 impl PageRow<'_> {
-    #[allow(clippy::too_many_arguments)]
     fn show(
         &self,
         ui: &mut Ui,
         palette: Palette,
         intents: &mut Vec<Intent>,
-        pages: &[Page],
-        siblings: &[PageId],
-        is_multi_selected: bool,
-        selected_pages: &HashSet<PageId>,
+        sidebar: &Sidebar,
+        move_targets: &mut Option<MoveTargets>,
     ) -> PageRowResult {
         let mobile = super::mobile::is_mobile(ui.ctx());
         let row_h = row_height(mobile);
@@ -708,11 +730,7 @@ impl PageRow<'_> {
         }
         if let Some(source) = response.dnd_hover_payload::<PageId>()
             && *source != self.page.id
-            && pages
-                .iter()
-                .find(|page| page.id == *source)
-                .map(|page| page.parent_id)
-                == Some(self.page.parent_id)
+            && sidebar.page(*source).map(|page| page.parent_id) == Some(self.page.parent_id)
         {
             let pointer_y = ui
                 .ctx()
@@ -754,10 +772,20 @@ impl PageRow<'_> {
         response
             .on_hover_text(self.page.display_title())
             .persistent_context_menu(|ui| {
-                if is_multi_selected {
-                    show_bulk_page_menu(ui, selected_pages, palette, intents);
+                if sidebar.selected_pages.len() > 1
+                    && sidebar.selected_pages.contains(&self.page.id)
+                {
+                    show_bulk_page_menu(ui, &sidebar.selected_pages, palette, intents);
                 } else {
-                    show_page_menu(ui, self.page, pages, siblings, palette, intents);
+                    if move_targets
+                        .as_ref()
+                        .is_some_and(|targets| targets.source != self.page.id)
+                    {
+                        *move_targets = None;
+                    }
+                    let targets =
+                        move_targets.get_or_insert_with(|| sidebar.move_targets(self.page));
+                    show_page_menu(ui, self.page, sidebar, &targets.indices, palette, intents);
                 }
             });
         PageRowResult {
@@ -825,13 +853,13 @@ impl PageRow<'_> {
                 ui.painter().text(
                     egui::pos2(icon_x, rect.center().y),
                     Align2::CENTER_CENTER,
-                    &self.page.icon,
+                    crate::ui::page_icon_text(&self.page.icon),
                     FontId::proportional(15.0),
-                    if self.active {
+                    super::other_icons::color(ui, &self.page.icon).unwrap_or(if self.active {
                         palette.accent
                     } else {
                         palette.muted
-                    },
+                    }),
                 );
             }
         }
@@ -855,8 +883,8 @@ impl PageRow<'_> {
 fn show_page_menu(
     ui: &mut Ui,
     page: &Page,
-    pages: &[Page],
-    siblings: &[PageId],
+    sidebar: &Sidebar,
+    move_targets: &[usize],
     palette: Palette,
     intents: &mut Vec<Intent>,
 ) {
@@ -884,6 +912,11 @@ fn show_page_menu(
         ui.close_menu();
     }
     crate::ui::page_transfer::show_page_file_actions(ui, page.id, intents);
+    let siblings = sidebar
+        .children
+        .get(&page.parent_id)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
     if let Some(pos) = siblings.iter().position(|&id| id == page.id) {
         if pos > 0 && ui.button("▲  Move up").clicked() {
             intents.push(Intent::Action(Action::ReorderPage {
@@ -906,28 +939,9 @@ fn show_page_menu(
         intents.push(Intent::Action(Action::MovePage(page.id, None)));
         ui.close_menu();
     }
-    let valid_targets: Vec<&Page> = pages
-        .iter()
-        .filter(|candidate| {
-            candidate.trashed_by.is_none()
-                && candidate.id != page.id
-                && Some(candidate.id) != page.parent_id
-                && !is_descendant(pages, candidate.id, page.id)
-        })
-        .collect();
-    if !valid_targets.is_empty() {
+    if !move_targets.is_empty() {
         ui.persistent_menu_button("📁  Move into page…", |ui| {
-            for target in valid_targets {
-                let label = if target.icon.is_empty() {
-                    target.display_title().to_owned()
-                } else {
-                    format!("{}  {}", target.icon, target.display_title())
-                };
-                if ui.button(label).clicked() {
-                    intents.push(Intent::Action(Action::MovePage(page.id, Some(target.id))));
-                    ui.close_menu();
-                }
-            }
+            show_move_targets(ui, page.id, &sidebar.pages, move_targets, intents);
         });
     }
     ui.separator();
@@ -945,22 +959,45 @@ fn show_page_menu(
     }
 }
 
-fn is_descendant(pages: &[Page], mut candidate_id: PageId, ancestor_id: PageId) -> bool {
-    let mut hops = 0;
-    while hops < pages.len() {
-        let Some(page) = pages.iter().find(|p| p.id == candidate_id) else {
-            return false;
-        };
-        let Some(parent) = page.parent_id else {
-            return false;
-        };
-        if parent == ancestor_id {
-            return true;
-        }
-        candidate_id = parent;
-        hops += 1;
-    }
-    false
+fn show_move_targets(
+    ui: &mut Ui,
+    source: PageId,
+    pages: &[Page],
+    targets: &[usize],
+    intents: &mut Vec<Intent>,
+) {
+    let screen = ui.ctx().screen_rect();
+    let row_height = ui.spacing().interact_size.y.max(24.0);
+    let height = (screen.height() * 0.5)
+        .min(ui.available_height())
+        .max(row_height);
+    let width = (screen.width() - 32.0).clamp(120.0, 220.0);
+    ui.set_width(width);
+    egui::ScrollArea::vertical()
+        .id_salt("move-destinations")
+        .max_height(height)
+        .min_scrolled_height(row_height)
+        .show_rows(ui, row_height, targets.len(), |ui, visible| {
+            for index in visible {
+                let target = &pages[targets[index]];
+                let label = if target.icon.is_empty() {
+                    target.display_title().to_owned()
+                } else {
+                    format!(
+                        "{}  {}",
+                        crate::ui::page_icon_text(&target.icon),
+                        target.display_title()
+                    )
+                };
+                if ui
+                    .add_sized([width, row_height], egui::Button::new(label).truncate())
+                    .clicked()
+                {
+                    intents.push(Intent::Action(Action::MovePage(source, Some(target.id))));
+                    ui.close_menu();
+                }
+            }
+        });
 }
 
 fn show_bulk_page_menu(

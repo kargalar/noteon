@@ -1,9 +1,9 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::domain::model::{DatabaseData, PageEdit, PageId};
-use crate::worker::Request;
+use crate::worker::{Action, Request};
 
-use super::NoteonApp;
+use super::{NoteonApp, PendingGalleryColumns};
 
 const MAX_RESIDENT_EDITORS: usize = 12;
 const MAX_RESIDENT_DATABASES: usize = 8;
@@ -84,6 +84,41 @@ impl NoteonApp {
         }
         if self.database_loading.insert(page) && !self.send(Request::Database(page)) {
             self.database_loading.remove(&page);
+        }
+    }
+
+    pub(super) fn save_gallery_columns(&mut self, page: PageId, columns: u8) {
+        if !self.ready || self.closing {
+            return;
+        }
+        if self.busy || self.saves.failed {
+            self.refresh_database(page);
+            return;
+        }
+        if self.send(Request::Action(Action::SetDatabaseGalleryColumns {
+            page,
+            columns,
+        })) {
+            let pending = self
+                .pending_gallery_columns
+                .entry(page)
+                .or_insert(PendingGalleryColumns { columns, writes: 0 });
+            pending.columns = columns;
+            pending.writes += 1;
+        }
+    }
+
+    pub(super) fn gallery_columns_save_finished(&mut self, page: PageId, saved: bool) {
+        if let std::collections::hash_map::Entry::Occupied(mut entry) =
+            self.pending_gallery_columns.entry(page)
+        {
+            entry.get_mut().writes -= 1;
+            if entry.get().writes == 0 {
+                entry.remove();
+                if !saved {
+                    self.refresh_database(page);
+                }
+            }
         }
     }
 }

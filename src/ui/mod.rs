@@ -5,6 +5,9 @@ pub mod database;
 pub mod editor;
 pub mod menus;
 pub mod mobile;
+mod monochrome_icons;
+mod other_icons;
+pub(crate) mod page_comments;
 pub mod page_properties;
 pub mod page_transfer;
 pub mod palette;
@@ -34,7 +37,14 @@ pub enum Intent {
     Action(Action),
     BlockChanged(Block),
     PageChanged(PageEdit),
+    TogglePageWidth(PageId),
     PageTitleChanged(PageId, String),
+    SavePageComment {
+        page: PageId,
+        comment: Option<i64>,
+        body: String,
+    },
+    LoadDocument(PageId),
     LoadDatabase(PageId),
     LoadBlocks {
         page: PageId,
@@ -44,6 +54,7 @@ pub enum Intent {
     Search,
     ToggleAssistant,
     FindInPage,
+    FindOnPage(PageId),
     ToggleSidebarPin,
     ToggleTheme,
     SetTheme(bool),
@@ -169,10 +180,19 @@ pub fn small_label(ui: &mut Ui, text: &str, color: Color32) {
 
 use crate::ui::palette::Palette;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) fn page_icon_text(value: &str) -> &str {
+    if value.starts_with(monochrome_icons::PREFIX) {
+        monochrome_icons::text(value)
+    } else {
+        other_icons::text(value)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 pub enum IconTab {
     Color,
     Monochrome,
+    Other,
 }
 
 pub fn show_icon_picker_content(
@@ -194,24 +214,25 @@ pub fn show_icon_picker_content(
     let mut active_tab = ui
         .ctx()
         .data(|data| data.get_temp::<IconTab>(tab_id))
-        .unwrap_or(IconTab::Color);
+        .unwrap_or(if current_icon.starts_with(monochrome_icons::PREFIX) {
+            IconTab::Monochrome
+        } else if current_icon.starts_with("other:") {
+            IconTab::Other
+        } else {
+            IconTab::Color
+        });
+    let previous_tab = active_tab;
 
     ui.horizontal(|ui| {
-        if ui
-            .selectable_label(active_tab == IconTab::Color, "Renkli")
-            .clicked()
-        {
-            active_tab = IconTab::Color;
-            ui.ctx()
-                .data_mut(|data| data.insert_temp(tab_id, active_tab));
-        }
-        if ui
-            .selectable_label(active_tab == IconTab::Monochrome, "Renksiz")
-            .clicked()
-        {
-            active_tab = IconTab::Monochrome;
-            ui.ctx()
-                .data_mut(|data| data.insert_temp(tab_id, active_tab));
+        for (tab, label) in [
+            (IconTab::Color, "Renkli"),
+            (IconTab::Monochrome, "Renksiz"),
+            (IconTab::Other, "Other"),
+        ] {
+            if ui.selectable_label(active_tab == tab, label).clicked() {
+                active_tab = tab;
+                ui.ctx().data_mut(|data| data.insert_temp(tab_id, tab));
+            }
         }
     });
 
@@ -227,84 +248,132 @@ pub fn show_icon_picker_content(
             .hint_text("İkon ara…")
             .desired_width(f32::INFINITY),
     );
-    ui.ctx()
-        .data_mut(|data| data.insert_temp(search_id, query.clone()));
+    let query_changed = search.changed();
+    let query_clean = query.trim().replace('İ', "i").to_lowercase();
+    if query_changed {
+        ui.ctx().data_mut(|data| data.insert_temp(search_id, query));
+    }
 
-    let query_clean = query.trim().to_lowercase();
-    let icon_list = match active_tab {
-        IconTab::Color => crate::config::COLOR_ICONS,
-        IconTab::Monochrome => crate::config::MONOCHROME_ICONS,
+    let group_id = tab_id.with("other-group");
+    let mut group = ui
+        .ctx()
+        .data(|data| data.get_temp::<Option<other_icons::Group>>(group_id))
+        .flatten();
+    let previous_group = group;
+    if active_tab == IconTab::Other {
+        ui.horizontal_wrapped(|ui| {
+            for (choice, label) in std::iter::once((None, "Tümü")).chain(
+                other_icons::Group::ALL
+                    .into_iter()
+                    .map(|group| (Some(group), group.label())),
+            ) {
+                if ui.selectable_label(choice == group, label).clicked() {
+                    group = choice;
+                    ui.ctx().data_mut(|data| data.insert_temp(group_id, group));
+                }
+            }
+        });
+    }
+
+    let matching_icons: Vec<(&str, &str)> = match active_tab {
+        IconTab::Other => other_icons::all()
+            .filter(|icon| {
+                group.is_none_or(|group| icon.group == group)
+                    && (query_clean.is_empty() || icon.matches(&query_clean))
+            })
+            .map(|icon| (icon.name, icon.value))
+            .collect(),
+        IconTab::Color | IconTab::Monochrome => {
+            let icons = if active_tab == IconTab::Color {
+                crate::config::COLOR_ICONS
+            } else {
+                crate::config::MONOCHROME_ICONS
+            };
+            icons
+                .iter()
+                .copied()
+                .filter(|(name, icon)| matches_icon(name, icon, &query_clean))
+                .collect()
+        }
     };
-
-    let matching_icons = icon_list
-        .iter()
-        .filter(|(name, icon)| {
-            query_clean.is_empty()
-                || name.contains(&query_clean)
-                || icon.contains(query_clean.as_str())
-        })
-        .collect::<Vec<_>>();
 
     if matching_icons.is_empty() {
         ui.add_space(8.0);
         ui.label(RichText::new("İkon bulunamadı").color(ui.visuals().weak_text_color()));
     } else {
-        let columns = if mobile { 6 } else { 8 };
         let btn_size = if mobile { 40.0 } else { 30.0 };
         let img_size = if mobile { 26.0 } else { 22.0 };
+        let gap = if mobile { 4.0 } else { 3.0 };
+        let columns = (((ui.available_width() + gap) / (btn_size + gap)) as usize)
+            .clamp(1, if mobile { 6 } else { 8 });
+        let icon_font_size = match (active_tab, mobile) {
+            (IconTab::Monochrome, true) => 20.0,
+            (IconTab::Monochrome, false) => 17.0,
+            (_, true) => 22.0,
+            (_, false) => 19.0,
+        };
         let max_scroll_h = if mobile {
             (screen.height() * 0.45).clamp(180.0, 300.0)
         } else {
             280.0
         };
-        egui::ScrollArea::vertical()
+        let mut scroll = egui::ScrollArea::vertical()
+            .id_salt(("icon-picker-results", id_salt, active_tab))
             .max_height(max_scroll_h)
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                egui::Grid::new(("icon-picker-grid", id_salt))
-                    .num_columns(columns)
-                    .spacing(if mobile { [4.0, 4.0] } else { [3.0, 3.0] })
-                    .show(ui, |ui| {
-                        for (index, (name, icon)) in matching_icons.iter().enumerate() {
-                            let button_resp = if let Some(source) = emoji_image_source(icon) {
-                                let img = egui::Image::new(source)
-                                    .fit_to_exact_size(egui::vec2(img_size, img_size));
-                                ui.add_sized([btn_size, btn_size], egui::Button::image(img))
-                            } else {
-                                let icon_font_size = match active_tab {
-                                    IconTab::Color => {
-                                        if mobile {
-                                            22.0
-                                        } else {
-                                            19.0
-                                        }
+            .auto_shrink([false, false]);
+        if query_changed || previous_tab != active_tab || previous_group != group {
+            scroll = scroll.vertical_scroll_offset(0.0);
+        }
+        ui.scope(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(gap, gap);
+            scroll.show_rows(
+                ui,
+                btn_size,
+                matching_icons.len().div_ceil(columns),
+                |ui, rows| {
+                    for row in rows {
+                        ui.horizontal(|ui| {
+                            let start = row * columns;
+                            let end = (start + columns).min(matching_icons.len());
+                            for &(name, icon) in &matching_icons[start..end] {
+                                let image = (active_tab != IconTab::Monochrome)
+                                    .then(|| emoji_image_source(icon))
+                                    .flatten();
+                                let button = if let Some(source) = image {
+                                    egui::Button::image(
+                                        egui::Image::new(source)
+                                            .fit_to_exact_size(egui::vec2(img_size, img_size)),
+                                    )
+                                } else {
+                                    let mut text =
+                                        RichText::new(page_icon_text(icon)).size(icon_font_size);
+                                    if let Some(color) = other_icons::color(ui, icon) {
+                                        text = text.color(color);
                                     }
-                                    IconTab::Monochrome => {
-                                        if mobile {
-                                            20.0
-                                        } else {
-                                            17.0
-                                        }
-                                    }
+                                    egui::Button::new(text)
                                 };
-                                ui.add_sized(
+                                let response = ui.add_sized(
                                     [btn_size, btn_size],
-                                    egui::Button::new(RichText::new(*icon).size(icon_font_size)),
-                                )
-                            };
-                            if button_resp.on_hover_text(*name).clicked() {
-                                *selected_icon = Some((*icon).to_string());
-                                ui.ctx().data_mut(|data| {
-                                    data.insert_temp(search_id, String::new());
+                                    button.selected(icon == current_icon),
+                                );
+                                response.widget_info(|| {
+                                    egui::WidgetInfo::labeled(
+                                        egui::WidgetType::Button,
+                                        ui.is_enabled(),
+                                        name,
+                                    )
                                 });
-                                ui.close_menu();
+                                if response.on_hover_text(name).clicked() {
+                                    *selected_icon = Some(icon.to_owned());
+                                    ui.ctx().data_mut(|data| data.remove::<String>(search_id));
+                                    ui.close_menu();
+                                }
                             }
-                            if (index + 1) % columns == 0 {
-                                ui.end_row();
-                            }
-                        }
-                    });
-            });
+                        });
+                    }
+                },
+            );
+        });
     }
 
     if !current_icon.is_empty() {
@@ -331,8 +400,22 @@ pub fn show_icon_picker_content(
     }
 }
 
+fn matches_icon(name: &str, icon: &str, query: &str) -> bool {
+    if query.is_empty() {
+        return true;
+    }
+    let name = name.replace('İ', "i").to_lowercase();
+    query
+        .split_whitespace()
+        .all(|part| name.contains(part) || icon.contains(part))
+}
+
 pub fn emoji_image_source(emoji: &str) -> Option<egui::ImageSource<'static>> {
-    let clean = emoji.trim();
+    let emoji = emoji.trim();
+    if emoji.starts_with(monochrome_icons::PREFIX) {
+        return None;
+    }
+    let clean = other_icons::emoji(emoji)?;
     if clean.is_empty() {
         return None;
     }
@@ -359,6 +442,28 @@ pub fn emoji_image_source(emoji: &str) -> Option<egui::ImageSource<'static>> {
     None
 }
 
+pub(crate) fn page_title_icon_picker_button(
+    ui: &mut Ui,
+    id_salt: impl std::hash::Hash,
+    current_icon: &str,
+    font_size: f32,
+    color: Color32,
+) -> Option<String> {
+    ui.scope(|ui| {
+        let widgets = &mut ui.visuals_mut().widgets;
+        widgets.inactive.bg_stroke = egui::Stroke::NONE;
+        for state in [
+            &mut widgets.inactive,
+            &mut widgets.hovered,
+            &mut widgets.active,
+        ] {
+            state.weak_bg_fill = Color32::TRANSPARENT;
+        }
+        icon_picker_button(ui, id_salt, current_icon, font_size, Some(color))
+    })
+    .inner
+}
+
 pub fn icon_picker_button(
     ui: &mut Ui,
     id_salt: impl std::hash::Hash,
@@ -378,11 +483,11 @@ pub fn icon_picker_button(
             show_icon_picker_content(ui, &id_salt, current_icon, &mut selected_icon);
         });
     } else {
-        let mut text = RichText::new(button_text).size(font_size);
-        if !crate::config::is_color_icon(button_text)
-            && let Some(color) = color
+        let mut text = RichText::new(page_icon_text(button_text)).size(font_size);
+        if let Some(icon_color) = other_icons::color(ui, button_text)
+            .or(color.filter(|_| !crate::config::is_color_icon(button_text)))
         {
-            text = text.color(color);
+            text = text.color(icon_color);
         }
         ui.persistent_menu_button(text, |ui| {
             show_icon_picker_content(ui, &id_salt, current_icon, &mut selected_icon);

@@ -11,7 +11,21 @@ use super::table_columns::{DEFAULT_TABLE_MAX_ROWS_HEIGHT, TABLE_HEADER_HEIGHT, T
 use super::table_footer::TABLE_FOOTER_HEIGHT;
 
 pub(super) const DEFAULT_GALLERY_MAX_HEIGHT: f32 = 760.0;
+pub(super) const GALLERY_COLUMN_GAP: f32 = 12.0;
+pub(super) const GALLERY_MIN_CARD_WIDTH: f32 = 110.0;
 pub(super) const SELECTION_ACTIONS_GAP: f32 = 6.0;
+
+pub(super) fn gallery_column_limit(width: f32, mobile: bool, full_page: bool) -> u8 {
+    if !mobile && !full_page {
+        return 6;
+    }
+    let min_card_width = if mobile {
+        130.0
+    } else {
+        GALLERY_MIN_CARD_WIDTH
+    };
+    ((width / (min_card_width + GALLERY_COLUMN_GAP)) as u8).clamp(1, 6)
+}
 
 pub(super) fn selection_actions_height(ui: &Ui) -> f32 {
     SELECTION_ACTIONS_GAP + ui.spacing().interact_size.y + ui.spacing().item_spacing.y
@@ -165,6 +179,10 @@ pub(super) fn board_max_column_cards_height(data: &DatabaseData, status_id: i64)
 }
 
 pub fn desired_embedded_height(ui: &Ui, data: &DatabaseData) -> f32 {
+    desired_embedded_height_for_width(ui, data, ui.available_width())
+}
+
+pub(crate) fn desired_embedded_height_for_width(ui: &Ui, data: &DatabaseData, width: f32) -> f32 {
     let chrome_height = 90.0;
     match data.view {
         DatabaseView::Table => {
@@ -181,15 +199,8 @@ pub fn desired_embedded_height(ui: &Ui, data: &DatabaseData) -> f32 {
             (chrome_height + table_total).clamp(180.0, 2600.0)
         }
         DatabaseView::Gallery => {
-            let cols = if crate::ui::mobile::is_mobile(ui.ctx()) {
-                if ui.available_width() < 360.0 {
-                    1
-                } else {
-                    usize::from(data.gallery_columns).clamp(1, 2)
-                }
-            } else {
-                usize::from(data.gallery_columns).max(1)
-            };
+            let limit = gallery_column_limit(width, crate::ui::mobile::is_mobile(ui.ctx()), false);
+            let cols = usize::from(data.gallery_columns.clamp(1, limit));
             let row_count = data.rows.len().div_ceil(cols);
             let (card_h, row_gap) = gallery_card_metrics(data, true);
             let natural_h = if row_count == 0 {

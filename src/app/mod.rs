@@ -37,6 +37,11 @@ pub(super) enum MobileScreen {
     Help,
 }
 
+struct PendingGalleryColumns {
+    columns: u8,
+    writes: usize,
+}
+
 pub struct NoteonApp {
     worker: Option<Worker>,
     data_directory: PathBuf,
@@ -48,7 +53,6 @@ pub struct NoteonApp {
     saved_dock_layout: Option<String>,
     search: Search,
     assistant: crate::assistant::Assistant,
-    assistant_pending: bool,
     saves: Saves,
     generation: u64,
     selected: Option<PageId>,
@@ -57,6 +61,7 @@ pub struct NoteonApp {
     pending_documents: HashMap<u64, (PageId, Option<usize>)>,
     databases: HashMap<PageId, DatabaseData>,
     database_loading: std::collections::HashSet<PageId>,
+    pending_gallery_columns: HashMap<PageId, PendingGalleryColumns>,
     database_lru: VecDeque<PageId>,
     database_property_drafts: HashMap<i64, (String, String)>,
     database_title_drafts: HashMap<PageId, String>,
@@ -98,6 +103,13 @@ pub struct NoteonApp {
 
 impl NoteonApp {
     pub fn new(creation: &eframe::CreationContext<'_>) -> Self {
+        Self::with_data_directory(creation, config::data_directory())
+    }
+
+    fn with_data_directory(
+        creation: &eframe::CreationContext<'_>,
+        directory: crate::error::Result<PathBuf>,
+    ) -> Self {
         #[cfg(target_os = "android")]
         let startup_t0 = std::time::Instant::now();
         egui_extras::install_image_loaders(&creation.egui_ctx);
@@ -109,7 +121,6 @@ impl NoteonApp {
             "[noteon-perf] theme::configure took {} ms",
             theme_t0.elapsed().as_millis()
         );
-        let directory = config::data_directory();
         let data_directory = directory.as_ref().cloned().unwrap_or_default();
         let assistant = crate::assistant::Assistant::load(&data_directory);
         let worker = directory.and_then(|path| {
@@ -132,7 +143,6 @@ impl NoteonApp {
             saved_dock_layout: None,
             search: Search::default(),
             assistant,
-            assistant_pending: false,
             saves: Saves::default(),
             generation: 0,
             selected: None,
@@ -141,6 +151,7 @@ impl NoteonApp {
             pending_documents: HashMap::new(),
             databases: HashMap::new(),
             database_loading: std::collections::HashSet::new(),
+            pending_gallery_columns: HashMap::new(),
             database_lru: VecDeque::new(),
             database_property_drafts: HashMap::new(),
             database_title_drafts: HashMap::new(),
@@ -197,7 +208,6 @@ impl NoteonApp {
         self.trash = target == MobileScreen::Trash;
         self.search.open = target == MobileScreen::Search;
         self.sync_open = target == MobileScreen::Sync;
-        self.assistant.open = target == MobileScreen::Assistant;
         self.settings_open = target == MobileScreen::Settings;
         self.help_open = target == MobileScreen::Help;
         if !self.settings_open {
@@ -285,7 +295,7 @@ impl NoteonApp {
 
     fn close_safely(&mut self, context: &egui::Context) {
         if context.input(|input| input.viewport().close_requested()) && !self.allow_close {
-            if !self.saves.is_idle() || self.busy {
+            if !self.saves.is_idle() || self.busy || !self.pending_gallery_columns.is_empty() {
                 context.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 self.closing = true;
                 self.flush(true);
@@ -296,7 +306,8 @@ impl NoteonApp {
         if self.closing {
             if self.saves.failed {
                 self.closing = false;
-            } else if self.saves.is_idle() && !self.busy {
+            } else if self.saves.is_idle() && !self.busy && self.pending_gallery_columns.is_empty()
+            {
                 self.allow_close = true;
                 self.closing = false;
                 #[cfg(target_os = "android")]
@@ -342,35 +353,37 @@ impl NoteonApp {
 }
 
 impl eframe::App for NoteonApp {
-    #[cfg(target_os = "android")]
     fn raw_input_hook(&mut self, context: &egui::Context, input: &mut egui::RawInput) {
+        if crate::ui::mobile::is_mobile(context) {
+            crate::platform::touch::preserve_release_velocity(context, input);
+        }
+        #[cfg(target_os = "android")]
         crate::platform::android::raw_input(context, input);
-    }
+        #[cfg(windows)]
+        {
+            use mouse_position::mouse_position::Mouse;
 
-    #[cfg(windows)]
-    fn raw_input_hook(&mut self, context: &egui::Context, input: &mut egui::RawInput) {
-        use mouse_position::mouse_position::Mouse;
-
-        if input.hovered_files.is_empty() && input.dropped_files.is_empty() {
-            return;
-        }
-        // The Windows file-drop event carries a path but no cursor coordinates.
-        let Mouse::Position { x, y } = Mouse::get_mouse_position() else {
-            return;
-        };
-        let viewport = input.viewport();
-        if let Some(window) = viewport.inner_rect {
-            let scale = viewport.native_pixels_per_point.map_or_else(
-                || context.pixels_per_point(),
-                |native| native * context.zoom_factor(),
-            );
-            let position = egui::pos2(x as f32, y as f32) / scale;
-            input
-                .events
-                .push(egui::Event::PointerMoved(position - window.min.to_vec2()));
-        }
-        if !input.hovered_files.is_empty() {
-            context.request_repaint_after(std::time::Duration::from_millis(33));
+            if input.hovered_files.is_empty() && input.dropped_files.is_empty() {
+                return;
+            }
+            // The Windows file-drop event carries a path but no cursor coordinates.
+            let Mouse::Position { x, y } = Mouse::get_mouse_position() else {
+                return;
+            };
+            let viewport = input.viewport();
+            if let Some(window) = viewport.inner_rect {
+                let scale = viewport.native_pixels_per_point.map_or_else(
+                    || context.pixels_per_point(),
+                    |native| native * context.zoom_factor(),
+                );
+                let position = egui::pos2(x as f32, y as f32) / scale;
+                input
+                    .events
+                    .push(egui::Event::PointerMoved(position - window.min.to_vec2()));
+            }
+            if !input.hovered_files.is_empty() {
+                context.request_repaint_after(Duration::from_millis(33));
+            }
         }
     }
 
@@ -386,6 +399,11 @@ impl eframe::App for NoteonApp {
         self.flush(false);
         self.close_safely(context);
         self.show(context);
+        if let Err(error) = self.assistant.save_history(&self.data_directory)
+            && self.error.is_none()
+        {
+            self.error = Some(format!("Could not save assistant chats: {error}"));
+        }
         #[cfg(target_os = "android")]
         {
             self.mobile_text_focus =
@@ -403,7 +421,7 @@ impl eframe::App for NoteonApp {
         if crate::platform::android::is_active() {
             let delay = if !self.saves.is_idle()
                 || self.notice.is_some()
-                || self.assistant_pending
+                || self.assistant.has_queued()
                 || self.closing
             {
                 Duration::from_millis(100)

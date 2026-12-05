@@ -43,7 +43,11 @@ impl NoteonApp {
     }
 
     pub(super) fn poll_sync(&mut self) {
-        if self.busy || self.closing || self.saves.failed {
+        if self.busy
+            || self.closing
+            || self.saves.failed
+            || !self.pending_gallery_columns.is_empty()
+        {
             return;
         }
         #[cfg(target_os = "android")]
@@ -52,7 +56,11 @@ impl NoteonApp {
                 sync.pair(code);
             }
         }
-        if !self.saves.is_idle() || self.assistant.is_running() || self.assistant_pending {
+        if !self.saves.is_idle()
+            || self.assistant.is_running()
+            || self.assistant.has_queued()
+            || self.assistant.undo_pending()
+        {
             return;
         }
         if let Some(job) = self.sync.as_ref().and_then(Controller::next_job) {

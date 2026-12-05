@@ -59,7 +59,7 @@ pub(super) fn show_board(
             }
         });
         ui.add_space(6.0);
-        show_cards(ui, data, busy, palette, intents, 1, full_page);
+        show_cards(ui, data, busy, palette, intents, full_page, false);
         return;
     };
 
@@ -553,7 +553,7 @@ pub(super) fn show_board(
                                                 );
                                             } else {
                                                 ui.label(
-                                                    RichText::new(icon)
+                                                    RichText::new(crate::ui::page_icon_text(icon))
                                                         .font(FontId::proportional(13.0))
                                                         .color(palette.text),
                                                 );
@@ -981,7 +981,7 @@ fn show_mobile_board(
                         &row.page.icon
                     };
                     card_ui.horizontal(|ui| {
-                        ui.label(RichText::new(icon).size(14.0));
+                        ui.label(RichText::new(crate::ui::page_icon_text(icon)).size(14.0));
                         ui.add(
                             egui::Label::new(
                                 RichText::new(row.page.display_title())

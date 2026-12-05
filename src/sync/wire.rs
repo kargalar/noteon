@@ -1,5 +1,5 @@
 use std::io::{self, Read, Write};
-use std::net::TcpStream;
+use std::net::{Shutdown, TcpStream};
 use std::time::Duration;
 
 use serde::{Serialize, de::DeserializeOwned};
@@ -59,6 +59,15 @@ fn write_frame(stream: &mut TcpStream, frame: &[u8]) -> Result<()> {
 }
 
 impl Channel {
+    pub(super) fn finish_sending(&self) -> Result<()> {
+        self.stream.shutdown(Shutdown::Write)?;
+        Ok(())
+    }
+
+    pub(super) fn wait_for_peer_close(&mut self) {
+        let _ = self.stream.read(&mut [0]);
+    }
+
     pub(super) fn wait_for_message(&self, timeout: Duration) -> Result<bool> {
         self.stream.set_read_timeout(Some(timeout))?;
         let result = self.stream.peek(&mut [0]);

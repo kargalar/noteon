@@ -24,13 +24,14 @@ use super::{Intent, palette::Palette, primary_button};
 use board::show_board;
 use cards::show_gallery;
 pub use layout::desired_embedded_height;
+pub(crate) use layout::desired_embedded_height_for_width;
 pub use property_menu::{add_property_menu, show_property_edit_menu};
 pub use record_properties::{
     RecordPropertiesTarget, show_record_properties, show_record_property_rows,
 };
 pub(crate) use shared::format_date;
 use table::{delete_selected_table_rows, show_table};
-pub(crate) use table::{is_mobile_row_drag_active, is_mobile_row_drag_active_for};
+pub(crate) use table::{is_mobile_table_drag_active, is_mobile_table_drag_active_for};
 use table_filter::show_table_find_bar;
 use view_options::{show_view_options, sort_key_label};
 
@@ -48,30 +49,41 @@ pub fn show(
     ui: &mut Ui,
     data: &mut DatabaseData,
     page_icon: Option<&str>,
-    breadcrumbs: &[crate::ui::BreadcrumbItem],
+    full_width: bool,
     busy: bool,
     palette: Palette,
     intents: &mut Vec<Intent>,
     drafts: &mut Drafts<'_>,
 ) {
     let mobile = super::mobile::is_mobile(ui.ctx());
+    let scroll_salt = ("database-full-page-scroll", data.page_id);
+    if !mobile {
+        let scroll_id = ui.make_persistent_id(egui::Id::new(scroll_salt));
+        super::selection::suppress_marquee_for_scrollbar(ui, scroll_id, 1);
+    }
     egui::ScrollArea::vertical()
-        .id_salt(("database-full-page-scroll", data.page_id))
-        .drag_to_scroll(mobile && !is_mobile_row_drag_active_for(ui.ctx(), data.page_id))
+        .id_salt(scroll_salt)
+        .drag_to_scroll(mobile && !is_mobile_table_drag_active_for(ui.ctx(), data.page_id))
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            show_inner(
-                ui,
-                data,
-                DatabaseDisplay::Page {
-                    icon: page_icon,
-                    breadcrumbs,
-                    busy,
-                },
-                palette,
-                intents,
-                drafts,
-            );
+            let display = DatabaseDisplay::Page {
+                icon: page_icon,
+                busy,
+            };
+            if full_width {
+                show_inner(ui, data, display, palette, intents, drafts);
+            } else {
+                let mut rect = ui.available_rect_before_wrap();
+                let margin = if mobile { 8.0 } else { 24.0 };
+                let width = (rect.width() - 2.0 * margin)
+                    .max(rect.width().min(200.0))
+                    .min(1140.0);
+                rect = rect.shrink2(egui::vec2((rect.width() - width) * 0.5, 0.0));
+                ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+                    ui.set_width(width);
+                    show_inner(ui, data, display, palette, intents, drafts);
+                });
+            }
         });
 }
 
@@ -93,11 +105,7 @@ pub fn show_embedded(
 }
 
 enum DatabaseDisplay<'a> {
-    Page {
-        icon: Option<&'a str>,
-        breadcrumbs: &'a [crate::ui::BreadcrumbItem],
-        busy: bool,
-    },
+    Page { icon: Option<&'a str>, busy: bool },
     Embedded,
 }
 
@@ -109,16 +117,14 @@ fn show_inner(
     intents: &mut Vec<Intent>,
     drafts: &mut Drafts<'_>,
 ) {
-    let (page_icon, breadcrumbs, busy) = match display {
-        DatabaseDisplay::Page {
-            icon,
-            breadcrumbs,
-            busy,
-        } => (icon, breadcrumbs, busy),
-        DatabaseDisplay::Embedded => (None, &[][..], false),
+    let (page_icon, busy) = match display {
+        DatabaseDisplay::Page { icon, busy } => (icon, busy),
+        DatabaseDisplay::Embedded => (None, false),
     };
     let full_page = matches!(display, DatabaseDisplay::Page { .. });
     let mobile = super::mobile::is_mobile(ui.ctx());
+    let gallery_column_limit =
+        layout::gallery_column_limit(ui.available_width(), mobile, full_page);
     let selection_scope = ui.id().with(("database-row-selection", data.page_id));
     if crate::ui::selection::select_all(ui, selection_scope, true) {
         let rows: std::collections::HashSet<_> = data.rows.iter().map(|row| row.page.id).collect();
@@ -167,82 +173,18 @@ fn show_inner(
     let content = ui.vertical(|ui| {
         if full_page {
             ui.add_space(if mobile { 8.0 } else { 20.0 });
-            if !breadcrumbs.is_empty() {
-                if mobile {
-                    if let Some(parent) = breadcrumbs.last() {
-                        let label = if parent.icon.is_empty() {
-                            format!("‹  {}", parent.title)
-                        } else {
-                            format!("‹  {} {}", parent.icon, parent.title)
-                        };
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new(label)
-                                        .font(FontId::proportional(13.0))
-                                        .color(palette.muted),
-                                )
-                                .corner_radius(8)
-                                .min_size(egui::vec2(0.0, 34.0)),
-                            )
-                            .clicked()
-                        {
-                            intents.push(Intent::Open(parent.id, None));
-                        }
-                        ui.add_space(6.0);
-                    }
-                } else {
-                    ui.horizontal(|ui| {
-                        for item in breadcrumbs {
-                            let label = if !item.icon.is_empty() {
-                                format!("{}  {}", item.icon, item.title)
-                            } else {
-                                item.title.clone()
-                            };
-                            let resp = ui.add(
-                                egui::Button::new(
-                                    RichText::new(label)
-                                        .font(FontId::proportional(12.0))
-                                        .color(palette.muted),
-                                )
-                                .frame(false),
-                            );
-                            if resp.hovered() {
-                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                            }
-                            if resp.clicked() {
-                                intents.push(Intent::Open(item.id, None));
-                            } else if resp.middle_clicked() {
-                                intents.push(Intent::OpenInTab(item.id));
-                            }
-                            ui.label(
-                                RichText::new("/")
-                                    .font(FontId::proportional(12.0))
-                                    .color(palette.muted),
-                            );
-                        }
-                        ui.label(
-                            RichText::new(&data.title)
-                                .font(FontId::proportional(12.0))
-                                .color(palette.muted),
-                        );
-                    });
-                    ui.add_space(8.0);
-                }
-            }
-
             ui.horizontal(|ui| {
                 let current_icon = if !data.icon.is_empty() {
                     &data.icon
                 } else {
                     page_icon.unwrap_or("▦")
                 };
-                if let Some(new_icon) = crate::ui::icon_picker_button(
+                if let Some(new_icon) = crate::ui::page_title_icon_picker_button(
                     ui,
                     ("database-header-icon", data.page_id),
                     current_icon,
                     if mobile { 28.0 } else { 34.0 },
-                    Some(palette.accent),
+                    palette.accent,
                 ) {
                     data.icon = new_icon.clone();
                     intents.push(Intent::Action(Action::SetDatabaseRecordIcon {
@@ -251,8 +193,7 @@ fn show_inner(
                     }));
                 }
                 ui.add_space(if mobile { 6.0 } else { 10.0 });
-                let menu_width = if mobile { 0.0 } else { 38.0 };
-                let title_width = (ui.available_width() - menu_width).max(0.0);
+                let title_width = ui.available_width().max(0.0);
                 show_title(
                     ui,
                     data,
@@ -261,11 +202,6 @@ fn show_inner(
                     title_width,
                     intents,
                 );
-                if !mobile {
-                    ui.persistent_menu_button("···", |ui| {
-                        super::page_transfer::show_page_file_actions(ui, data.page_id, intents);
-                    });
-                }
             });
             ui.add_space(if mobile { 10.0 } else { 16.0 });
         } else {
@@ -449,7 +385,17 @@ fn show_inner(
                             add_property_menu(ui, data, intents);
                         },
                     );
-                    show_view_options(ui, data, intents);
+                    show_view_options(ui, data, gallery_column_limit, intents);
+                    if full_page {
+                        super::page_comments::show(
+                            ui,
+                            data.page_id,
+                            &data.comments,
+                            busy,
+                            palette,
+                            intents,
+                        );
+                    }
                     if data.view != DatabaseView::Board {
                         let touch_sel_id = egui::Id::new(("database-touch-select", data.page_id));
                         let touch_sel = ui
@@ -545,8 +491,18 @@ fn show_inner(
                             );
                         }
 
-                        show_view_options(ui, data, intents);
+                        show_view_options(ui, data, gallery_column_limit, intents);
                         show_sort_menu(ui, data, intents);
+                        if full_page {
+                            super::page_comments::show(
+                                ui,
+                                data.page_id,
+                                &data.comments,
+                                busy,
+                                palette,
+                                intents,
+                            );
+                        }
                     });
                 });
             }
@@ -590,6 +546,16 @@ fn show_inner(
             palette,
             intents,
         );
+    }
+}
+
+fn set_gallery_columns(data: &mut DatabaseData, columns: u8, intents: &mut Vec<Intent>) {
+    if data.gallery_columns != columns {
+        data.gallery_columns = columns;
+        intents.push(Intent::Action(Action::SetDatabaseGalleryColumns {
+            page: data.page_id,
+            columns,
+        }));
     }
 }
 

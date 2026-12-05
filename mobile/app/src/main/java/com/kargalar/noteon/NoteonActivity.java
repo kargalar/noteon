@@ -11,6 +11,7 @@ import android.media.MediaMetadataRetriever;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.provider.MediaStore;
 import android.provider.OpenableColumns;
 import android.text.InputType;
 import android.view.KeyEvent;
@@ -187,6 +188,27 @@ public final class NoteonActivity extends NativeActivity {
 
     public void scanQr() {
         runOnUiThread(() -> startActivityForResult(new Intent(this, QrActivity.class), SCAN_QR));
+    }
+
+    public void chooseImage() {
+        runOnUiThread(() -> {
+            if (Build.VERSION.SDK_INT >= 33) {
+                try {
+                    startActivityForResult(new Intent(MediaStore.ACTION_PICK_IMAGES).setType("image/*"), PICK_DOCUMENT);
+                    return;
+                } catch (android.content.ActivityNotFoundException ignored) {
+                    // Fall back to the document picker on devices without a photo picker.
+                }
+            }
+            Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT)
+                .addCategory(Intent.CATEGORY_OPENABLE).setType("image/*");
+            try {
+                startActivityForResult(intent, PICK_DOCUMENT);
+            } catch (RuntimeException error) {
+                nativeFile(null);
+                toast("No image picker is available.");
+            }
+        });
     }
 
     public void chooseFile(boolean save, String extensions, String title) {

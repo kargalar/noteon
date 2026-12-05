@@ -9,6 +9,9 @@ try {
     Copy-Item -LiteralPath (Join-Path $noteonRoot 'target/release/noteon.exe') -Destination (Join-Path $noteonPackage 'Noteon.exe')
     Copy-Item -LiteralPath (Join-Path $noteonRoot 'README.md') -Destination $noteonPackage
     Copy-Item -LiteralPath (Join-Path $noteonRoot 'LICENSE') -Destination $noteonPackage
+    $noteonAssets = Join-Path $noteonPackage 'assets'
+    New-Item -ItemType Directory -Path $noteonAssets -Force | Out-Null
+    Copy-Item -Path (Join-Path $noteonRoot 'assets/*.LICENSE.md') -Destination $noteonAssets
     $noteonDocs = Join-Path $noteonPackage 'docs'
     New-Item -ItemType Directory -Path $noteonDocs -Force | Out-Null
     Copy-Item -Path (Join-Path $noteonRoot 'docs/*.md') -Destination $noteonDocs

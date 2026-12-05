@@ -24,10 +24,8 @@ pub(super) struct RecordPropertiesContext<'a> {
 
 pub(super) struct HeaderOptions<'a> {
     pub(super) palette: Palette,
-    pub(super) breadcrumbs: &'a [crate::ui::BreadcrumbItem],
     pub(super) widget_scope: Option<u64>,
     pub(super) highlight: super::find::FindHighlight<'a>,
-    pub(super) history: &'a [crate::domain::model::PageHistorySummary],
 }
 
 pub(super) fn show(
@@ -39,10 +37,8 @@ pub(super) fn show(
 ) -> (Canvas, Vec<Intent>) {
     let HeaderOptions {
         palette,
-        breadcrumbs,
         widget_scope,
         highlight,
-        history,
     } = options;
     let super::find::FindHighlight {
         query: find_query,
@@ -53,42 +49,6 @@ pub(super) fn show(
     let page = &mut document.page;
     let mut page_changed = false;
     let mobile = crate::ui::mobile::is_mobile(ui.ctx());
-    if mobile {
-        if let Some(parent) = breadcrumbs.last() {
-            let label = if parent.icon.is_empty() {
-                format!("‹  {}", parent.title)
-            } else {
-                format!("‹  {} {}", parent.icon, parent.title)
-            };
-            if ui
-                .add(
-                    egui::Button::new(RichText::new(label).size(13.0).color(palette.muted))
-                        .corner_radius(8)
-                        .min_size(vec2(0.0, 34.0)),
-                )
-                .clicked()
-            {
-                intents.push(Intent::Open(parent.id, None));
-            }
-            ui.add_space(4.0);
-        }
-    } else {
-        egui::Frame::new()
-            .fill(palette.sidebar)
-            .corner_radius(10)
-            .inner_margin(egui::Margin::symmetric(8, 3))
-            .show(ui, |ui| {
-                breadcrumb(
-                    ui,
-                    page,
-                    palette,
-                    breadcrumbs,
-                    &mut intents,
-                    &mut page_changed,
-                    history,
-                );
-            });
-    }
     let width = ui.available_width();
     let has_cover = page.cover != 0 || page.cover_image.is_some();
     if has_cover || !mobile {
@@ -276,7 +236,7 @@ pub(super) fn show(
         ui.add_space(if mobile { 8.0 } else { 12.0 });
     }
     let (document_width, inset) = if mobile {
-        let ins = 8.0;
+        let ins = if page.full_width { 0.0 } else { 8.0 };
         let doc_w = (width - ins * 2.0).max(160.0);
         (doc_w, ins)
     } else if page.full_width {
@@ -334,6 +294,7 @@ pub(super) fn show(
         },
         page.created_at,
         &document.properties,
+        &document.comments,
         record_context.as_mut(),
         false,
         palette,
@@ -368,47 +329,115 @@ pub(super) fn show(
     )
 }
 
-fn breadcrumb(
+pub(super) fn show_page_bar(
     ui: &mut Ui,
-    page: &mut Page,
+    page: &Page,
+    palette: Palette,
+    breadcrumbs: &[crate::ui::BreadcrumbItem],
+    can_find: bool,
+    history: &[crate::domain::model::PageHistorySummary],
+    intents: &mut Vec<Intent>,
+) {
+    let mobile = crate::ui::mobile::is_mobile(ui.ctx());
+    let button_size = if mobile { 40.0 } else { 28.0 };
+    egui::Frame::new()
+        .fill(palette.sidebar)
+        .corner_radius(10)
+        .inner_margin(egui::Margin::symmetric(8, 3))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let spacing = ui.spacing().item_spacing.x;
+                let actions_width = button_size * 3.0 + spacing * 2.0;
+                if ui.available_width() >= actions_width + 2.0 * (button_size + spacing) + 48.0 {
+                    show_page_navigation(ui, palette, intents);
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    PageActions {
+                        page,
+                        can_find,
+                        history,
+                    }
+                    .show(ui, palette, PageActionLayout::Expanded, intents);
+                    show_page_path(ui, page, palette, breadcrumbs, intents);
+                });
+            });
+        });
+}
+
+pub(crate) fn show_page_navigation(ui: &mut Ui, palette: Palette, intents: &mut Vec<Intent>) {
+    if quiet_button(ui, "‹", palette.muted)
+        .on_hover_text("Back · Alt + Left")
+        .clicked()
+    {
+        intents.push(Intent::Back);
+    }
+    if quiet_button(ui, "›", palette.muted)
+        .on_hover_text("Forward · Alt + Right")
+        .clicked()
+    {
+        intents.push(Intent::Forward);
+    }
+}
+
+pub(crate) fn show_page_path(
+    ui: &mut Ui,
+    page: &Page,
     palette: Palette,
     breadcrumbs: &[crate::ui::BreadcrumbItem],
     intents: &mut Vec<Intent>,
-    page_changed: &mut bool,
-    history: &[crate::domain::model::PageHistorySummary],
 ) {
-    ui.horizontal(|ui| {
-        if quiet_button(ui, "‹", palette.muted)
-            .on_hover_text("Back · Alt + Left")
-            .clicked()
-        {
-            intents.push(Intent::Back);
-        }
-        if quiet_button(ui, "›", palette.muted)
-            .on_hover_text("Forward · Alt + Right")
-            .clicked()
-        {
-            intents.push(Intent::Forward);
-        }
+    let mobile = crate::ui::mobile::is_mobile(ui.ctx());
+    let path_width = ui.available_width().max(0.0);
+    ui.allocate_ui_with_layout(
+        vec2(path_width, if mobile { 40.0 } else { 28.0 }),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.set_width(path_width);
+            egui::ScrollArea::horizontal()
+                .id_salt(("page-path", page.id))
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                .drag_to_scroll(mobile)
+                .stick_to_right(true)
+                .auto_shrink([false, true])
+                .show(ui, |ui| breadcrumb(ui, page, palette, breadcrumbs, intents));
+        },
+    );
+}
+
+fn breadcrumb(
+    ui: &mut Ui,
+    page: &Page,
+    palette: Palette,
+    breadcrumbs: &[crate::ui::BreadcrumbItem],
+    intents: &mut Vec<Intent>,
+) {
+    let mobile = crate::ui::mobile::is_mobile(ui.ctx());
+    let text_size = if mobile { 14.0 } else { 12.0 };
+    let min_size = vec2(0.0, if mobile { 36.0 } else { 0.0 });
+    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
         for item in breadcrumbs {
             let resp = if let Some(source) = crate::ui::emoji_image_source(&item.icon) {
                 let img = egui::Image::new(source).fit_to_exact_size(egui::vec2(12.0, 12.0));
                 ui.add(
                     egui::Button::image_and_text(
                         img,
-                        RichText::new(&item.title).size(12.0).color(palette.muted),
+                        RichText::new(&item.title)
+                            .size(text_size)
+                            .color(palette.muted),
                     )
-                    .frame(false),
+                    .frame(false)
+                    .min_size(min_size),
                 )
             } else {
                 let label = if !item.icon.is_empty() {
-                    format!("{}  {}", item.icon, item.title)
+                    format!("{}  {}", crate::ui::page_icon_text(&item.icon), item.title)
                 } else {
                     item.title.clone()
                 };
                 ui.add(
-                    egui::Button::new(RichText::new(label).size(12.0).color(palette.muted))
-                        .frame(false),
+                    egui::Button::new(RichText::new(label).size(text_size).color(palette.muted))
+                        .frame(false)
+                        .min_size(min_size),
                 )
             };
             if resp.hovered() {
@@ -419,128 +448,209 @@ fn breadcrumb(
             } else if resp.middle_clicked() {
                 intents.push(Intent::OpenInTab(item.id));
             }
-            ui.label(RichText::new("/").size(12.0).color(palette.muted));
+            ui.label(RichText::new("/").size(text_size).color(palette.muted));
         }
-        let title_width = (ui.available_width() - 116.0).max(0.0);
-        ui.scope(|ui| {
-            ui.set_max_width(title_width);
-            let title = if let Some(source) = crate::ui::emoji_image_source(&page.icon) {
-                ui.add(egui::Image::new(source).fit_to_exact_size(egui::vec2(12.0, 12.0)));
-                page.display_title().to_owned()
-            } else if page.icon.is_empty() {
-                page.display_title().to_owned()
-            } else {
-                format!("{}  {}", page.icon, page.display_title())
-            };
-            ui.add(egui::Label::new(RichText::new(title).size(12.0)).truncate())
-                .on_hover_text(page.display_title());
-        });
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.persistent_menu_button("···", |ui| {
-                let full_width_label = if page.full_width {
-                    "⤡  Standard width"
-                } else {
-                    "⤢  Full width"
-                };
-                if ui.button(full_width_label).clicked() {
-                    page.full_width = !page.full_width;
-                    *page_changed = true;
-                    ui.close_menu();
-                }
-                let collapse_id = egui::Id::new(("page-properties-collapsed", page.id));
-                let is_collapsed = ui
-                    .ctx()
-                    .data_mut(|d| {
-                        d.get_persisted::<bool>(collapse_id)
-                            .or_else(|| d.get_temp::<bool>(collapse_id))
-                    })
-                    .unwrap_or(false);
-                let toggle_label = if is_collapsed {
-                    "👁  Özellikleri göster"
-                } else {
-                    "👁  Özellikleri gizle"
-                };
-                if ui.button(toggle_label).clicked() {
-                    let new_state = !is_collapsed;
-                    ui.ctx().data_mut(|d| {
-                        d.insert_temp(collapse_id, new_state);
-                        d.insert_persisted(collapse_id, new_state);
-                    });
-                    ui.close_menu();
-                }
-                if ui.button("🔍  Sayfada ara\tCtrl + F").clicked() {
-                    intents.push(Intent::FindInPage);
-                    ui.close_menu();
-                }
-                ui.separator();
-                if ui.button(text::NEW_CHILD).clicked() {
-                    intents.push(Intent::Action(Action::CreatePage(Some(page.id))));
-                    ui.close_menu();
-                }
-                if ui.button(text::DUPLICATE).clicked() {
-                    intents.push(Intent::Action(Action::Duplicate(page.id)));
-                    ui.close_menu();
-                }
-                crate::ui::page_transfer::show_page_file_actions(ui, page.id, intents);
-                if ui.button(text::IMPORT_MARKDOWN).clicked() {
-                    intents.push(Intent::Action(Action::Import));
-                    ui.close_menu();
-                }
-                ui.separator();
-                if ui
-                    .button(RichText::new(text::MOVE_TO_TRASH).color(palette.danger))
-                    .clicked()
-                {
-                    intents.push(Intent::Action(Action::Trash(page.id)));
-                    ui.close_menu();
-                }
-                ui.separator();
-                ui.persistent_menu_button("🕒  Değişiklik Geçmişi", |ui| {
-                    show_history_menu(ui, page.id, history, palette, intents);
-                });
-            });
-            if quiet_button(
-                ui,
-                if page.full_width { "⤡" } else { "⤢" },
-                if page.full_width {
-                    palette.accent
-                } else {
-                    palette.muted
-                },
+        let title = if let Some(source) = crate::ui::emoji_image_source(&page.icon) {
+            ui.add(egui::Image::new(source).fit_to_exact_size(egui::vec2(12.0, 12.0)));
+            page.display_title().to_owned()
+        } else if page.icon.is_empty() {
+            page.display_title().to_owned()
+        } else {
+            format!(
+                "{}  {}",
+                crate::ui::page_icon_text(&page.icon),
+                page.display_title()
             )
-            .on_hover_text(if page.full_width {
-                "Standard width"
-            } else {
-                "Full width"
-            })
-            .clicked()
-            {
-                page.full_width = !page.full_width;
-                *page_changed = true;
-            }
-            if quiet_button(
-                ui,
-                if page.favorite { "★" } else { "☆" },
-                if page.favorite {
-                    palette.accent
-                } else {
-                    palette.muted
-                },
-            )
-            .on_hover_text("Favorite")
-            .clicked()
-            {
-                intents.push(Intent::Action(Action::Favorite(page.id)));
-            }
-        });
+        };
+        let title = RichText::new(title).size(text_size);
+        ui.label(if mobile { title.strong() } else { title })
+            .on_hover_text(page.display_title());
     });
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct PageActions<'a> {
+    pub page: &'a Page,
+    pub can_find: bool,
+    pub history: &'a [crate::domain::model::PageHistorySummary],
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum PageActionLayout {
+    Expanded,
+    Compact { can_back: bool, can_forward: bool },
+}
+
+impl PageActions<'_> {
+    pub(crate) fn show(
+        self,
+        ui: &mut Ui,
+        palette: Palette,
+        layout: PageActionLayout,
+        intents: &mut Vec<Intent>,
+    ) {
+        let Self {
+            page,
+            can_find,
+            history,
+        } = self;
+        let compact = matches!(layout, PageActionLayout::Compact { .. });
+        let button_size = if crate::ui::mobile::is_mobile(ui.ctx()) {
+            40.0
+        } else {
+            28.0
+        };
+        ui.scope(|ui| {
+            ui.spacing_mut().interact_size = vec2(button_size, button_size);
+            ui.persistent_menu_button(
+                RichText::new("···").size(if compact { 18.0 } else { 14.0 }),
+                |ui| {
+                    if let PageActionLayout::Compact {
+                        can_back,
+                        can_forward,
+                    } = layout
+                    {
+                        if can_back && ui.button("←  Back").clicked() {
+                            intents.push(Intent::Back);
+                            ui.close_menu();
+                        }
+                        if can_forward && ui.button("→  Forward").clicked() {
+                            intents.push(Intent::Forward);
+                            ui.close_menu();
+                        }
+                        let favorite_label = if page.favorite {
+                            "★  Remove from favorites"
+                        } else {
+                            "☆  Add to favorites"
+                        };
+                        if ui.button(favorite_label).clicked() {
+                            intents.push(Intent::Action(Action::Favorite(page.id)));
+                            ui.close_menu();
+                        }
+                        if ui.button("↶  Undo").clicked() {
+                            intents.push(Intent::Undo);
+                            ui.close_menu();
+                        }
+                        if ui.button("↷  Redo").clicked() {
+                            intents.push(Intent::Redo);
+                            ui.close_menu();
+                        }
+                        ui.separator();
+                    }
+                    let full_width_label = if page.full_width {
+                        "⤡  Standard width"
+                    } else {
+                        "⤢  Full width"
+                    };
+                    if ui.button(full_width_label).clicked() {
+                        intents.push(Intent::TogglePageWidth(page.id));
+                        ui.close_menu();
+                    }
+                    if !page.is_database {
+                        let collapse_id = egui::Id::new(("page-properties-collapsed", page.id));
+                        let is_collapsed = ui
+                            .ctx()
+                            .data_mut(|d| {
+                                d.get_persisted::<bool>(collapse_id)
+                                    .or_else(|| d.get_temp::<bool>(collapse_id))
+                            })
+                            .unwrap_or(false);
+                        let toggle_label = if is_collapsed {
+                            "👁  Özellikleri göster"
+                        } else {
+                            "👁  Özellikleri gizle"
+                        };
+                        if ui.button(toggle_label).clicked() {
+                            let new_state = !is_collapsed;
+                            ui.ctx().data_mut(|d| {
+                                d.insert_temp(collapse_id, new_state);
+                                d.insert_persisted(collapse_id, new_state);
+                            });
+                            ui.close_menu();
+                        }
+                    }
+                    if can_find && ui.button("🔍  Sayfada ara\tCtrl + F").clicked() {
+                        intents.push(Intent::FindOnPage(page.id));
+                        ui.close_menu();
+                    }
+                    ui.separator();
+                    if page.is_database && ui.button("+ New record").clicked() {
+                        intents.push(Intent::Action(Action::CreateDatabaseRecord(page.id)));
+                        ui.close_menu();
+                    }
+                    if !page.is_database || compact {
+                        if ui.button(text::NEW_CHILD).clicked() {
+                            intents.push(Intent::Action(Action::CreatePage(Some(page.id))));
+                            ui.close_menu();
+                        }
+                        if ui.button(text::DUPLICATE).clicked() {
+                            intents.push(Intent::Action(Action::Duplicate(page.id)));
+                            ui.close_menu();
+                        }
+                    }
+                    crate::ui::page_transfer::show_page_file_actions(ui, page.id, intents);
+                    if ui.button(text::IMPORT_MARKDOWN).clicked() {
+                        intents.push(Intent::Action(Action::Import));
+                        ui.close_menu();
+                    }
+                    ui.separator();
+                    if ui
+                        .button(RichText::new(text::MOVE_TO_TRASH).color(palette.danger))
+                        .clicked()
+                    {
+                        intents.push(Intent::Action(Action::Trash(page.id)));
+                        ui.close_menu();
+                    }
+                    ui.separator();
+                    ui.persistent_menu_button("🕒  Değişiklik Geçmişi", |ui| {
+                        show_history_menu(ui, page.id, history, palette, intents);
+                    });
+                },
+            );
+        });
+        if compact {
+            return;
+        }
+        if quiet_button(
+            ui,
+            if page.full_width { "⤡" } else { "⤢" },
+            if page.full_width {
+                palette.accent
+            } else {
+                palette.muted
+            },
+        )
+        .on_hover_text(if page.full_width {
+            "Standard width"
+        } else {
+            "Full width"
+        })
+        .clicked()
+        {
+            intents.push(Intent::TogglePageWidth(page.id));
+        }
+        if quiet_button(
+            ui,
+            if page.favorite { "★" } else { "☆" },
+            if page.favorite {
+                palette.accent
+            } else {
+                palette.muted
+            },
+        )
+        .on_hover_text("Favorite")
+        .clicked()
+        {
+            intents.push(Intent::Action(Action::Favorite(page.id)));
+        }
+    }
 }
 
 fn identity(ui: &mut Ui, page: &mut Page, palette: Palette) -> bool {
     let mut page_changed = false;
     ui.horizontal(|ui| {
         if let Some(new_icon) =
-            crate::ui::icon_picker_button(ui, page.id, &page.icon, 29.0, Some(palette.accent))
+            crate::ui::page_title_icon_picker_button(ui, page.id, &page.icon, 29.0, palette.accent)
         {
             page.icon = new_icon;
             page_changed = true;
@@ -685,16 +795,7 @@ fn title(
         let title_id = title_widget_id(page.id, widget_scope);
         if *title_focus {
             ui.ctx().memory_mut(|mem| mem.request_focus(title_id));
-            let mut state =
-                egui::text_edit::TextEditState::load(ui.ctx(), title_id).unwrap_or_default();
-            let char_count = page.title.chars().count();
-            state
-                .cursor
-                .set_char_range(Some(egui::text::CCursorRange::two(
-                    egui::text::CCursor::new(0),
-                    egui::text::CCursor::new(char_count),
-                )));
-            state.store(ui.ctx(), title_id);
+            select_title_text(ui, title_id, &page.title);
         }
         if ui.memory(|mem| mem.has_focus(title_id)) {
             intents.extend(
@@ -710,7 +811,6 @@ fn title(
                 .id(title_id)
                 .font(title_font.clone())
                 .frame(false)
-                .hint_text(UNTITLED)
                 .desired_rows(1)
                 .desired_width(title_w)
                 .margin(egui::Margin::ZERO)
@@ -726,7 +826,6 @@ fn title(
                 .id(title_id)
                 .font(title_font.clone())
                 .frame(false)
-                .hint_text(UNTITLED)
                 .margin(egui::Margin::ZERO)
                 .layouter(&mut layouter);
             ui.add_sized([title_w, 51.0], title_edit)
@@ -735,16 +834,7 @@ fn title(
         changed |= title_resp.changed();
         if *title_focus {
             title_resp.request_focus();
-            let mut state =
-                egui::text_edit::TextEditState::load(ui.ctx(), title_resp.id).unwrap_or_default();
-            let char_count = page.title.chars().count();
-            state
-                .cursor
-                .set_char_range(Some(egui::text::CCursorRange::two(
-                    egui::text::CCursor::new(0),
-                    egui::text::CCursor::new(char_count),
-                )));
-            state.store(ui.ctx(), title_resp.id);
+            select_title_text(ui, title_id, &page.title);
             *title_focus = false;
             ui.ctx().request_repaint();
         }
@@ -758,6 +848,15 @@ fn title(
                 content: String::new(),
                 text_styles: Vec::new(),
             }));
+        }
+        if page.title.is_empty() && !title_resp.has_focus() {
+            ui.painter_at(title_resp.rect).text(
+                title_resp.rect.left_top(),
+                egui::Align2::LEFT_TOP,
+                UNTITLED,
+                title_font,
+                palette.muted.gamma_multiply(0.65),
+            );
         }
         title_resp.persistent_context_menu(|ui| {
             ui.set_min_width(240.0);
@@ -905,11 +1004,22 @@ fn title(
     changed
 }
 
-fn title_widget_id(page_id: i64, widget_scope: Option<u64>) -> egui::Id {
+pub(super) fn title_widget_id(page_id: i64, widget_scope: Option<u64>) -> egui::Id {
     widget_scope.map_or_else(
         || egui::Id::new(("title", page_id)),
         |scope| egui::Id::new(("title", scope, page_id)),
     )
+}
+
+pub(super) fn select_title_text(ui: &Ui, title_id: egui::Id, title: &str) {
+    let mut state = egui::text_edit::TextEditState::load(ui.ctx(), title_id).unwrap_or_default();
+    state
+        .cursor
+        .set_char_range(Some(egui::text::CCursorRange::two(
+            egui::text::CCursor::new(0),
+            egui::text::CCursor::new(title.chars().count()),
+        )));
+    state.store(ui.ctx(), title_id);
 }
 
 fn cover(ui: &Ui, rect: Rect, color: Color32) {
@@ -951,7 +1061,7 @@ fn format_history_timestamp(timestamp: i64) -> String {
     }
 }
 
-pub(crate) fn show_history_menu(
+fn show_history_menu(
     ui: &mut Ui,
     page_id: crate::domain::model::PageId,
     history: &[crate::domain::model::PageHistorySummary],
@@ -1042,5 +1152,95 @@ pub(crate) fn show_history_menu(
                     ui.separator();
                 }
             });
+    }
+}
+
+#[cfg(test)]
+mod page_bar_tests {
+    use super::*;
+    use crate::ui::BreadcrumbItem;
+
+    #[test]
+    fn page_bar_keeps_its_actions_on_the_right_even_with_a_long_path() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut repository =
+            crate::storage::Repository::open(&directory.path().join("test.sqlite")).unwrap();
+        let note = repository.create_page(None, "Note").unwrap();
+        let database = repository.create_database(None).unwrap();
+        let context = egui::Context::default();
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(330.0, 460.0));
+        let palette = Palette::new(false);
+        let path = [BreadcrumbItem {
+            id: 99,
+            title: "A folder with a long name ".repeat(10),
+            icon: String::new(),
+        }];
+
+        let frame = |page: &Page, events| {
+            let mut intents = Vec::new();
+            let output = context.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |context| {
+                    egui::CentralPanel::default().show(context, |ui| {
+                        show_page_bar(ui, page, palette, &path, true, &[], &mut intents);
+                    });
+                },
+            );
+            (output, intents)
+        };
+        let controls = |output: &egui::FullOutput| {
+            ["☆", "⤢", "···"].map(|label| {
+                output
+                    .shapes
+                    .iter()
+                    .find_map(|shape| {
+                        if let egui::Shape::Text(text) = &shape.shape
+                            && text.galley.text() == label
+                        {
+                            return Some(text.pos + text.galley.size() * 0.5);
+                        }
+                        None
+                    })
+                    .unwrap()
+            })
+        };
+        let click = |pos| {
+            let mut events = vec![egui::Event::PointerMoved(pos)];
+            for pressed in [true, false] {
+                events.push(egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+            events
+        };
+        let note = repository.page(note).unwrap();
+        let database = repository.page(database).unwrap();
+        let positions = controls(&frame(&note, Vec::new()).0);
+        assert_eq!(positions, controls(&frame(&database, Vec::new()).0));
+        assert!(
+            positions
+                .iter()
+                .all(|&point| screen.contains(point) && point.x > 200.0)
+        );
+        let (_, intents) = frame(&database, click(positions[1]));
+        assert!(intents.iter().any(|intent| matches!(intent,
+            Intent::TogglePageWidth(id) if *id == database.id
+        )));
+        let (_, intents) = frame(&database, click(positions[0]));
+        assert!(intents.iter().any(|intent| matches!(intent,
+            Intent::Action(Action::Favorite(id)) if *id == database.id
+        )));
+        frame(&database, click(positions[2]));
+        let (menu, _) = frame(&database, Vec::new());
+        assert!(menu.shapes.iter().any(|shape| matches!(&shape.shape,
+            egui::Shape::Text(text) if text.galley.text().contains("Full width")
+        )));
     }
 }

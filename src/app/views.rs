@@ -3,7 +3,8 @@ use eframe::egui::{self, Color32, RichText, Stroke, vec2};
 use egui_dock::{DockArea, OverlayType, Style as DockStyle, TabViewer};
 
 use crate::config;
-use crate::domain::model::{BlockKind, BulkBlockStyleOp};
+use crate::domain::model::{BlockKind, BulkBlockStyleOp, DatabaseView, PageId};
+use crate::ui::editor::{PageActionLayout, PageActions, show_page_navigation, show_page_path};
 use crate::ui::text;
 use crate::ui::{
     CustomColorKey, DockSide, Intent, ThemeSection, mobile, palette::Palette, primary_button,
@@ -71,7 +72,7 @@ impl NoteonApp {
             .exact_height(mobile::TOP_BAR_HEIGHT)
             .frame(mobile::mobile_top_bar_frame(palette))
             .show(context, |ui| {
-                self.show_mobile_top_bar(ui, palette, sync_pending, is_database_selected, intents);
+                self.show_mobile_top_bar(ui, palette, sync_pending, intents);
             });
 
         if self.error.is_some() || self.saves.failed || self.notice.is_some() || self.closing {
@@ -180,7 +181,6 @@ impl NoteonApp {
                                     editors: &mut self.editors,
                                     editor_lru: &mut self.editor_lru,
                                     sidebar: &self.sidebar,
-                                    selected: &mut self.selected,
                                     pending_documents: &self.pending_documents,
                                     databases: &mut self.databases,
                                     database_lru: &mut self.database_lru,
@@ -265,7 +265,6 @@ impl NoteonApp {
         ui: &mut egui::Ui,
         palette: Palette,
         sync_pending: bool,
-        is_database_selected: bool,
         intents: &mut Vec<Intent>,
     ) {
         ui.horizontal_centered(|ui| match self.mobile_screen {
@@ -323,120 +322,37 @@ impl NoteonApp {
                         self.set_mobile_screen(MobileScreen::Pages);
                     }
                 }
-                let right_controls_w = 96.0 + if sync_pending { 36.0 } else { 0.0 };
-                let title_w = (ui.available_width() - right_controls_w).max(60.0);
-                let page = self.selected.and_then(|id| self.sidebar.page(id));
-                ui.allocate_ui(vec2(title_w, 36.0), |ui| {
-                    ui.horizontal_centered(|ui| {
-                        if let Some(page) = page {
-                            let label = if page.icon.is_empty() {
-                                page.display_title().to_owned()
-                            } else {
-                                format!("{} {}", page.icon, page.display_title())
-                            };
-                            ui.add(
-                                egui::Label::new(RichText::new(label).size(15.0).strong())
-                                    .truncate(),
-                            );
-                        } else {
-                            ui.label(RichText::new("Page").size(15.0).strong());
-                        }
-                    });
-                });
+                let can_forward = self.history_index + 1 < self.history.len();
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if let Some(page_id) = self.selected {
-                        let is_fav = self.sidebar.page(page_id).is_some_and(|page| page.favorite);
-                        let history = self
-                            .editors
-                            .get(&page_id)
-                            .map(|e| e.history.clone())
-                            .unwrap_or_default();
-                        ui.persistent_menu_button(
-                            RichText::new("⋯").size(18.0).color(palette.muted),
-                            |ui| {
-                                let fav_label = if is_fav {
-                                    "★  Remove from favorites"
-                                } else {
-                                    "☆  Add to favorites"
-                                };
-                                if ui.button(fav_label).clicked() {
-                                    intents.push(Intent::Action(Action::Favorite(page_id)));
-                                    ui.close_menu();
-                                }
-                                if !is_database_selected {
-                                    let collapse_id =
-                                        egui::Id::new(("page-properties-collapsed", page_id));
-                                    let is_collapsed = ui
-                                        .ctx()
-                                        .data_mut(|d| {
-                                            d.get_persisted::<bool>(collapse_id)
-                                                .or_else(|| d.get_temp::<bool>(collapse_id))
-                                        })
-                                        .unwrap_or(false);
-                                    let toggle_label = if is_collapsed {
-                                        "👁  Show properties"
-                                    } else {
-                                        "👁  Hide properties"
-                                    };
-                                    if ui.button(toggle_label).clicked() {
-                                        let new_state = !is_collapsed;
-                                        ui.ctx().data_mut(|d| {
-                                            d.insert_temp(collapse_id, new_state);
-                                            d.insert_persisted(collapse_id, new_state);
-                                        });
-                                        ui.close_menu();
-                                    }
-                                }
-                                if ui.button("↶  Undo").clicked() {
-                                    intents.push(Intent::Undo);
-                                    ui.close_menu();
-                                }
-                                if ui.button("↷  Redo").clicked() {
-                                    intents.push(Intent::Redo);
-                                    ui.close_menu();
-                                }
-                                ui.separator();
-                                if ui.button(text::NEW_CHILD).clicked() {
-                                    intents.push(Intent::Action(Action::CreatePage(Some(page_id))));
-                                    ui.close_menu();
-                                }
-                                if ui.button(text::DUPLICATE).clicked() {
-                                    intents.push(Intent::Action(Action::Duplicate(page_id)));
-                                    ui.close_menu();
-                                }
-                                crate::ui::page_transfer::show_page_file_actions(
-                                    ui, page_id, intents,
-                                );
-                                if ui.button(text::IMPORT_MARKDOWN).clicked() {
-                                    intents.push(Intent::Action(Action::Import));
-                                    ui.close_menu();
-                                }
-                                if !is_database_selected {
-                                    ui.separator();
-                                    ui.persistent_menu_button("🕒  History", |ui| {
-                                        crate::ui::editor::show_history_menu(
-                                            ui, page_id, &history, palette, intents,
-                                        );
-                                    });
-                                }
-                                ui.separator();
-                                if ui
-                                    .button(
-                                        RichText::new(text::MOVE_TO_TRASH).color(palette.danger),
-                                    )
-                                    .clicked()
-                                {
-                                    intents.push(Intent::Action(Action::Trash(page_id)));
-                                    ui.close_menu();
-                                }
+                    if let Some(bar) = self.selected.and_then(|page| self.page_bar(page)) {
+                        PageActions {
+                            can_find: false,
+                            ..bar.actions
+                        }
+                        .show(
+                            ui,
+                            palette,
+                            PageActionLayout::Compact {
+                                can_back: false,
+                                can_forward,
                             },
+                            intents,
                         );
-                        if mobile::touch_icon_button(ui, "🔍", palette.muted).clicked() {
-                            intents.push(Intent::FindInPage);
+                        if bar.actions.can_find
+                            && mobile::touch_icon_button(ui, "🔍", palette.muted)
+                                .on_hover_text("Find in page")
+                                .clicked()
+                        {
+                            intents.push(Intent::FindOnPage(bar.actions.page.id));
                         }
                         if sync_pending {
                             sync_pending_button(ui, palette, intents);
                         }
+                        bar.show_path(ui, palette, intents);
+                    } else {
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.label(RichText::new("Page").size(15.0).strong());
+                        });
                     }
                 });
             }
@@ -701,10 +617,14 @@ impl NoteonApp {
         intents: &mut Vec<Intent>,
         assistant_actions: &mut Vec<crate::ui::assistant_panel::AssistantAction>,
     ) {
+        let page_bar = self
+            .selected
+            .filter(|_| !self.trash)
+            .and_then(|page| self.page_bar(page));
         show_window_chrome(
             context,
             palette,
-            self.selected.and_then(|id| self.sidebar.page(id)),
+            page_bar.as_ref(),
             self.sidebar_pinned,
             sync_pending,
             intents,
@@ -858,7 +778,6 @@ impl NoteonApp {
                             editors: &mut self.editors,
                             editor_lru: &mut self.editor_lru,
                             sidebar: &self.sidebar,
-                            selected: &mut self.selected,
                             pending_documents: &self.pending_documents,
                             databases: &mut self.databases,
                             database_lru: &mut self.database_lru,
@@ -913,6 +832,27 @@ impl NoteonApp {
                             .show_inside(ui, &mut viewer);
                         (viewer.visible_pages, viewer.visible_databases)
                     };
+                    let active_page = self
+                        .dock
+                        .find_active_focused()
+                        .map(|(_, tab)| tab.page_id)
+                        .filter(|page| visible_pages.contains(page))
+                        .or_else(|| self.selected.filter(|page| visible_pages.contains(page)))
+                        .or_else(|| {
+                            self.dock.iter_all_nodes().find_map(|(_, node)| {
+                                if let egui_dock::Node::Leaf { active, tabs, .. } = node {
+                                    tabs.get(active.0)
+                                        .map(|tab| tab.page_id)
+                                        .filter(|page| visible_pages.contains(page))
+                                } else {
+                                    None
+                                }
+                            })
+                        });
+                    if self.selected != active_page {
+                        self.selected = active_page;
+                        context.request_repaint();
+                    }
                     if let Some(dialog_id) = self.page_dialog {
                         visible_pages.insert(dialog_id);
                         if let Some(parent) =
@@ -1204,7 +1144,7 @@ impl NoteonApp {
                                 let icon = if page.icon.is_empty() {
                                     "📄"
                                 } else {
-                                    &page.icon
+                                    crate::ui::page_icon_text(&page.icon)
                                 };
                                 if mobile {
                                     ui.horizontal(|ui| {
@@ -1850,6 +1790,29 @@ impl NoteonApp {
         });
     }
 
+    fn page_bar(&self, id: PageId) -> Option<PageBar<'_>> {
+        let page = self
+            .sidebar
+            .page(id)
+            .filter(|page| page.trashed_by.is_none())?;
+        let editor = self.editors.get(&id);
+        let can_find = if page.is_database {
+            self.databases
+                .get(&id)
+                .is_some_and(|database| database.view == DatabaseView::Table)
+        } else {
+            editor.is_some_and(|editor| editor.document.is_some())
+        };
+        Some(PageBar {
+            actions: PageActions {
+                page,
+                can_find,
+                history: editor.map_or(&[], |editor| editor.history.as_slice()),
+            },
+            breadcrumbs: self.sidebar.ancestors(id),
+        })
+    }
+
     fn show_page_dialog(&mut self, context: &egui::Context, palette: Palette) -> Vec<Intent> {
         let Some(dialog_page_id) = self.page_dialog else {
             return Vec::new();
@@ -1881,7 +1844,6 @@ impl NoteonApp {
             (screen.height() * 0.85).clamp(420.0, 880.0)
         };
 
-        let breadcrumbs = self.sidebar.ancestors(dialog_page_id);
         let record_database_id = self
             .sidebar
             .page(dialog_page_id)
@@ -1922,55 +1884,51 @@ impl NoteonApp {
                     ui.set_max_height(dialog_height);
                 }
 
-                ui.horizontal(|ui| {
-                    if mobile {
-                        if mobile::touch_icon_button(ui, "←", palette.text).clicked() {
+                ui.horizontal_centered(|ui| {
+                    if mobile && mobile::touch_icon_button(ui, "←", palette.text).clicked() {
+                        close_dialog = true;
+                    }
+                    if !mobile {
+                        show_page_navigation(ui, palette, &mut intents);
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if !mobile
+                            && quiet_button(ui, "✕", palette.muted)
+                                .on_hover_text("Kapat (Esc)")
+                                .clicked()
+                        {
                             close_dialog = true;
                         }
+                        let (label, color, height) = if mobile {
+                            ("↗  Tam sayfa", palette.accent, 40.0)
+                        } else {
+                            ("↗  Tam sayfa olarak aç", palette.muted, 28.0)
+                        };
                         if ui
                             .add(
-                                egui::Button::new(
-                                    RichText::new("↗  Tam sayfa")
-                                        .font(egui::FontId::proportional(13.5))
-                                        .color(palette.accent),
-                                )
-                                .min_size(vec2(0.0, 38.0)),
+                                egui::Button::new(RichText::new(label).size(13.0).color(color))
+                                    .min_size(vec2(0.0, height))
+                                    .frame(false),
                             )
                             .clicked()
                         {
                             open_full_page = true;
                         }
-                    } else {
-                        let full_page_btn = egui::Button::new(
-                            RichText::new("↗  Tam sayfa olarak aç")
-                                .font(egui::FontId::proportional(12.5))
-                                .color(palette.muted),
-                        )
-                        .frame(false);
-                        if ui
-                            .add(full_page_btn)
-                            .on_hover_text("Bu sayfayı tam sekmede aç")
-                            .clicked()
-                        {
-                            open_full_page = true;
+                        if let Some(bar) = self.page_bar(dialog_page_id) {
+                            let layout = if mobile {
+                                PageActionLayout::Compact {
+                                    can_back: self.history_index > 0,
+                                    can_forward: self.history_index + 1 < self.history.len(),
+                                }
+                            } else {
+                                PageActionLayout::Expanded
+                            };
+                            bar.actions.show(ui, palette, layout, &mut intents);
+                            bar.show_path(ui, palette, &mut intents);
                         }
-
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let close_btn = egui::Button::new(
-                                RichText::new("✕")
-                                    .font(egui::FontId::proportional(14.0))
-                                    .color(palette.muted),
-                            )
-                            .frame(false);
-                            if ui.add(close_btn).on_hover_text("Kapat (Esc)").clicked() {
-                                close_dialog = true;
-                            }
-                        });
-                    }
+                    });
                 });
-                ui.add_space(4.0);
                 ui.separator();
-                ui.add_space(4.0);
 
                 if let Some(editor) = self.editors.get_mut(&dialog_page_id) {
                     let mut visible_dbs = std::collections::HashSet::new();
@@ -1987,14 +1945,16 @@ impl NoteonApp {
                         visible: &mut visible_dbs,
                         sidebar: Some(&self.sidebar),
                     };
-                    intents.extend(editor.show_with_database_context_in_tab(
+                    intents.extend(editor.show_document_in_tab(
                         ui,
                         palette,
-                        &breadcrumbs,
                         0xFFFF_FFFF_FFFF_FFFE,
                         &mut db_ctx,
                     ));
                 } else {
+                    if !self.pending_documents.values().any(|(page, _)| *page == dialog_page_id) {
+                        intents.push(Intent::LoadDocument(dialog_page_id));
+                    }
                     ui.vertical_centered(|ui| {
                         ui.add_space(100.0);
                         ui.spinner();
@@ -2128,16 +2088,28 @@ fn show_theme_section<F>(
     ui.add_space(8.0);
 }
 
+struct PageBar<'a> {
+    actions: PageActions<'a>,
+    breadcrumbs: Vec<crate::ui::BreadcrumbItem>,
+}
+
+impl PageBar<'_> {
+    fn show_path(&self, ui: &mut egui::Ui, palette: Palette, intents: &mut Vec<Intent>) {
+        show_page_path(ui, self.actions.page, palette, &self.breadcrumbs, intents);
+    }
+}
+
 fn show_window_chrome(
     context: &egui::Context,
     palette: Palette,
-    active_page: Option<&crate::domain::model::Page>,
+    page: Option<&PageBar<'_>>,
     sidebar_pinned: bool,
     sync_pending: bool,
     intents: &mut Vec<Intent>,
 ) {
+    const HEIGHT: f32 = 34.0;
     egui::TopBottomPanel::top("window-chrome")
-        .exact_height(34.0)
+        .exact_height(HEIGHT)
         .frame(
             egui::Frame::new()
                 .fill(palette.sidebar)
@@ -2146,7 +2118,6 @@ fn show_window_chrome(
         .show(context, |ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
             ui.horizontal_centered(|ui| {
-                const CONTROLS_WIDTH: f32 = 100.0;
                 if !sidebar_pinned
                     && quiet_button(ui, "◫", palette.muted)
                         .on_hover_text("Pin sidebar")
@@ -2154,62 +2125,68 @@ fn show_window_chrome(
                 {
                     intents.push(Intent::ToggleSidebarPin);
                 }
-                let controls_width = CONTROLS_WIDTH + if sync_pending { 32.0 } else { 0.0 };
-                let (drag_rect, drag_response) = ui.allocate_exact_size(
-                    vec2((ui.available_width() - controls_width).max(0.0), 34.0),
-                    egui::Sense::click_and_drag(),
-                );
-                if drag_response.drag_started_by(egui::PointerButton::Primary) {
-                    context.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                if page.is_some() {
+                    show_page_navigation(ui, palette, intents);
                 }
-                if drag_response.double_clicked() {
-                    toggle_maximized(context);
-                }
-
-                let mut title = egui::text::LayoutJob::simple_singleline(
-                    active_page
-                        .map_or(config::APP_NAME, |page| page.display_title())
-                        .to_owned(),
-                    egui::FontId::proportional(12.0),
-                    palette.muted,
-                );
-                title.wrap.max_width = (drag_rect.width() - 24.0).max(1.0);
-                title.wrap.max_rows = 1;
-                title.wrap.break_anywhere = true;
-                let label = ui.painter().layout_job(title);
-                let position = egui::Align2::CENTER_CENTER
-                    .anchor_size(drag_rect.center(), label.size())
-                    .min;
-                ui.painter()
-                    .with_clip_rect(drag_rect)
-                    .galley(position, label, palette.muted);
-
-                if sync_pending {
-                    sync_pending_button(ui, palette, intents);
-                }
-                if quiet_button(ui, "−", palette.muted)
-                    .on_hover_text("Minimize")
-                    .clicked()
-                {
-                    context.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
-                }
-                let maximized = context.input(|input| input.viewport().maximized.unwrap_or(false));
-                if quiet_button(ui, if maximized { "❐" } else { "□" }, palette.muted)
-                    .on_hover_text(if maximized {
-                        "Restore window"
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if quiet_button(ui, "×", palette.muted)
+                        .on_hover_text("Close window")
+                        .clicked()
+                    {
+                        context.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                    let maximized =
+                        context.input(|input| input.viewport().maximized.unwrap_or(false));
+                    if quiet_button(ui, if maximized { "❐" } else { "□" }, palette.muted)
+                        .on_hover_text(if maximized {
+                            "Restore window"
+                        } else {
+                            "Maximize"
+                        })
+                        .clicked()
+                    {
+                        toggle_maximized(context);
+                    }
+                    if quiet_button(ui, "−", palette.muted)
+                        .on_hover_text("Minimize")
+                        .clicked()
+                    {
+                        context.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                    }
+                    if sync_pending {
+                        sync_pending_button(ui, palette, intents);
+                    }
+                    let drag_width = if let Some(page) = page {
+                        page.actions
+                            .show(ui, palette, PageActionLayout::Expanded, intents);
+                        (ui.available_width() * 0.2)
+                            .clamp(44.0, 160.0)
+                            .min(ui.available_width())
                     } else {
-                        "Maximize"
-                    })
-                    .clicked()
-                {
-                    toggle_maximized(context);
-                }
-                if quiet_button(ui, "×", palette.muted)
-                    .on_hover_text("Close window")
-                    .clicked()
-                {
-                    context.send_viewport_cmd(egui::ViewportCommand::Close);
-                }
+                        ui.available_width()
+                    };
+                    let (drag_rect, response) = ui.allocate_exact_size(
+                        vec2(drag_width.max(0.0), HEIGHT),
+                        egui::Sense::click_and_drag(),
+                    );
+                    if response.drag_started_by(egui::PointerButton::Primary) {
+                        context.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                    }
+                    if response.double_clicked() {
+                        toggle_maximized(context);
+                    }
+                    if let Some(page) = page {
+                        page.show_path(ui, palette, intents);
+                    } else {
+                        ui.painter().with_clip_rect(drag_rect).text(
+                            drag_rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            config::APP_NAME,
+                            egui::FontId::proportional(12.0),
+                            palette.muted,
+                        );
+                    }
+                });
             });
         });
 }
@@ -2259,12 +2236,277 @@ fn toggle_maximized(context: &egui::Context) {
     context.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
 }
 
+#[cfg(test)]
+mod toolbar_tests {
+    use super::*;
+    use eframe::egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect, Shape};
+
+    fn text_positions(output: &egui::FullOutput, label: &str) -> Vec<Pos2> {
+        fn collect(shape: &Shape, clip: Rect, label: &str, positions: &mut Vec<Pos2>) {
+            match shape {
+                Shape::Text(text) if text.galley.text() == label => {
+                    let position = text.pos + text.galley.size() * 0.5;
+                    if clip.contains(position) {
+                        positions.push(position);
+                    }
+                }
+                Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        collect(shape, clip, label, positions);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut positions = Vec::new();
+        for shape in &output.shapes {
+            collect(&shape.shape, shape.clip_rect, label, &mut positions);
+        }
+        positions
+    }
+
+    fn click(position: Pos2) -> Vec<Event> {
+        let mut events = vec![Event::PointerMoved(position)];
+        events.extend([true, false].map(|pressed| Event::PointerButton {
+            pos: position,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        }));
+        events
+    }
+
+    #[test]
+    fn workspace_uses_one_toolbar_with_working_navigation_and_page_actions() {
+        for mobile_mode in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let mut repository =
+                crate::storage::Repository::open(&directory.path().join(config::DATABASE_FILE))
+                    .unwrap();
+            let parent = repository.create_page(None, "Parent note").unwrap();
+            let page = repository
+                .create_page(Some(parent), "Current note")
+                .unwrap();
+            let database = repository.create_database(Some(parent)).unwrap();
+            let context = egui::Context::default();
+            let creation = eframe::CreationContext::_new_kittest(context.clone());
+            let mut app =
+                NoteonApp::with_data_directory(&creation, Ok(directory.path().to_owned()));
+            mobile::set_mobile_mode(&context, mobile_mode);
+            app.sidebar.set_pages(repository.list_pages().unwrap());
+            app.ready = true;
+            app.selected = Some(page);
+            app.set_mobile_screen(MobileScreen::Document);
+            app.dock = egui_dock::DockState::new(vec![PageTab {
+                page_id: page,
+                instance_id: 1,
+            }]);
+            app.editors
+                .entry(page)
+                .or_default()
+                .bind(repository.document(page).unwrap(), 1, None);
+            app.databases
+                .insert(database, repository.database(database).unwrap());
+
+            let screen = Rect::from_min_size(
+                Pos2::ZERO,
+                vec2(if mobile_mode { 330.0 } else { 820.0 }, 680.0),
+            );
+            let input = |events| RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            };
+            let mut frame = |events| {
+                let mut intents = Vec::new();
+                let output = context.run(input(events), |context| {
+                    let palette = app.current_palette();
+                    if mobile_mode {
+                        app.show_mobile(context, palette, true, &mut intents, &mut Vec::new());
+                    } else {
+                        app.show_desktop(context, palette, true, &mut intents, &mut Vec::new());
+                    }
+                });
+                (output, intents)
+            };
+            frame(Vec::new());
+            let (output, _) = frame(Vec::new());
+            let bar_height = if mobile_mode {
+                mobile::TOP_BAR_HEIGHT
+            } else {
+                34.0
+            };
+            let in_bar = |pos: &Pos2| pos.y < bar_height;
+            let menu_positions = text_positions(&output, "···");
+            assert_eq!(menu_positions.len(), 1);
+            assert!(in_bar(&menu_positions[0]));
+            let title_positions = text_positions(&output, "Current note");
+            assert_eq!(title_positions.iter().filter(|pos| in_bar(pos)).count(), 1);
+            let breadcrumb = text_positions(&output, "Parent note")
+                .into_iter()
+                .find(in_bar)
+                .unwrap();
+            let (_, intents) = frame(click(breadcrumb));
+            assert!(
+                intents
+                    .iter()
+                    .any(|intent| matches!(intent, Intent::Open(id, None) if *id == parent))
+            );
+
+            if mobile_mode {
+                let find = text_positions(&output, "🔍")
+                    .into_iter()
+                    .find(in_bar)
+                    .unwrap();
+                let (_, intents) = frame(click(find));
+                assert!(
+                    intents
+                        .iter()
+                        .any(|intent| matches!(intent, Intent::FindOnPage(id) if *id == page))
+                );
+                frame(click(menu_positions[0]));
+                let (menu, _) = frame(Vec::new());
+                for action in ["☆  Add to favorites", "↶  Undo", "⤢  Full width"] {
+                    assert!(!text_positions(&menu, action).is_empty(), "{action}");
+                }
+            } else {
+                let width = text_positions(&output, "⤢")
+                    .into_iter()
+                    .find(in_bar)
+                    .unwrap();
+                let (_, intents) = frame(click(width));
+                assert!(
+                    intents
+                        .iter()
+                        .any(|intent| matches!(intent, Intent::TogglePageWidth(id) if *id == page))
+                );
+                let maximize = text_positions(&output, "□")
+                    .into_iter()
+                    .find(in_bar)
+                    .unwrap();
+                let (output, _) = frame(click(maximize));
+                assert!(
+                    output.viewport_output[&egui::ViewportId::ROOT]
+                        .commands
+                        .iter()
+                        .any(|command| matches!(command, egui::ViewportCommand::Maximized(true)))
+                );
+                let drag_start = Pos2::new(width.x - 90.0, width.y);
+                frame(vec![Event::PointerMoved(drag_start)]);
+                frame(vec![Event::PointerButton {
+                    pos: drag_start,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                }]);
+                let drag_end = drag_start + vec2(16.0, 0.0);
+                let (output, _) = frame(vec![Event::PointerMoved(drag_end)]);
+                assert!(
+                    output.viewport_output[&egui::ViewportId::ROOT]
+                        .commands
+                        .iter()
+                        .any(|command| matches!(command, egui::ViewportCommand::StartDrag))
+                );
+                frame(vec![Event::PointerButton {
+                    pos: drag_end,
+                    button: PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Modifiers::NONE,
+                }]);
+            }
+
+            app.page_dialog = Some(page);
+            let mut dialog = egui::FullOutput::default();
+            for _ in 0..2 {
+                dialog = context.run(input(Vec::new()), |context| {
+                    app.show_page_dialog(context, app.current_palette());
+                });
+            }
+            let menu_positions = text_positions(&dialog, "···");
+            assert_eq!(menu_positions.len(), 1);
+            let ancestor = text_positions(&dialog, "Parent note")[0];
+            let open_full_page = text_positions(
+                &dialog,
+                if mobile_mode {
+                    "↗  Tam sayfa"
+                } else {
+                    "↗  Tam sayfa olarak aç"
+                },
+            )[0];
+            assert!(
+                (ancestor.y - menu_positions[0].y).abs() < 5.0,
+                "mobile={mobile_mode}, path={ancestor:?}, menu={menu_positions:?}"
+            );
+            assert!((open_full_page.y - menu_positions[0].y).abs() < 3.0);
+
+            if !mobile_mode {
+                app.page_dialog = None;
+                let [_, leaf] = app.dock.main_surface_mut().split_right(
+                    egui_dock::NodeIndex::root(),
+                    0.5,
+                    vec![PageTab {
+                        page_id: database,
+                        instance_id: 2,
+                    }],
+                );
+                app.dock
+                    .set_focused_node_and_surface((egui_dock::SurfaceIndex::main(), leaf));
+                let render = |app: &mut NoteonApp, events, intents: &mut Vec<Intent>| {
+                    context.run(input(events), |context| {
+                        app.show_desktop(
+                            context,
+                            app.current_palette(),
+                            false,
+                            intents,
+                            &mut Vec::new(),
+                        );
+                    })
+                };
+                let mut intents = Vec::new();
+                render(&mut app, Vec::new(), &mut intents);
+                let output = render(&mut app, Vec::new(), &mut intents);
+                assert_eq!(app.selected, Some(database));
+                assert!(
+                    text_positions(&output, "▦  New database")
+                        .into_iter()
+                        .any(|pos| in_bar(&pos))
+                );
+                assert_eq!(text_positions(&output, "···").len(), 1);
+                let width = text_positions(&output, "⤢")
+                    .into_iter()
+                    .find(in_bar)
+                    .unwrap();
+                intents.clear();
+                render(&mut app, click(width), &mut intents);
+                assert!(intents.iter().any(
+                    |intent| matches!(intent, Intent::TogglePageWidth(id) if *id == database)
+                ));
+
+                // A surviving tab can be visible before egui assigns keyboard focus to its pane.
+                app.dock = egui_dock::DockState::new(vec![PageTab {
+                    page_id: database,
+                    instance_id: 2,
+                }]);
+                assert!(app.dock.find_active_focused().is_none());
+                app.selected = Some(page);
+                render(&mut app, Vec::new(), &mut intents);
+                let output = render(&mut app, Vec::new(), &mut intents);
+                assert_eq!(app.selected, Some(database));
+                assert!(
+                    text_positions(&output, "▦  New database")
+                        .into_iter()
+                        .any(|pos| in_bar(&pos))
+                );
+            }
+        }
+    }
+}
+
 struct PageTabViewer<'a> {
     editors:
         &'a mut std::collections::HashMap<crate::domain::model::PageId, crate::ui::editor::Editor>,
     editor_lru: &'a mut std::collections::VecDeque<crate::domain::model::PageId>,
     sidebar: &'a crate::ui::sidebar::Sidebar,
-    selected: &'a mut Option<crate::domain::model::PageId>,
     pending_documents:
         &'a std::collections::HashMap<u64, (crate::domain::model::PageId, Option<usize>)>,
     databases: &'a mut std::collections::HashMap<
@@ -2297,7 +2539,12 @@ impl TabViewer for PageTabViewer<'_> {
                 if page.icon.is_empty() {
                     page.display_title().to_string().into()
                 } else {
-                    format!("{} {}", page.icon, page.display_title()).into()
+                    format!(
+                        "{} {}",
+                        crate::ui::page_icon_text(&page.icon),
+                        page.display_title()
+                    )
+                    .into()
                 }
             },
         )
@@ -2346,7 +2593,6 @@ impl TabViewer for PageTabViewer<'_> {
                     .push(Intent::DockPage(*released_page, target_instance, side));
             }
         }
-        *self.selected = Some(page_id);
         self.render_page(ui, page_id, target_instance);
     }
 
@@ -2374,7 +2620,6 @@ impl PageTabViewer<'_> {
         self.visible_pages.insert(page_id);
         self.editor_lru.retain(|candidate| *candidate != page_id);
         self.editor_lru.push_back(page_id);
-        let breadcrumbs = self.sidebar.ancestors(page_id);
 
         let record_database_id = self
             .sidebar
@@ -2398,21 +2643,16 @@ impl PageTabViewer<'_> {
             self.intents.push(Intent::LoadDatabase(database_id));
         }
 
-        if self
-            .sidebar
-            .page(page_id)
-            .is_some_and(|page| page.is_database)
-        {
+        if let Some(page) = self.sidebar.page(page_id).filter(|page| page.is_database) {
             self.visible_databases.insert(page_id);
             self.database_lru.retain(|candidate| *candidate != page_id);
             self.database_lru.push_back(page_id);
             if let Some(database) = self.databases.get_mut(&page_id) {
-                let page_icon = self.sidebar.page(page_id).map(|p| p.icon.clone());
                 crate::ui::database::show(
                     ui,
                     database,
-                    page_icon.as_deref(),
-                    &breadcrumbs,
+                    Some(&page.icon),
+                    page.full_width,
                     self.busy,
                     self.palette,
                     self.intents,
@@ -2440,23 +2680,21 @@ impl PageTabViewer<'_> {
                 .as_ref()
                 .is_some_and(|document| document.page.id == page_id)
         {
-            self.intents
-                .extend(editor.show_with_database_context_in_tab(
-                    ui,
-                    self.palette,
-                    &breadcrumbs,
-                    target_instance,
-                    &mut crate::ui::editor::DatabaseContext {
-                        record_database_id,
-                        databases: self.databases,
-                        loading: self.database_loading,
-                        property_drafts: self.property_drafts,
-                        title_drafts: self.title_drafts,
-                        value_drafts: self.value_drafts,
-                        visible: &mut self.visible_databases,
-                        sidebar: Some(self.sidebar),
-                    },
-                ));
+            self.intents.extend(editor.show_document_in_tab(
+                ui,
+                self.palette,
+                target_instance,
+                &mut crate::ui::editor::DatabaseContext {
+                    record_database_id,
+                    databases: self.databases,
+                    loading: self.database_loading,
+                    property_drafts: self.property_drafts,
+                    title_drafts: self.title_drafts,
+                    value_drafts: self.value_drafts,
+                    visible: &mut self.visible_databases,
+                    sidebar: Some(self.sidebar),
+                },
+            ));
         } else if self
             .pending_documents
             .values()
@@ -2468,7 +2706,7 @@ impl PageTabViewer<'_> {
                 ui.label("Opening page…");
             });
         } else {
-            self.intents.push(Intent::Open(page_id, None));
+            self.intents.push(Intent::LoadDocument(page_id));
         }
     }
 }

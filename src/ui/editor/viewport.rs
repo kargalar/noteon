@@ -17,6 +17,26 @@ struct RowDrawContext<'a, 'database> {
     intents: &'a mut Vec<Intent>,
     header_offset: f32,
     embedded_db_rects: &'a mut Vec<Rect>,
+    mobile_block_interaction: Option<MobileBlockInteraction>,
+}
+
+const DOCUMENT_SCROLL: &str = "document";
+const BLOCK_HOLD_SECS: f64 = 0.35;
+const BLOCK_DRAG_SLOP: f32 = 10.0;
+
+#[derive(Clone, Copy)]
+pub(super) struct MobileBlockPress {
+    block: BlockId,
+    origin: Pos2,
+    started_at: f64,
+    dragging: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MobileBlockInteraction {
+    Holding(BlockId),
+    Dragging(BlockId),
+    OpenMenu(BlockId),
 }
 
 impl Editor {
@@ -37,6 +57,10 @@ impl Editor {
         let mobile = crate::ui::mobile::is_mobile(ui.ctx());
         self.prepare_layout(canvas.document_width, mobile);
         self.measure_changed_blocks(ui, canvas.document_width, context, mobile);
+        if !mobile {
+            let scroll_id = ui.make_persistent_id(egui::Id::new((DOCUMENT_SCROLL, page_id)));
+            crate::ui::selection::suppress_marquee_for_scrollbar(ui, scroll_id, 1);
+        }
         let scroll = self.scroll_area(page_id, mobile, outline_len, true);
         let mut intents = Vec::new();
         let mut embedded_db_rects = Vec::new();
@@ -53,6 +77,7 @@ impl Editor {
                     intents: &mut intents,
                     header_offset: 0.0,
                     embedded_db_rects: &mut embedded_db_rects,
+                    mobile_block_interaction: None,
                 },
             )
         });
@@ -65,24 +90,41 @@ impl Editor {
         &mut self,
         ui: &mut Ui,
         palette: Palette,
-        breadcrumbs: &[crate::ui::BreadcrumbItem],
         widget_scope: Option<u64>,
         context: &mut DatabaseContext<'_>,
     ) -> Vec<Intent> {
-        let Some((page_id, generation, outline_len)) = self
-            .document
-            .as_ref()
-            .map(|document| (document.page.id, self.generation, document.outline.len()))
+        let Some((page_id, generation, outline_len, full_width)) =
+            self.document.as_ref().map(|document| {
+                (
+                    document.page.id,
+                    self.generation,
+                    document.outline.len(),
+                    document.page.full_width,
+                )
+            })
         else {
             return Vec::new();
         };
         let outer_rect = ui.max_rect().intersect(ui.clip_rect());
-        let document_width = (ui.available_width() - 16.0).max(160.0);
+        let inset = if full_width { 0.0 } else { 16.0 };
+        let document_width = (ui.available_width() - inset).max(160.0);
         self.prepare_layout(document_width, true);
         self.measure_changed_blocks(ui, document_width, context, true);
-        let scroll_area_id = ui.make_persistent_id(("document", page_id)).with("area");
-        let drag_to_scroll = !crate::ui::database::is_mobile_row_drag_active(ui.ctx());
-        let scroll = self.scroll_area(page_id, true, outline_len, drag_to_scroll);
+        let scroll_area_id = ui
+            .make_persistent_id(egui::Id::new((DOCUMENT_SCROLL, page_id)))
+            .with("area");
+        let swipe_id = egui::Id::new(("mobile-editor-swipe", page_id, widget_scope));
+        let tracking_swipe = ui.input(|input| input.pointer.primary_down())
+            && ui
+                .ctx()
+                .data(|data| data.get_temp::<Pos2>(swipe_id).is_some());
+        let block_interaction = self.update_mobile_block_press(ui, page_id, widget_scope);
+        let drag_to_scroll = block_interaction.is_none()
+            && !crate::ui::database::is_mobile_table_drag_active(ui.ctx());
+        let dragging_block = matches!(block_interaction, Some(MobileBlockInteraction::Dragging(_)));
+        let scroll = self
+            .scroll_area(page_id, true, outline_len, drag_to_scroll)
+            .animated(!dragging_block && !tracking_swipe);
         let mut intents = Vec::new();
         self.rendered_blocks = 0;
         let output = scroll.show_viewport(ui, |ui, viewport| {
@@ -108,13 +150,11 @@ impl Editor {
                     &mut self.title_focus,
                     super::header::HeaderOptions {
                         palette,
-                        breadcrumbs,
                         widget_scope,
                         highlight: super::find::FindHighlight {
                             query: find_q,
                             active_match: find_title_range,
                         },
-                        history: &self.history,
                     },
                     super::header::RecordPropertiesContext {
                         record: record_properties,
@@ -145,20 +185,108 @@ impl Editor {
                     intents: &mut intents,
                     header_offset: header_height,
                     embedded_db_rects: &mut embedded_db_rects,
+                    mobile_block_interaction: block_interaction,
                 },
             );
-            apply_mobile_vertical_swipe(
-                ui,
-                outer_rect,
-                scroll_area_id,
-                page_id,
-                widget_scope,
-                &embedded_db_rects,
-            );
+            if block_interaction.is_none() {
+                route_mobile_vertical_swipe(
+                    ui,
+                    outer_rect,
+                    scroll_area_id,
+                    swipe_id,
+                    &embedded_db_rects,
+                );
+            } else {
+                ui.ctx().data_mut(|data| data.remove::<Pos2>(swipe_id));
+                if dragging_block {
+                    scroll_near_drag_edge(ui, outer_rect);
+                }
+            }
         });
         self.scroll_offset = output.state.offset.y;
         handle_editor_undo_redo(ui, &mut intents);
         intents
+    }
+
+    fn update_mobile_block_press(
+        &mut self,
+        ui: &Ui,
+        page: PageId,
+        widget_scope: Option<u64>,
+    ) -> Option<MobileBlockInteraction> {
+        let press = self.mobile_block_press.take()?;
+        let drag_id = block::block_widget_id("row", press.block, widget_scope);
+        let (position, down, released, cancelled, elapsed) = ui.input(|input| {
+            let pointer = &input.pointer;
+            (
+                pointer.interact_pos(),
+                pointer.primary_down(),
+                pointer.button_released(egui::PointerButton::Primary),
+                pointer.primary_pressed()
+                    || input.key_pressed(Key::Escape)
+                    || input.multi_touch().is_some()
+                    || input.events.iter().any(|event| {
+                        matches!(
+                            event,
+                            egui::Event::Touch {
+                                phase: egui::TouchPhase::Cancel,
+                                ..
+                            }
+                        )
+                    }),
+                input.time - press.started_at,
+            )
+        });
+        let drag_cancelled = press.dragging
+            && !egui::DragAndDrop::has_payload_of_type::<(PageId, Vec<BlockId>)>(ui.ctx());
+        if cancelled || drag_cancelled || position.is_none() || (!down && !released) {
+            if press.dragging {
+                egui::DragAndDrop::clear_payload(ui.ctx());
+                if ui.ctx().is_being_dragged(drag_id) {
+                    ui.ctx().stop_dragging();
+                }
+            }
+            return None;
+        }
+        if press.dragging {
+            if down {
+                self.mobile_block_press = Some(press);
+            }
+            return Some(MobileBlockInteraction::Dragging(press.block));
+        }
+
+        let moved = position.is_some_and(|pos| pos.distance(press.origin) > BLOCK_DRAG_SLOP);
+        if elapsed < BLOCK_HOLD_SECS {
+            if down && !moved {
+                self.mobile_block_press = Some(press);
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_secs_f64(
+                        BLOCK_HOLD_SECS - elapsed,
+                    ));
+            }
+            return None;
+        }
+        if moved || released {
+            if let Some(focus) = ui.memory(|mem| mem.focused()) {
+                ui.memory_mut(|mem| mem.surrender_focus(focus));
+            }
+        }
+        if moved {
+            egui::DragAndDrop::set_payload(ui.ctx(), (page, vec![press.block]));
+            if down {
+                ui.ctx().set_dragged_id(drag_id);
+                self.mobile_block_press = Some(MobileBlockPress {
+                    dragging: true,
+                    ..press
+                });
+            }
+            Some(MobileBlockInteraction::Dragging(press.block))
+        } else if released {
+            Some(MobileBlockInteraction::OpenMenu(press.block))
+        } else {
+            self.mobile_block_press = Some(press);
+            Some(MobileBlockInteraction::Holding(press.block))
+        }
     }
 
     fn prepare_layout(&mut self, document_width: f32, mobile: bool) {
@@ -282,7 +410,7 @@ impl Editor {
         drag_to_scroll: bool,
     ) -> egui::ScrollArea {
         let mut scroll = egui::ScrollArea::vertical()
-            .id_salt(("document", page_id))
+            .id_salt((DOCUMENT_SCROLL, page_id))
             .drag_to_scroll(mobile && drag_to_scroll)
             .auto_shrink([false, false]);
         if let Some(position) = self.jump_to {
@@ -352,6 +480,22 @@ impl Editor {
         };
         let bulk_selection_active =
             !self.selected_blocks.is_empty() || self.marquee_active || self.touch_selecting;
+        let new_block_press = if mobile
+            && ui.is_enabled()
+            && !bulk_selection_active
+            && !ui.memory(|memory| memory.any_popup_open())
+            && !crate::ui::menus::pointer_in_menu(ui.ctx())
+        {
+            ui.input(|input| {
+                input
+                    .pointer
+                    .interact_pos()
+                    .filter(|_| input.pointer.primary_pressed() && input.pointer.primary_down())
+                    .map(|pos| (pos, input.time))
+            })
+        } else {
+            None
+        };
         let ordered_selected_blocks: Vec<BlockId> = if self.selected_blocks.is_empty() {
             Vec::new()
         } else {
@@ -379,6 +523,8 @@ impl Editor {
             .collect();
         let mut visible_handles = Vec::new();
         let mut visible_blocks = Vec::new();
+        let append_id = ui.id().with(("append-block", page_id, widget_scope));
+        let mut append_areas = Vec::new();
         for row_index in start..end {
             let row = self.visual_rows[row_index].clone();
             let top = self.layout.top(row_index);
@@ -411,6 +557,7 @@ impl Editor {
             let widths = widths_for_ratios(&ratios, document_width);
             let mut rendered_height: f32 = 0.0;
             let mut x = rect.left();
+            let first_column_tail = append_areas.len();
             for (column, positions) in columns.iter().enumerate() {
                 let block_width = widths[column];
                 let mut column_height = 0.0;
@@ -445,7 +592,12 @@ impl Editor {
                         ),
                     ));
                     visible_blocks.push((block_id, block_rect, position));
-                    if is_selected {
+                    let is_mobile_drag_source = matches!(
+                        context.mobile_block_interaction,
+                        Some(MobileBlockInteraction::Holding(id) | MobileBlockInteraction::Dragging(id))
+                            if id == block_id
+                    );
+                    if is_selected || is_mobile_drag_source {
                         let highlight_rect = block_rect.shrink2(vec2(1.0, 1.0));
                         ui.painter().rect_filled(
                             highlight_rect,
@@ -473,9 +625,27 @@ impl Editor {
                         );
                     }
                     if let Some(block) = self.cache.blocks.get_mut(&position) {
+                        if let Some((pos, started_at)) = new_block_press
+                            && ui.rect_contains_pointer(block_rect)
+                            && (block.kind != BlockKind::Database
+                                || pos.x < block_rect.left() + block::HANDLE_WIDTH)
+                        {
+                            self.mobile_block_press = Some(MobileBlockPress {
+                                block: block_id,
+                                origin: pos,
+                                started_at,
+                                dragging: false,
+                            });
+                            ui.ctx()
+                                .request_repaint_after(std::time::Duration::from_secs_f64(
+                                    BLOCK_HOLD_SECS,
+                                ));
+                        }
                         self.rendered_blocks += 1;
                         let focus = self.focus_position == Some(position);
-                        let focus_at_end = self.focus_at_end;
+                        let focus_cursor = self
+                            .focus_cursor
+                            .or_else(|| self.focus_at_end.then(|| block.content.chars().count()));
                         let page_link_icon = if block.kind == BlockKind::Text
                             && block.content.trim_start().starts_with('↗')
                         {
@@ -501,12 +671,14 @@ impl Editor {
                                 .flatten()
                                 .and_then(|id| sidebar.page(id))
                         });
+                        let open_block_menu = context.mobile_block_interaction
+                            == Some(MobileBlockInteraction::OpenMenu(block_id));
                         if block::show(
                             ui,
                             block_rect,
                             block,
                             focus,
-                            focus_at_end,
+                            focus_cursor,
                             is_selected,
                             bulk_selection_active,
                             &ordered_selected_blocks,
@@ -518,6 +690,7 @@ impl Editor {
                             find_q,
                             find_active,
                             &page_media,
+                            open_block_menu,
                         ) {
                             self.cache.needs_measure.insert(position);
                         }
@@ -526,8 +699,13 @@ impl Editor {
                         {
                             databases.visible.insert(database_id);
                             if let Some(database) = databases.databases.get_mut(&database_id) {
+                                let database_width = block_rect.width() - block::HANDLE_WIDTH;
                                 let desired_h =
-                                    crate::ui::database::desired_embedded_height(ui, database);
+                                    crate::ui::database::desired_embedded_height_for_width(
+                                        ui,
+                                        database,
+                                        database_width,
+                                    );
                                 let database_rect = Rect::from_min_max(
                                     block_rect.min + vec2(block::HANDLE_WIDTH, 0.0),
                                     pos2(block_rect.max.x, block_rect.min.y + desired_h),
@@ -579,6 +757,7 @@ impl Editor {
                         if focus {
                             self.focus_position = None;
                             self.focus_at_end = false;
+                            self.focus_cursor = None;
                         }
                         if ui.memory(|m| {
                             m.has_focus(block::block_widget_id("block", block_id, widget_scope))
@@ -606,6 +785,15 @@ impl Editor {
                     column_height += rendered_block_height;
                 }
                 rendered_height = rendered_height.max(column_height);
+                if columns.len() > 1 {
+                    append_areas.push((
+                        append_id.with((row_index, column)),
+                        Rect::from_min_size(
+                            pos2(x, rect.top() + column_height),
+                            vec2(block_width, 0.0),
+                        ),
+                    ));
+                }
                 x += block_width;
                 let position = positions[0];
                 if !mobile && column + 1 < columns.len() {
@@ -655,36 +843,72 @@ impl Editor {
                     x += COLUMN_GAP;
                 }
             }
+            for (_, tail) in &mut append_areas[first_column_tail..] {
+                tail.max.y = rect.top() + rendered_height;
+            }
             self.layout.set(row_index, rendered_height);
         }
         ui.set_min_height(
             context.header_offset + self.layout.total() + if mobile { 120.0 } else { 65.0 },
         );
-        let append_h = if mobile { 96.0 } else { 64.0 };
-        let append_area = Rect::from_min_size(
-            origin + vec2(0.0, self.layout.total() + 5.0),
-            vec2(document_width, append_h),
-        );
-        let append_response = ui
-            .interact(
-                append_area,
-                ui.id().with(("append-block", page_id, widget_scope)),
-                if mobile {
-                    Sense::click()
-                } else {
-                    Sense::click_and_drag()
-                },
-            )
-            .on_hover_cursor(egui::CursorIcon::Text);
-        if append_response.clicked() && !self.marquee_active && self.selected_blocks.is_empty() {
-            intents.push(Intent::Action(Action::InsertBlock {
-                column_anchor: None,
-                page: page_id,
-                position: document.outline.len(),
-                kind: BlockKind::Text,
-                content: String::new(),
-                text_styles: Vec::new(),
-            }));
+        let visible_content = page_rect.intersect(ui.clip_rect());
+        let block_bottom = origin.y + self.layout.total();
+        let document_right = origin.x + document_width;
+        let (content_left, content_right) = if document.page.full_width {
+            append_areas.extend([
+                (
+                    append_id.with("left"),
+                    Rect::from_min_max(
+                        pos2(visible_content.left(), origin.y),
+                        pos2(origin.x, block_bottom),
+                    ),
+                ),
+                (
+                    append_id.with("right"),
+                    Rect::from_min_max(
+                        pos2(document_right, origin.y),
+                        pos2(visible_content.right(), block_bottom),
+                    ),
+                ),
+            ]);
+            (visible_content.left(), visible_content.right())
+        } else {
+            (origin.x, document_right)
+        };
+        append_areas.push((
+            append_id,
+            Rect::from_min_max(
+                pos2(content_left, block_bottom),
+                pos2(content_right, visible_content.bottom()),
+            ),
+        ));
+
+        let append_sense = if mobile {
+            Sense::click()
+        } else {
+            Sense::click_and_drag()
+        };
+        let mut append_clicked = false;
+        for (id, area) in append_areas {
+            let area = area.intersect(visible_content);
+            if area.is_positive() {
+                let response = ui.interact(area, id, append_sense);
+                append_clicked |= response.clicked()
+                    && response
+                        .interact_pointer_pos()
+                        .is_some_and(|position| area.contains(position));
+                if ui.rect_contains_pointer(area) {
+                    response.on_hover_cursor(egui::CursorIcon::Text);
+                }
+            }
+        }
+        if append_clicked
+            && !self.marquee_active
+            && !self.touch_selecting
+            && self.selected_blocks.is_empty()
+            && ui.input(|input| input.modifiers.is_none())
+        {
+            intents.push(Intent::Action(Action::AppendEmptyBlock(page_id)));
         }
         let pointer = ui.input(|input| {
             (!input.raw.hovered_files.is_empty() || !input.raw.dropped_files.is_empty())
@@ -823,6 +1047,7 @@ impl Editor {
                         parent: Some(page_id),
                         position: Some(position),
                         replace_block: None,
+                        selected_blocks: Vec::new(),
                         copy: false,
                     }));
                 }
@@ -860,6 +1085,7 @@ impl Editor {
         intents: &mut Vec<Intent>,
     ) {
         let mobile = crate::ui::mobile::is_mobile(ui.ctx());
+        let scrollbar_held = !mobile && crate::ui::selection::marquee_blocked_by_scrollbar(ui);
         let screen_viewport = ui.clip_rect();
         let margin_bounds = Rect::from_min_max(
             pos2(
@@ -904,10 +1130,19 @@ impl Editor {
                 any_popup && top_layer.is_some_and(|l| l.order == egui::Order::Foreground);
             inside_area || (self.bulk_menu_pos.is_some() && inside_popup)
         });
+        let pointer_inside_selection_bar = !self.selected_blocks.is_empty()
+            && pointer_pos.is_some_and(|pos| {
+                ui.ctx()
+                    .layer_id_at(pos)
+                    .is_some_and(|layer| layer.id == selection_bar_id(page_id, widget_scope))
+            });
 
         if primary_pressed
+            && !scrollbar_held
             && let Some(pos) = pointer_pos
             && !pointer_inside_bulk_menu
+            && !pointer_inside_selection_bar
+            && !crate::ui::menus::pointer_in_menu(ui.ctx())
             && (!self.touch_selecting || screen_viewport.contains(pos))
         {
             self.bulk_menu_pos = None;
@@ -929,6 +1164,15 @@ impl Editor {
                     })
                     .map(|(id, _)| id)
             });
+            let starts_marquee = !mobile
+                && clicked_handle.is_none()
+                && (is_ctrl || !is_shift)
+                && (!is_ctrl || clicked_block.is_none())
+                && margin_bounds.contains(pos)
+                && (pos.x < origin.x + block::HANDLE_WIDTH
+                    || pos.x > origin.x + document_width - 4.0
+                    || (screen_viewport.contains(pos)
+                        && (pos.y < origin.y || pos.y > origin.y + self.layout.total())));
 
             if self.touch_selecting {
                 if let Some(target) = clicked_handle {
@@ -939,6 +1183,17 @@ impl Editor {
                         ui.ctx()
                             .memory_mut(|memory| memory.surrender_focus(focused));
                     }
+                }
+            } else if starts_marquee {
+                self.marquee_anchor = Some(pos - origin.to_vec2());
+                self.marquee_active = false;
+                if is_ctrl {
+                    // Recompute each drag frame against the selection at the start of the gesture.
+                    self.marquee_base_selection
+                        .clone_from(&self.selected_blocks);
+                } else {
+                    self.marquee_base_selection.clear();
+                    self.selected_blocks.clear();
                 }
             } else if is_ctrl {
                 if let Some(target_id) = selection_target {
@@ -1003,31 +1258,7 @@ impl Editor {
                     self.anchor_block = Some(handle_id);
                     self.bulk_menu_pos = Some(pos);
                 }
-            } else if !mobile && margin_bounds.contains(pos) {
-                let on_selected_handle = !self.selected_blocks.is_empty()
-                    && visible_handles
-                        .iter()
-                        .any(|(id, rect)| self.selected_blocks.contains(id) && rect.contains(pos));
-                if on_selected_handle {
-                    self.bulk_menu_pos = Some(pos);
-                } else {
-                    let on_any_handle = visible_handles.iter().any(|(_, rect)| rect.contains(pos));
-                    let in_left_margin = pos.x < origin.x + block::HANDLE_WIDTH && !on_any_handle;
-                    let in_right_margin = pos.x > origin.x + document_width - 4.0;
-                    let in_vertical_margin = screen_viewport.contains(pos)
-                        && (pos.y < origin.y || pos.y > origin.y + self.layout.total());
-                    if in_left_margin || in_right_margin || in_vertical_margin {
-                        self.marquee_anchor = Some(pos2(pos.x - origin.x, pos.y - origin.y));
-                        self.marquee_active = false;
-                        self.marquee_base_selection.clear();
-                        self.selected_blocks.clear();
-                    } else if clicked_block.is_none() {
-                        self.marquee_anchor = None;
-                        self.marquee_active = false;
-                        self.selected_blocks.clear();
-                    }
-                }
-            } else {
+            } else if mobile || !margin_bounds.contains(pos) || clicked_block.is_none() {
                 self.marquee_anchor = None;
                 self.marquee_active = false;
                 self.selected_blocks.clear();
@@ -1035,7 +1266,8 @@ impl Editor {
         }
 
         if !mobile
-            && primary_down
+            && !scrollbar_held
+            && (primary_down || primary_released)
             && let (Some(anchor_rel), Some(pos)) = (self.marquee_anchor, pointer_pos)
         {
             let anchor_screen = origin + anchor_rel.to_vec2();
@@ -1047,18 +1279,6 @@ impl Editor {
                 if let Some(focused) = ui.ctx().memory(|m| m.focused()) {
                     ui.ctx().memory_mut(|m| m.surrender_focus(focused));
                 }
-                let edge_zone = 32.0;
-                if pos.y < screen_viewport.top() + edge_zone && self.scroll_offset > 0.0 {
-                    let speed =
-                        ((screen_viewport.top() + edge_zone - pos.y) * 0.45).clamp(2.0, 18.0);
-                    ui.scroll_with_delta(vec2(0.0, speed));
-                    ui.ctx().request_repaint();
-                } else if pos.y > screen_viewport.bottom() - edge_zone {
-                    let speed =
-                        ((pos.y - (screen_viewport.bottom() - edge_zone)) * 0.45).clamp(2.0, 18.0);
-                    ui.scroll_with_delta(vec2(0.0, -speed));
-                    ui.ctx().request_repaint();
-                }
                 let selection_rect = Rect::from_two_pos(anchor_screen, pos);
                 self.update_marquee_selection(
                     origin,
@@ -1068,39 +1288,56 @@ impl Editor {
                     generation,
                     intents,
                 );
-                let painter = ui
-                    .ctx()
-                    .layer_painter(egui::LayerId::new(
-                        egui::Order::Foreground,
-                        egui::Id::new(("marquee-painter", page_id, widget_scope)),
-                    ))
-                    .with_clip_rect(margin_bounds);
-                painter.rect_filled(
-                    selection_rect,
-                    3.0,
-                    Color32::from_rgba_unmultiplied(
-                        palette.accent.r(),
-                        palette.accent.g(),
-                        palette.accent.b(),
-                        28,
-                    ),
-                );
-                painter.rect_stroke(
-                    selection_rect,
-                    3.0,
-                    Stroke::new(1.2_f32, palette.accent),
-                    egui::StrokeKind::Inside,
-                );
+                if primary_down {
+                    let edge_zone = 32.0;
+                    if pos.y < screen_viewport.top() + edge_zone && self.scroll_offset > 0.0 {
+                        let speed =
+                            ((screen_viewport.top() + edge_zone - pos.y) * 0.45).clamp(2.0, 18.0);
+                        ui.scroll_with_delta(vec2(0.0, speed));
+                        ui.ctx().request_repaint();
+                    } else if pos.y > screen_viewport.bottom() - edge_zone {
+                        let speed = ((pos.y - (screen_viewport.bottom() - edge_zone)) * 0.45)
+                            .clamp(2.0, 18.0);
+                        ui.scroll_with_delta(vec2(0.0, -speed));
+                        ui.ctx().request_repaint();
+                    }
+                    let painter = ui
+                        .ctx()
+                        .layer_painter(egui::LayerId::new(
+                            egui::Order::Foreground,
+                            egui::Id::new(("marquee-painter", page_id, widget_scope)),
+                        ))
+                        .with_clip_rect(margin_bounds);
+                    painter.rect_filled(
+                        selection_rect,
+                        3.0,
+                        Color32::from_rgba_unmultiplied(
+                            palette.accent.r(),
+                            palette.accent.g(),
+                            palette.accent.b(),
+                            28,
+                        ),
+                    );
+                    painter.rect_stroke(
+                        selection_rect,
+                        3.0,
+                        Stroke::new(1.2_f32, palette.accent),
+                        egui::StrokeKind::Inside,
+                    );
+                } else {
+                    ui.ctx().request_repaint();
+                }
             }
         }
 
-        if primary_released {
+        if primary_released || scrollbar_held {
             self.marquee_anchor = None;
             self.marquee_active = false;
             self.marquee_base_selection.clear();
         }
 
         if secondary_clicked
+            && !pointer_inside_selection_bar
             && !self.selected_blocks.is_empty()
             && let Some(pos) = pointer_pos
             && screen_viewport.contains(pos)
@@ -1200,6 +1437,70 @@ impl Editor {
         }
     }
 
+    pub(super) fn show_block_selection_bar(
+        &mut self,
+        ui: &Ui,
+        pane: Rect,
+        page: PageId,
+        widget_scope: Option<u64>,
+        palette: Palette,
+    ) {
+        let count = self.selected_blocks.len();
+        if count == 0 {
+            return;
+        }
+
+        let mobile = crate::ui::mobile::is_mobile(ui.ctx());
+        let button_size = if mobile { 40.0 } else { 28.0 };
+        let area = egui::Area::new(selection_bar_id(page, widget_scope))
+            .order(ui.layer_id().order)
+            .enabled(ui.is_enabled())
+            .pivot(egui::Align2::CENTER_BOTTOM)
+            .fixed_pos(pane.center_bottom() - vec2(0.0, 14.0))
+            .constrain_to(pane)
+            .default_size(vec2(168.0, button_size + 10.0))
+            .fade_in(false);
+        ui.ctx().set_sublayer(ui.layer_id(), area.layer());
+        let clear = area
+            .show(ui.ctx(), |ui| {
+                egui::Frame::new()
+                    .fill(palette.sidebar)
+                    .stroke(Stroke::new(1.0_f32, palette.border))
+                    .corner_radius(12)
+                    .shadow(ui.visuals().popup_shadow)
+                    .inner_margin(egui::Margin::symmetric(10, 4))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let label = if count == 1 {
+                                "1 block selected".to_owned()
+                            } else {
+                                format!("{count} blocks selected")
+                            };
+                            ui.label(RichText::new(label).color(palette.text));
+                            ui.add(
+                                egui::Button::new(
+                                    RichText::new("×").size(20.0).color(palette.text),
+                                )
+                                .min_size(vec2(button_size, button_size))
+                                .frame(false),
+                            )
+                            .on_hover_text("Clear selection")
+                            .clicked()
+                        })
+                        .inner
+                    })
+                    .inner
+            })
+            .inner;
+        if clear {
+            self.selected_blocks.clear();
+            self.anchor_block = None;
+            self.bulk_menu_pos = None;
+            self.touch_selecting = false;
+            ui.ctx().request_repaint();
+        }
+    }
+
     fn update_marquee_selection(
         &mut self,
         origin: Pos2,
@@ -1243,9 +1544,12 @@ impl Editor {
                 let block_width = widths[column];
                 let block_rect = Rect::from_min_size(pos2(x, top), vec2(block_width, height));
                 if selection_rect.intersects(block_rect) {
-                    next_selected.insert(document.outline[position].id);
-                    if !self.cache.blocks.contains_key(&position) {
-                        missing_positions.push(position);
+                    let id = document.outline[position].id;
+                    if !next_selected.remove(&id) {
+                        next_selected.insert(id);
+                        if !self.cache.blocks.contains_key(&position) {
+                            missing_positions.push(position);
+                        }
                     }
                 }
                 x += block_width + COLUMN_GAP;
@@ -1596,6 +1900,10 @@ impl Editor {
 const COLUMN_GAP: f32 = 10.0;
 const MIN_COLUMN_RATIO: f32 = 0.08;
 
+fn selection_bar_id(page: PageId, widget_scope: Option<u64>) -> egui::Id {
+    egui::Id::new(("block-selection-bar", page, widget_scope))
+}
+
 fn handle_editor_undo_redo(ui: &mut Ui, intents: &mut Vec<Intent>) {
     let any_block_changed = intents
         .iter()
@@ -1618,99 +1926,90 @@ fn handle_editor_undo_redo(ui: &mut Ui, intents: &mut Vec<Intent>) {
     }
 }
 
-#[derive(Clone, Copy)]
-struct MobileSwipeState {
-    press_pos: Pos2,
-    active: bool,
-}
-
-fn apply_mobile_vertical_swipe(
+fn route_mobile_vertical_swipe(
     ui: &mut Ui,
     outer_rect: Rect,
     scroll_area_id: egui::Id,
-    page_id: PageId,
-    widget_scope: Option<u64>,
+    swipe_id: egui::Id,
     embedded_db_rects: &[Rect],
 ) {
-    let swipe_id = egui::Id::new(("mobile-editor-swipe", page_id, widget_scope));
     let any_popup = ui.ctx().memory(|m| m.any_popup_open())
         || crate::ui::menus::pointer_in_menu(ui.ctx())
         || super::media::is_fullscreen_open();
-    if any_popup || crate::ui::database::is_mobile_row_drag_active(ui.ctx()) {
-        ui.ctx()
-            .data_mut(|d| d.remove::<MobileSwipeState>(swipe_id));
-        return;
-    }
-
-    let (primary_pressed, primary_down, primary_released, pos, delta) = ui.input(|i| {
+    let (primary_pressed, position) = ui.input(|input| {
+        let pointer = &input.pointer;
         (
-            i.pointer.button_pressed(egui::PointerButton::Primary),
-            i.pointer.button_down(egui::PointerButton::Primary),
-            i.pointer.button_released(egui::PointerButton::Primary),
-            i.pointer.interact_pos().or_else(|| i.pointer.latest_pos()),
-            i.pointer.delta(),
+            pointer.primary_pressed(),
+            pointer.latest_pos().filter(|_| pointer.primary_down()),
         )
     });
-
-    if primary_released || !primary_down {
-        ui.ctx()
-            .data_mut(|d| d.remove::<MobileSwipeState>(swipe_id));
-        return;
-    }
-
-    if primary_pressed
-        && let Some(pos) = pos
-        && outer_rect.contains(pos)
-    {
-        ui.ctx().data_mut(|d| {
-            d.insert_temp(
-                swipe_id,
-                MobileSwipeState {
-                    press_pos: pos,
-                    active: false,
-                },
-            );
-        });
-    }
-
-    let Some(mut state) = ui.ctx().data(|d| d.get_temp::<MobileSwipeState>(swipe_id)) else {
-        return;
-    };
-    let Some(pos) = pos else {
+    let dragged = ui.ctx().dragged_id();
+    let Some(position) = position.filter(|_| {
+        ui.is_enabled()
+            && !any_popup
+            && dragged != Some(scroll_area_id)
+            && !crate::ui::database::is_mobile_table_drag_active(ui.ctx())
+    }) else {
+        ui.ctx().data_mut(|data| data.remove::<Pos2>(swipe_id));
         return;
     };
 
-    let dragged_id = ui.ctx().dragged_id();
-    if dragged_id == Some(scroll_area_id) {
-        state.active = false;
-        ui.ctx().data_mut(|d| d.insert_temp(swipe_id, state));
-        return;
-    }
-
-    let focused = ui.ctx().memory(|m| m.focused());
-    let in_embedded_db = embedded_db_rects
-        .iter()
-        .any(|r| r.contains(state.press_pos));
-    if in_embedded_db && dragged_id.is_some() && dragged_id != focused {
-        return;
-    }
-
-    if !state.active {
-        let diff = pos - state.press_pos;
-        if diff.length() > 8.0 && diff.y.abs() > diff.x.abs() * 1.15 {
-            state.active = true;
-            if let Some(focused_id) = focused {
-                ui.ctx().memory_mut(|m| m.surrender_focus(focused_id));
+    if primary_pressed {
+        ui.ctx().data_mut(|data| {
+            if outer_rect.contains(position) {
+                data.insert_temp(swipe_id, position);
+            } else {
+                data.remove::<Pos2>(swipe_id);
             }
-            ui.scroll_with_delta_animation(vec2(0.0, diff.y), egui::style::ScrollAnimation::none());
-            ui.ctx().request_repaint();
-        }
-    } else if delta.y.abs() > 0.0 {
-        ui.scroll_with_delta_animation(vec2(0.0, delta.y), egui::style::ScrollAnimation::none());
+        });
+        return;
+    }
+
+    let Some(origin) = ui.ctx().data(|data| data.get_temp::<Pos2>(swipe_id)) else {
+        return;
+    };
+    let distance = position - origin;
+    if distance.length() <= 8.0 || distance.y.abs() <= distance.x.abs() * 1.15 {
+        return;
+    }
+    let focused = ui.ctx().memory(|m| m.focused());
+    if dragged.is_some()
+        && dragged != focused
+        && embedded_db_rects.iter().any(|rect| rect.contains(origin))
+    {
+        return;
+    }
+
+    ui.ctx().data_mut(|data| data.remove::<Pos2>(swipe_id));
+    if let Some(focused) = focused {
+        ui.ctx().memory_mut(|m| m.surrender_focus(focused));
+    }
+    if ui.ctx().read_response(scroll_area_id).is_some() {
+        // The scroll area already ran this frame. Apply the first movement, then hand it the drag.
+        ui.scroll_with_delta_animation(vec2(0.0, distance.y), egui::style::ScrollAnimation::none());
+        ui.ctx().set_dragged_id(scroll_area_id);
+    }
+}
+
+fn scroll_near_drag_edge(ui: &mut Ui, viewport: Rect) {
+    let Some(position) = ui.input(|input| {
+        input
+            .pointer
+            .latest_pos()
+            .filter(|pos| input.pointer.primary_down() && viewport.contains(*pos))
+    }) else {
+        return;
+    };
+    let edge = 44.0_f32.min(viewport.height() * 0.25);
+    let top = (viewport.top() + edge - position.y).max(0.0);
+    let bottom = (position.y - viewport.bottom() + edge).max(0.0);
+    if top != bottom {
+        ui.scroll_with_delta_animation(
+            vec2(0.0, (top - bottom) * 0.2),
+            egui::style::ScrollAnimation::none(),
+        );
         ui.ctx().request_repaint();
     }
-
-    ui.ctx().data_mut(|d| d.insert_temp(swipe_id, state));
 }
 
 fn distance_to_vertical_span(rect: Rect, y: f32) -> f32 {
@@ -1757,7 +2056,11 @@ fn block_height(
             && let Ok(database_id) = block.content.parse::<PageId>()
             && let Some(database) = databases.databases.get(&database_id)
         {
-            crate::ui::database::desired_embedded_height(ui, database)
+            crate::ui::database::desired_embedded_height_for_width(
+                ui,
+                database,
+                width - block::HANDLE_WIDTH,
+            )
         } else {
             block::measured_height(ui, block, width)
         }

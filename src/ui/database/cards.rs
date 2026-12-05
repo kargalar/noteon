@@ -8,10 +8,20 @@ use crate::worker::Action;
 use crate::ui::{Intent, ThemeSection, palette::Palette, primary_button};
 
 use super::layout::{
-    DEFAULT_GALLERY_MAX_HEIGHT, SELECTION_ACTIONS_GAP, gallery_card_metrics,
-    resolve_vertical_height, selection_actions_height, show_vertical_resize_handle,
+    DEFAULT_GALLERY_MAX_HEIGHT, GALLERY_COLUMN_GAP, GALLERY_MIN_CARD_WIDTH, SELECTION_ACTIONS_GAP,
+    gallery_card_metrics, gallery_column_limit, resolve_vertical_height, selection_actions_height,
+    show_vertical_resize_handle,
 };
 use super::shared::format_date;
+
+// Use the same proportional change in finger spacing in both directions.
+const PINCH_STEP: f32 = 0.20;
+
+#[derive(Clone, Copy)]
+struct GalleryPinch {
+    start_time: f64,
+    remainder: f32,
+}
 
 pub(super) fn show_gallery(
     ui: &mut Ui,
@@ -21,8 +31,88 @@ pub(super) fn show_gallery(
     intents: &mut Vec<Intent>,
     full_page: bool,
 ) {
-    let cols = usize::from(data.gallery_columns);
-    show_cards(ui, data, busy, palette, intents, cols, full_page);
+    let mobile = crate::ui::mobile::is_mobile(ui.ctx());
+    let limit = gallery_column_limit(ui.available_width(), mobile, full_page);
+    let rect = ui.available_rect_before_wrap().intersect(ui.clip_rect());
+    let (steps, pinching) = if mobile {
+        gallery_pinch(ui, data.page_id, rect)
+    } else {
+        (gallery_wheel(ui, rect), false)
+    };
+    let columns = data.gallery_columns.clamp(1, limit);
+    let next = (i16::from(columns) - i16::from(steps)).clamp(1, i16::from(limit)) as u8;
+    if next != columns {
+        super::set_gallery_columns(data, next, intents);
+    }
+    show_cards(ui, data, busy, palette, intents, full_page, pinching);
+}
+
+fn gallery_wheel(ui: &Ui, rect: egui::Rect) -> i8 {
+    if !ui.is_enabled() || !ui.ctx().rect_contains_pointer(ui.layer_id(), rect) {
+        return 0;
+    }
+    let delta: f32 = ui.input(|input| {
+        input
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                egui::Event::MouseWheel {
+                    unit,
+                    delta,
+                    modifiers,
+                } if modifiers.ctrl && !modifiers.shift => Some(match unit {
+                    egui::MouseWheelUnit::Point => delta.y / 40.0,
+                    _ => delta.y,
+                }),
+                _ => None,
+            })
+            .sum()
+    });
+    if delta == 0.0 {
+        0
+    } else {
+        (delta.signum() * delta.abs().round().max(1.0)) as i8
+    }
+}
+
+fn gallery_pinch(ui: &Ui, page: crate::domain::model::PageId, rect: egui::Rect) -> (i8, bool) {
+    let id = ui.id().with(("gallery-pinch", page));
+    let (touch, time, any_touches) =
+        ui.input(|input| (input.multi_touch(), input.time, input.any_touches()));
+    let previous = ui.ctx().data(|data| data.get_temp::<GalleryPinch>(id));
+    if !any_touches {
+        ui.ctx().data_mut(|data| data.remove::<GalleryPinch>(id));
+        return (0, previous.is_some());
+    }
+    let Some(touch) = touch.filter(|touch| touch.num_touches == 2) else {
+        return (0, previous.is_some());
+    };
+    let pinch = previous
+        .filter(|pinch| pinch.start_time == touch.start_time)
+        .or_else(|| {
+            (touch.start_time == time
+                && ui.is_enabled()
+                && rect.contains(touch.start_pos)
+                && rect.contains(touch.center_pos)
+                && ui.ctx().layer_id_at(touch.center_pos) == Some(ui.layer_id()))
+            .then_some(GalleryPinch {
+                start_time: touch.start_time,
+                remainder: 0.0,
+            })
+        });
+    let Some(mut pinch) = pinch else {
+        return (0, previous.is_some());
+    };
+    let delta = touch.zoom_delta.ln();
+    let mut steps = 0;
+    if delta.is_finite() {
+        pinch.remainder += delta;
+        steps = (pinch.remainder / PINCH_STEP).trunc() as i8;
+        pinch.remainder %= PINCH_STEP;
+    }
+    ui.ctx().data_mut(|data| data.insert_temp(id, pinch));
+    ui.ctx().stop_dragging();
+    (steps, true)
 }
 
 pub(super) fn show_cards(
@@ -31,8 +121,8 @@ pub(super) fn show_cards(
     busy: bool,
     palette: Palette,
     intents: &mut Vec<Intent>,
-    columns: usize,
     full_page: bool,
+    pinching: bool,
 ) {
     let rows = &data.rows;
     let mobile = crate::ui::mobile::is_mobile(ui.ctx());
@@ -114,24 +204,19 @@ pub(super) fn show_cards(
         None
     };
     let (card_height, row_gap) = gallery_card_metrics(data, gallery);
-    let col_gap = 12.0;
-    let min_card_width = 110.0;
-    let columns = columns.max(1);
-    let available_width = ui.available_width() - col_gap;
-    let (total_width, columns) = if mobile {
-        let width = available_width.max(1.0);
-        let cols = if width < 360.0 {
-            1
-        } else {
-            columns.clamp(1, 2)
-        };
-        (width, cols)
-    } else if full_page {
-        let width = available_width.max(1.0);
-        let fitting_columns = ((width + col_gap) / (min_card_width + col_gap)) as usize;
-        (width, columns.min(fitting_columns.max(1)))
+    let col_gap = GALLERY_COLUMN_GAP;
+    let min_card_width = GALLERY_MIN_CARD_WIDTH;
+    let columns = if gallery {
+        let limit = gallery_column_limit(ui.available_width(), mobile, full_page);
+        usize::from(data.gallery_columns.clamp(1, limit))
     } else {
-        (available_width.max(200.0), columns)
+        1
+    };
+    let available_width = ui.available_width() - col_gap;
+    let total_width = if mobile || full_page {
+        available_width.max(1.0)
+    } else {
+        available_width.max(200.0)
     };
     let card_width = (total_width - col_gap * (columns - 1) as f32) / columns as f32;
     let card_width = if full_page || mobile {
@@ -170,7 +255,16 @@ pub(super) fn show_cards(
     let cards_area =
         egui::Rect::from_min_size(cards_start_cursor, egui::vec2(total_width, active_h));
 
-    if !mobile
+    let scroll_salt = ("database-gallery-scroll", data.page_id);
+    if !mobile && row_count > 0 {
+        let scroll_id = ui.make_persistent_id(egui::Id::new(scroll_salt));
+        crate::ui::selection::suppress_marquee_for_scrollbar(ui, scroll_id, 1);
+    }
+    if !mobile && crate::ui::selection::marquee_blocked_by_scrollbar(ui) {
+        marquee_anchor = None;
+        marquee_active = false;
+        marquee_base.clear();
+    } else if !mobile
         && primary_pressed
         && let Some(pos) = pointer_pos
         && cards_area.contains(pos)
@@ -254,8 +348,8 @@ pub(super) fn show_cards(
         let original_spacing = ui.spacing().item_spacing.y;
         ui.spacing_mut().item_spacing.y = row_gap;
         egui::ScrollArea::vertical()
-            .id_salt(("database-gallery-scroll", data.page_id))
-            .drag_to_scroll(mobile)
+            .id_salt(scroll_salt)
+            .drag_to_scroll(mobile && !pinching)
             .max_height(active_h)
             .min_scrolled_height(active_h)
             .auto_shrink([false, !fixed_height])
@@ -342,7 +436,7 @@ pub(super) fn show_cards(
                             }
 
                             if mobile {
-                                if card_resp.clicked() && !busy {
+                                if card_resp.clicked() && !busy && !pinching {
                                     if touch_selecting {
                                         if selected_rows.contains(&row.page.id) {
                                             selected_rows.remove(&row.page.id);
@@ -441,7 +535,7 @@ pub(super) fn show_cards(
                                         FontId::proportional(16.0),
                                         palette.muted,
                                     );
-                                    if menu_resp.clicked() {
+                                    if menu_resp.clicked() && !pinching {
                                         ui.memory_mut(|m| {
                                             m.open_popup(card_id.with("__context_menu"));
                                         });
@@ -602,7 +696,7 @@ pub(super) fn show_cards(
                                         card_ui.painter().text(
                                             image_rect.center(),
                                             egui::Align2::CENTER_CENTER,
-                                            icon,
+                                            crate::ui::page_icon_text(icon),
                                             FontId::proportional(26.0),
                                             palette.muted,
                                         );
@@ -625,7 +719,7 @@ pub(super) fn show_cards(
                                         );
                                     } else {
                                         ui.label(
-                                            RichText::new(icon)
+                                            RichText::new(crate::ui::page_icon_text(icon))
                                                 .font(FontId::proportional(14.0))
                                                 .color(palette.text),
                                         );

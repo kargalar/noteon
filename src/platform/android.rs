@@ -397,13 +397,18 @@ impl FileDialog {
     }
 
     pub fn pick_file(self) -> Option<PathBuf> {
-        self.select(false)
-    }
-    pub fn save_file(self) -> Option<PathBuf> {
-        self.select(true)
+        self.select(false, false)
     }
 
-    fn select(self, save: bool) -> Option<PathBuf> {
+    pub fn pick_image(self) -> Option<PathBuf> {
+        self.select(false, true)
+    }
+
+    pub fn save_file(self) -> Option<PathBuf> {
+        self.select(true, false)
+    }
+
+    fn select(self, save: bool, image: bool) -> Option<PathBuf> {
         let (sender, receiver) = mpsc::sync_channel(1);
         {
             let mut slot = PICKER.lock().unwrap();
@@ -413,6 +418,10 @@ impl FileDialog {
             *slot = Some(sender);
         }
         let started = call(|env, activity| {
+            if image {
+                env.call_method(activity, "chooseImage", "()V", &[])?;
+                return Ok(());
+            }
             let extensions = env.new_string(self.extensions)?;
             let file_name = env.new_string(self.file_name)?;
             env.call_method(

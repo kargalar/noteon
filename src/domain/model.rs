@@ -385,6 +385,7 @@ impl DatabaseProperty {
 #[derive(Clone, Debug)]
 pub struct DatabaseData {
     pub page_id: PageId,
+    pub comments: Vec<PageComment>,
     pub title: String,
     pub icon: String,
     pub view: DatabaseView,
@@ -592,6 +593,28 @@ pub struct Block {
     pub media_width: f32,
 }
 
+impl Block {
+    pub(crate) fn from_clipboard(
+        page_id: PageId,
+        kind: BlockKind,
+        content: String,
+        checked: bool,
+    ) -> Self {
+        Self {
+            id: 0,
+            page_id,
+            position: 0,
+            kind,
+            content,
+            text_styles: Vec::new(),
+            checked,
+            column_group: None,
+            column_index: 0,
+            media_width: 1.0,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(default)]
 pub struct InlineTextStyle {
@@ -656,6 +679,17 @@ pub struct Document {
     pub page: Page,
     pub outline: Vec<BlockStub>,
     pub properties: Vec<PageProperty>,
+    pub comments: Vec<PageComment>,
+}
+
+pub const MAX_PAGE_COMMENT_CHARS: usize = 10_000;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PageComment {
+    pub id: i64,
+    pub body: String,
+    pub created_at: i64,
+    pub edited_at: Option<i64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

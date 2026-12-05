@@ -10,6 +10,69 @@ fn database() -> (tempfile::TempDir, Repository) {
 }
 
 #[test]
+fn page_comments_are_independent_persistent_and_editable() {
+    let (directory, mut repository) = database();
+    let page = repository.create_page(None, "Commented page").unwrap();
+    let database = repository.create_database(None).unwrap();
+    let record = repository.create_database_record(database).unwrap();
+    assert!(repository.document(page).unwrap().comments.is_empty());
+    assert!(repository.database(database).unwrap().comments.is_empty());
+
+    let original = repository
+        .save_page_comment(page, None, "  İlk yorum\nİkinci satır  ")
+        .unwrap()
+        .remove(0);
+    repository
+        .save_page_comment(page, None, "Başka bir yorum")
+        .unwrap();
+    repository
+        .save_page_comment(database, None, "Tablo hakkında")
+        .unwrap();
+    repository
+        .save_page_comment(record, None, "Kayıt hakkında")
+        .unwrap();
+    assert!(
+        repository
+            .save_page_comment(record, Some(original.id), "Yanlış sayfa")
+            .is_err()
+    );
+    assert!(repository.save_page_comment(page, None, "   ").is_err());
+
+    let edited = repository
+        .save_page_comment(page, Some(original.id), "Düzenlenen yorum")
+        .unwrap();
+    assert_eq!(edited.len(), 2);
+    assert_eq!(edited[0].body, "Başka bir yorum");
+    assert_eq!(edited[1].body, "Düzenlenen yorum");
+    assert_eq!(edited[1].created_at, original.created_at);
+    assert!(edited[1].edited_at.unwrap() > original.created_at);
+    let unchanged = repository
+        .save_page_comment(page, Some(original.id), "Düzenlenen yorum")
+        .unwrap();
+    assert_eq!(unchanged, edited);
+    drop(repository);
+
+    let mut reopened = Repository::open(&directory.path().join("test.sqlite")).unwrap();
+    assert_eq!(reopened.document(page).unwrap().comments, edited);
+    assert_eq!(
+        reopened.database(database).unwrap().comments[0].body,
+        "Tablo hakkında"
+    );
+    assert_eq!(
+        reopened.document(record).unwrap().comments[0].body,
+        "Kayıt hakkında"
+    );
+    reopened.trash_page(page).unwrap();
+    assert!(
+        reopened
+            .save_page_comment(page, None, "Silinmiş sayfa")
+            .is_err()
+    );
+    reopened.empty_trash().unwrap();
+    assert!(reopened.page_comments(page).unwrap().is_empty());
+}
+
+#[test]
 fn find_in_page_matches_text_beyond_the_editor_cache() {
     use noteon::config::{BLOCK_BATCH_SIZE, CACHED_BATCHES};
     use noteon::domain::search::PageFindMatch;
@@ -426,7 +489,7 @@ fn version_four_workspaces_migrate_custom_page_properties() {
     let version: i32 = connection
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 15);
+    assert_eq!(version, 16);
 }
 
 #[test]
@@ -852,7 +915,7 @@ fn renaming_a_page_does_not_rename_another_untitled_subpage_link() {
             .iter()
             .any(|link| link.trim() == "\u{2197}" || link == "\u{2197} Untitled")
     );
-    assert_eq!(repository.page(sibling).unwrap().title, "Untitled");
+    assert!(repository.page(sibling).unwrap().title.is_empty());
 }
 
 #[test]
@@ -1457,6 +1520,7 @@ fn subpage_blocks_lifecycle_create_sync_ensure_and_trash() {
     let child = repository
         .create_subpage_block_replacing(parent, first_block_id)
         .unwrap();
+    assert!(repository.page(child).unwrap().title.is_empty());
     let parent_blocks = repository.blocks(parent, 0, 10).unwrap();
     assert_eq!(parent_blocks.len(), 1);
     assert_eq!(parent_blocks[0].content, "↗ Untitled");

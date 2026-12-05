@@ -5,12 +5,16 @@ use super::model::{
 pub type MarkdownBlock = (BlockKind, String, bool);
 
 pub fn parse(source: &str) -> (String, Vec<MarkdownBlock>) {
-    parse_source(source, true)
+    parse_source(source, true, false)
 }
 
 /// Clipboard headings belong to the document body, including the first heading.
 pub fn parse_blocks(source: &str) -> Vec<MarkdownBlock> {
-    parse_source(source, false).1
+    parse_source(source, false, false).1
+}
+
+pub(crate) fn parse_pasted_blocks(source: &str) -> Vec<MarkdownBlock> {
+    parse_source(source, false, true).1
 }
 
 pub fn parse_styled_blocks(source: &str) -> Vec<StyledBlockContent> {
@@ -181,11 +185,16 @@ fn find_closing(chars: &[char], from: usize, marker: &[char]) -> Option<usize> {
     None
 }
 
-fn parse_source(source: &str, extract_title: bool) -> (String, Vec<MarkdownBlock>) {
+fn parse_source(
+    source: &str,
+    extract_title: bool,
+    keep_paragraphs: bool,
+) -> (String, Vec<MarkdownBlock>) {
     let normalized = source.replace("\r\n", "\n").replace('\r', "\n");
     let mut title = String::new();
-    let mut blocks = Vec::new();
+    let mut blocks: Vec<MarkdownBlock> = Vec::new();
     let mut code: Option<(usize, Vec<String>)> = None;
+    let mut in_paragraph = false;
     for line in normalized.lines() {
         let fence_len = line.chars().take_while(|c| *c == '`').count();
         if let Some((opening_len, lines)) = &mut code {
@@ -198,6 +207,7 @@ fn parse_source(source: &str, extract_title: bool) -> (String, Vec<MarkdownBlock
             continue;
         }
         if fence_len >= 3 {
+            in_paragraph = false;
             code = Some((fence_len, Vec::new()));
             continue;
         }
@@ -210,6 +220,7 @@ fn parse_source(source: &str, extract_title: bool) -> (String, Vec<MarkdownBlock
             continue;
         }
         if line.trim().is_empty() {
+            in_paragraph = false;
             continue;
         }
         let (kind, content, checked) = if let Some(value) = line
@@ -241,7 +252,16 @@ fn parse_source(source: &str, extract_title: bool) -> (String, Vec<MarkdownBlock
         } else {
             (BlockKind::Text, line, false)
         };
-        blocks.push((kind, content.to_owned(), checked));
+        if in_paragraph
+            && kind == BlockKind::Text
+            && let Some((_, paragraph, _)) = blocks.last_mut()
+        {
+            paragraph.push('\n');
+            paragraph.push_str(content);
+        } else {
+            blocks.push((kind, content.to_owned(), checked));
+        }
+        in_paragraph = keep_paragraphs && kind == BlockKind::Text;
     }
     if let Some((_, lines)) = code {
         blocks.push((BlockKind::Code, lines.join("\n"), false));

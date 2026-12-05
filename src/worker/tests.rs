@@ -10,6 +10,83 @@ use super::history::{GlobalHistory, MAX_PAGE_HISTORY, PageHistory};
 use super::{Action, Event, FailedOperation, Request, Worker};
 
 #[test]
+fn saving_a_page_comment_refreshes_the_comment_thread() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("test.sqlite");
+    let mut repository = Repository::open(&path).unwrap();
+    let page = repository.create_page(None, "Page").unwrap();
+    let worker = Worker::start(path, egui::Context::default()).unwrap();
+    let receive = || {
+        worker
+            .events
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap()
+    };
+    assert!(matches!(receive(), Event::Ready { .. }));
+    worker
+        .send(Request::SavePageComment {
+            page,
+            comment: None,
+            body: "Comment".into(),
+        })
+        .unwrap();
+    let Event::PageComments {
+        page: updated_page,
+        comments,
+    } = receive()
+    else {
+        panic!("Expected the updated comment thread");
+    };
+    assert_eq!(updated_page, page);
+    assert_eq!(comments[0].body, "Comment");
+    worker
+        .send(Request::SavePageComment {
+            page,
+            comment: Some(comments[0].id),
+            body: " ".into(),
+        })
+        .unwrap();
+    assert!(
+        matches!(receive(), Event::Failed { operation: FailedOperation::PageComment(id), .. } if id == page)
+    );
+    assert_eq!(repository.page_comments(page).unwrap(), comments);
+}
+
+#[test]
+fn gallery_column_writes_persist_independently_for_each_page() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("test.sqlite");
+    let mut repository = Repository::open(&path).unwrap();
+    let first = repository.create_database(None).unwrap();
+    let second = repository.create_database(None).unwrap();
+    drop(repository);
+    let worker = Worker::start(path.clone(), egui::Context::default()).unwrap();
+    let receive = || {
+        worker
+            .events
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap()
+    };
+    assert!(matches!(receive(), Event::Ready { .. }));
+    let changes = [(first, 2), (second, 5), (first, 1)];
+    for (page, columns) in changes {
+        worker
+            .send(Request::Action(Action::SetDatabaseGalleryColumns {
+                page,
+                columns,
+            }))
+            .unwrap();
+    }
+    for (page, _) in changes {
+        assert!(matches!(receive(), Event::DatabaseGalleryColumnsSaved(id) if id == page));
+    }
+    drop(worker);
+    let repository = Repository::open(&path).unwrap();
+    assert_eq!(repository.database(first).unwrap().gallery_columns, 1);
+    assert_eq!(repository.database(second).unwrap().gallery_columns, 5);
+}
+
+#[test]
 fn a_later_successful_save_cannot_hide_an_unresolved_failed_save() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("test.sqlite");
@@ -141,6 +218,89 @@ fn inline_record_creation_requests_name_focus_and_reordering_refreshes_the_datab
         repository.database(database).unwrap().rows[0].page.id,
         record.page.id
     );
+}
+
+#[test]
+fn column_reordering_persists_relative_to_the_target_and_refreshes_the_database() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("test.sqlite");
+    let mut repository = Repository::open(&path).unwrap();
+    let database = repository.create_database(None).unwrap();
+    for name in ["First", "Hidden", "Last"] {
+        repository
+            .add_database_property(database, name, "text", &[])
+            .unwrap();
+    }
+    let data = repository.database(database).unwrap();
+    let first = data
+        .properties
+        .iter()
+        .find(|property| property.name == "First")
+        .unwrap()
+        .id;
+    let hidden = data
+        .properties
+        .iter()
+        .find(|property| property.name == "Hidden")
+        .unwrap()
+        .id;
+    let last = data
+        .properties
+        .iter()
+        .find(|property| property.name == "Last")
+        .unwrap()
+        .id;
+    let mut settings = data.view_settings;
+    settings.table_visible_properties = Some(vec![first, last]);
+    repository
+        .set_database_view_settings(database, &settings)
+        .unwrap();
+    let record = repository.create_database_record(database).unwrap();
+    repository
+        .set_database_property(record, first, "Keep this value")
+        .unwrap();
+    repository
+        .set_database_sort(database, "title", true)
+        .unwrap();
+
+    let mut histories = HashMap::new();
+    let mut global_history = GlobalHistory::default();
+    for _ in 0..2 {
+        let event = perform_action(
+            &mut repository,
+            &mut histories,
+            &mut global_history,
+            Action::ReorderDatabaseProperty {
+                database,
+                property: first,
+                target: last,
+                after: true,
+            },
+        )
+        .unwrap();
+        assert!(
+            matches!(event, Event::ActionDone { refresh_database: Some(id), .. } if id == database)
+        );
+    }
+    let foreign_database = repository.create_database(None).unwrap();
+    let foreign_property = repository.database(foreign_database).unwrap().properties[0].id;
+    assert!(
+        repository
+            .reorder_database_property(database, first, foreign_property, false)
+            .is_err()
+    );
+
+    drop(repository);
+    let data = Repository::open(&path).unwrap().database(database).unwrap();
+    let ids: Vec<_> = data.properties.iter().map(|property| property.id).collect();
+    assert!(ids.ends_with(&[hidden, last, first]));
+    assert_eq!(
+        data.view_settings.table_visible_properties,
+        Some(vec![first, last])
+    );
+    assert_eq!(data.rows[0].values[&first], "Keep this value");
+    assert_eq!(data.sort_key, "title");
+    assert!(data.sort_descending);
 }
 
 #[test]
@@ -517,6 +677,136 @@ fn global_undo_redo_handles_block_move_and_table_deletion() {
     };
     assert_eq!(refresh_database, Some(database));
     assert_eq!(repository.database(database).unwrap().rows.len(), 0);
+}
+
+#[test]
+fn merging_text_keeps_styles_and_focuses_the_join() {
+    use crate::domain::model::{InlineTextStyle, TextStyleRange};
+
+    let directory = tempfile::tempdir().unwrap();
+    let mut repository = Repository::open(&directory.path().join("test.sqlite")).unwrap();
+    let page = repository.create_page(None, "Notes").unwrap();
+    let italic = InlineTextStyle {
+        italic: true,
+        ..Default::default()
+    };
+    repository
+        .append_blocks_with_styles(
+            page,
+            0,
+            &[
+                (BlockKind::Text, "ö🌱".into(), false, Vec::new()),
+                (
+                    BlockKind::Text,
+                    "ç\nü".into(),
+                    false,
+                    vec![TextStyleRange {
+                        start: 0,
+                        end: 1,
+                        style: italic.clone(),
+                    }],
+                ),
+            ],
+        )
+        .unwrap();
+    let before = repository.blocks(page, 0, 4).unwrap();
+    let mut histories = HashMap::new();
+    let mut global_history = GlobalHistory::default();
+    let event = perform_action(
+        &mut repository,
+        &mut histories,
+        &mut global_history,
+        Action::MergeTextBlock {
+            page,
+            block: before[1].id,
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        event,
+        Event::ActionDone {
+            focus: Some(0),
+            focus_cursor: Some(2),
+            ..
+        }
+    ));
+    let after = repository.blocks(page, 0, 4).unwrap();
+    assert_eq!(after.len(), before.len() - 1);
+    assert_eq!(after[0].id, before[0].id);
+    assert_eq!(after[0].content, "ö🌱ç\nü");
+    assert_eq!(
+        after[0].text_styles,
+        vec![TextStyleRange {
+            start: 2,
+            end: 3,
+            style: italic
+        }]
+    );
+    perform_action(
+        &mut repository,
+        &mut histories,
+        &mut global_history,
+        Action::Undo,
+    )
+    .unwrap();
+    assert_eq!(repository.blocks(page, 0, 4).unwrap(), before);
+}
+
+#[test]
+fn paste_replaces_nonconsecutive_blocks_and_undo_restores_them() {
+    use crate::domain::model::Block;
+
+    let directory = tempfile::tempdir().unwrap();
+    let mut repository = Repository::open(&directory.path().join("test.sqlite")).unwrap();
+    let page = repository.create_page(None, "Notes").unwrap();
+    repository
+        .append_blocks(
+            page,
+            0,
+            &[
+                (BlockKind::Text, "one".into(), false),
+                (BlockKind::Text, "two".into(), false),
+                (BlockKind::Text, "three".into(), false),
+                (BlockKind::Text, "four".into(), false),
+            ],
+        )
+        .unwrap();
+    let before = repository.blocks(page, 0, 8).unwrap();
+    let selection = vec![before[1].id, before[3].id];
+    let mut histories = HashMap::new();
+    let mut global_history = GlobalHistory::default();
+    let event = perform_action(
+        &mut repository,
+        &mut histories,
+        &mut global_history,
+        Action::ReplaceBlocks {
+            page,
+            selected_blocks: selection,
+            blocks: vec![
+                Block::from_clipboard(page, BlockKind::Text, "first\nsecond".into(), false),
+                Block::from_clipboard(page, BlockKind::Text, "third".into(), false),
+            ],
+        },
+    )
+    .unwrap();
+    assert!(matches!(event, Event::ActionDone { focus: Some(2), .. }));
+    let after = repository.blocks(page, 0, 8).unwrap();
+    assert_eq!(
+        after[..4]
+            .iter()
+            .map(|b| b.content.as_str())
+            .collect::<Vec<_>>(),
+        ["one", "first\nsecond", "third", "three"]
+    );
+    assert_eq!(after[3].id, before[2].id);
+    perform_action(
+        &mut repository,
+        &mut histories,
+        &mut global_history,
+        Action::Undo,
+    )
+    .unwrap();
+    assert_eq!(repository.blocks(page, 0, 8).unwrap(), before);
 }
 
 #[test]

@@ -310,12 +310,29 @@ impl NoteonApp {
                     self.page_dialog = None;
                     self.dock_page_at_edge(id, target_instance, side);
                 }
+                Intent::LoadDocument(page) => self.load_visible_document(page),
                 Intent::LoadDatabase(page) if self.database_loading.insert(page) => {
                     if !self.send(Request::Database(page)) {
                         self.database_loading.remove(&page);
                     }
                 }
                 Intent::LoadDatabase(_) => {}
+                Intent::SavePageComment {
+                    page,
+                    comment,
+                    body,
+                } => {
+                    if !self.ready
+                        || self.closing
+                        || !self.send(Request::SavePageComment {
+                            page,
+                            comment,
+                            body,
+                        })
+                    {
+                        crate::ui::page_comments::save_finished(context, page, false);
+                    }
+                }
                 Intent::ClosePageTab(id) => {
                     let page_still_open =
                         self.dock.iter_all_tabs().any(|(_, tab)| tab.page_id == id);
@@ -328,6 +345,9 @@ impl NoteonApp {
                         self.selected = None;
                         self.loading = false;
                     }
+                }
+                Intent::Action(Action::SetDatabaseGalleryColumns { page, columns }) => {
+                    self.save_gallery_columns(page, columns);
                 }
                 Intent::Action(action) => {
                     if let Action::SetDatabaseRecordIcon { page, ref icon } = action {
@@ -369,6 +389,13 @@ impl NoteonApp {
                     self.saves.edit_block(block);
                 }
                 Intent::PageChanged(page) => self.page_changed(page),
+                Intent::TogglePageWidth(page_id) => {
+                    if let Some(page) = self.sidebar.page(page_id) {
+                        let mut edit = PageEdit::from(page);
+                        edit.full_width = !edit.full_width;
+                        self.page_changed(edit);
+                    }
+                }
                 Intent::PageTitleChanged(id, title) => {
                     if let Some(page) = self.sidebar.page(id) {
                         let mut edit = PageEdit::from(page);
@@ -405,8 +432,11 @@ impl NoteonApp {
                         self.assistant.toggle();
                     }
                 }
-                Intent::FindInPage => {
-                    let target_id = self.page_dialog.or(self.selected);
+                find @ (Intent::FindInPage | Intent::FindOnPage(_)) => {
+                    let target_id = match find {
+                        Intent::FindOnPage(page_id) => Some(page_id),
+                        _ => self.page_dialog.or(self.selected),
+                    };
                     if let Some(page_id) = target_id {
                         if self.databases.get(&page_id).is_some_and(|database| {
                             database.view == crate::domain::model::DatabaseView::Table

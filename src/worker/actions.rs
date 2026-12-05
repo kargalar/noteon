@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
-use crate::domain::model::{BlockId, DropPlacement, PageId};
+use crate::domain::model::{Block, BlockId, BlockKind, DropPlacement, PageId};
 use crate::error::{Error, Result};
 use crate::storage::Repository;
 
@@ -26,6 +26,7 @@ pub(super) fn perform_action(
     );
     let mut focus = None;
     let mut focus_at_end = false;
+    let mut focus_cursor = None;
     let mut notice = None;
     let mut refresh_database = None;
     let mut refresh_page_properties = None;
@@ -34,9 +35,14 @@ pub(super) fn perform_action(
     let mut page_transfer = None;
 
     let action_info: Option<(PageId, &'static str)> = match &action {
-        Action::InsertBlock { page, .. }
+        Action::AppendEmptyBlock(page)
+        | Action::InsertBlock { page, .. }
         | Action::InsertBlocks { page, .. }
         | Action::PasteBlocks { page, .. } => Some((*page, "Blok eklendi")),
+        Action::ReplaceBlocks { page, .. } | Action::ReplaceBlocksWithMedia { page, .. } => {
+            Some((*page, "Bloklar değiştirildi"))
+        }
+        Action::MergeTextBlock { page, .. } => Some((*page, "Bloklar birleştirildi")),
         Action::CreateSubpageBlock { page, .. } => Some((*page, "Alt sayfa eklendi")),
         Action::ImportMedia { page, .. } => Some((*page, "Medya eklendi")),
         Action::ChooseBlockMedia { page, .. } => Some((*page, "Medya eklendi")),
@@ -65,7 +71,7 @@ pub(super) fn perform_action(
         Action::RenameDatabaseRecord { page, .. } => Some((*page, "Kayıt adı değiştirildi")),
         _ => None,
     };
-    let previous = action_info
+    let mut previous = action_info
         .map(|(page, description)| (page, description, repository.page_snapshot(page).ok()));
 
     let page = match action {
@@ -180,6 +186,16 @@ pub(super) fn perform_action(
         } => {
             refresh_database = repository.database_property_owner(property)?;
             repository.move_database_property(property, direction)?;
+            None
+        }
+        Action::ReorderDatabaseProperty {
+            database,
+            property,
+            target,
+            after,
+        } => {
+            repository.reorder_database_property(database, property, target, after)?;
+            refresh_database = Some(database);
             None
         }
         Action::DeleteDatabaseProperty(property) => {
@@ -313,9 +329,8 @@ pub(super) fn perform_action(
             None
         }
         Action::SetDatabaseGalleryColumns { page, columns } => {
-            refresh_database = Some(page);
             repository.set_database_gallery_columns(page, columns)?;
-            None
+            return Ok(Event::DatabaseGalleryColumnsSaved(page));
         }
         Action::SetDatabaseViewSettings { page, settings } => {
             refresh_database = Some(page);
@@ -448,6 +463,7 @@ pub(super) fn perform_action(
             parent,
             position,
             replace_block,
+            selected_blocks,
             copy,
         } => {
             let mut affected: HashSet<_> = pages
@@ -461,7 +477,14 @@ pub(super) fn perform_action(
             if !copy {
                 affected.extend(pages.iter().copied());
             }
-            repository.transfer_pages(&pages, parent, position, replace_block, copy)?;
+            repository.transfer_pages_with_selection(
+                &pages,
+                parent,
+                position,
+                replace_block,
+                copy,
+                &selected_blocks,
+            )?;
             let mut update = PageTransferUpdate {
                 moved_pages: if copy { Vec::new() } else { pages },
                 databases: Vec::new(),
@@ -488,6 +511,12 @@ pub(super) fn perform_action(
         } => {
             repository.reorder_page(source, target, after)?;
             None
+        }
+        Action::AppendEmptyBlock(page) => {
+            let block = repository.insert_block(page, usize::MAX, BlockKind::Text)?;
+            focus = repository.block_position(block)?;
+            focus_at_end = true;
+            Some(page)
         }
         Action::InsertBlock {
             column_anchor,
@@ -539,6 +568,33 @@ pub(super) fn perform_action(
         } => {
             repository.paste_blocks(page, position, replace_block, &blocks)?;
             Some(page)
+        }
+        Action::ReplaceBlocks {
+            page,
+            selected_blocks,
+            blocks,
+        } => {
+            focus = repository.replace_selected_blocks(page, &selected_blocks, &blocks)?;
+            focus_at_end = true;
+            Some(page)
+        }
+        Action::ReplaceBlocksWithMedia {
+            page,
+            selected_blocks,
+            sources,
+        } => {
+            replace_blocks_with_media(repository, page, &selected_blocks, &sources)?;
+            Some(page)
+        }
+        Action::MergeTextBlock { page, block } => {
+            if let Some((position, cursor)) = repository.merge_text_block(page, block)? {
+                focus = Some(position);
+                focus_cursor = Some(cursor);
+                Some(page)
+            } else {
+                previous = None;
+                None
+            }
         }
         Action::ImportMedia {
             page,
@@ -728,11 +784,10 @@ pub(super) fn perform_action(
         }
         Action::Reload => None,
         Action::RestoreSnapshot(path) => {
-            repository.restore_from(&path)?;
+            let recovery = repository.restore_assistant_snapshot(&path)?;
             page_histories.clear();
             global_history.clear();
-            notice = Some("AI changes undone.".into());
-            None
+            return Ok(Event::AssistantSnapshotRestored { recovery });
         }
         Action::Export(id) => {
             let title = repository
@@ -828,6 +883,7 @@ pub(super) fn perform_action(
             .transpose()?,
         focus,
         focus_at_end,
+        focus_cursor,
         notice,
         refresh_database,
         page_transfer,
@@ -837,6 +893,48 @@ pub(super) fn perform_action(
             .and_then(|id| page_histories.get(&id))
             .map(|h| h.summaries()),
     })
+}
+
+fn replace_blocks_with_media(
+    repository: &mut Repository,
+    page: PageId,
+    selection: &[BlockId],
+    sources: &[MediaSource],
+) -> Result<()> {
+    let directory = crate::config::data_directory()?;
+    let mut stored = Vec::new();
+    let result = (|| {
+        let mut blocks = Vec::with_capacity(sources.len());
+        for source in sources {
+            let (kind, path) = match source {
+                MediaSource::File(path) => repository.store_media_file(page, path, &directory)?,
+                MediaSource::Image(image) => (
+                    BlockKind::Image,
+                    repository.store_clipboard_image(page, image, &directory)?,
+                ),
+            };
+            blocks.push(Block::from_clipboard(
+                page,
+                kind,
+                path.to_string_lossy().into_owned(),
+                false,
+            ));
+            stored.push(path);
+        }
+        repository.replace_selected_blocks(page, selection, &blocks)?;
+        Ok(())
+    })();
+    for source in sources {
+        if let MediaSource::File(path) = source {
+            crate::platform::finish_import(path);
+        }
+    }
+    if result.is_err() {
+        for path in stored {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+    result
 }
 
 /// Keep Enter and multiline paste in the originating column, including its last block.

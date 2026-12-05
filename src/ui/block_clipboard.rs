@@ -63,14 +63,40 @@ pub fn take_paste(
     })
 }
 
-/// Turns media on the OS clipboard (copied files or raw image data) into import actions.
-#[cfg(not(target_os = "android"))]
 pub fn take_media_paste(
     ui: &Ui,
     page: PageId,
     position: usize,
     column_anchor: Option<BlockId>,
 ) -> Vec<Action> {
+    take_media_sources(ui)
+        .into_iter()
+        .enumerate()
+        .map(|(offset, source)| Action::ImportMedia {
+            page,
+            position: position + offset,
+            column_anchor,
+            source,
+        })
+        .collect()
+}
+
+pub fn take_text_paste(ui: &Ui, multiline_only: bool) -> Option<String> {
+    ui.input_mut(|input| {
+        let index = input.events.iter().position(|event| {
+            matches!(event, egui::Event::Paste(text)
+                if !text.is_empty() && (!multiline_only || text.contains(['\n', '\r'])))
+        })?;
+        let egui::Event::Paste(text) = input.events.remove(index) else {
+            unreachable!("only paste events are selected");
+        };
+        Some(text)
+    })
+}
+
+/// Read copied files or image data from the OS clipboard.
+#[cfg(not(target_os = "android"))]
+pub fn take_media_sources(ui: &Ui) -> Vec<MediaSource> {
     let (text, pressed, release) = ui.input(|input| {
         (
             input.events.iter().find_map(|event| match event {
@@ -127,36 +153,16 @@ pub fn take_media_paste(
         });
     });
     sources
-        .into_iter()
-        .enumerate()
-        .map(|(offset, source)| Action::ImportMedia {
-            page,
-            position: position + offset,
-            column_anchor,
-            source,
-        })
-        .collect()
 }
 
 #[cfg(target_os = "android")]
-pub fn take_media_paste(
-    ui: &Ui,
-    page: PageId,
-    position: usize,
-    column_anchor: Option<BlockId>,
-) -> Vec<Action> {
+pub fn take_media_sources(ui: &Ui) -> Vec<MediaSource> {
     if !ui.is_enabled() {
         return Vec::new();
     }
     crate::platform::android::take_clipboard_media(ui.ctx())
         .into_iter()
-        .enumerate()
-        .map(|(offset, path)| Action::ImportMedia {
-            page,
-            position: position + offset,
-            column_anchor,
-            source: MediaSource::File(path),
-        })
+        .map(MediaSource::File)
         .collect()
 }
 

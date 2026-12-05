@@ -1,6 +1,6 @@
 use rusqlite::{OptionalExtension, Row, params};
 
-use crate::config::SettingKey;
+use crate::config::{SettingKey, UNTITLED};
 use crate::domain::model::{BlockId, BlockKind, Page, PageId};
 use crate::error::{Error, Result};
 
@@ -50,11 +50,7 @@ impl Repository {
     }
 
     pub fn create_page(&mut self, parent: Option<PageId>, title: &str) -> Result<PageId> {
-        let title = if title.trim().is_empty() {
-            "Untitled"
-        } else {
-            title
-        };
+        let title = if title.trim().is_empty() { "" } else { title };
         let transaction = self.connection.transaction()?;
         if let Some(parent) = parent {
             let active: bool = transaction.query_row(
@@ -75,6 +71,8 @@ impl Repository {
         let id = transaction.last_insert_rowid();
         transaction.execute("INSERT INTO blocks(page_id,position) VALUES(?1,0)", [id])?;
         if let Some(parent_id) = parent {
+            let link_title = if title.is_empty() { UNTITLED } else { title };
+            let marker = format!("↗ {link_title}");
             let block_count: usize = transaction.query_row(
                 "SELECT block_count FROM pages WHERE id=?1",
                 [parent_id],
@@ -89,12 +87,12 @@ impl Repository {
             if let Some(eid) = empty_id {
                 transaction.execute(
                     "UPDATE blocks SET kind='text',content=?1 WHERE id=?2",
-                    params![format!("↗ {title}"), eid],
+                    params![marker, eid],
                 )?;
             } else {
                 transaction.execute(
                     "INSERT INTO blocks(page_id,position,kind,content) VALUES(?1,?2,'text',?3)",
-                    params![parent_id, sql_index(block_count)?, format!("↗ {title}")],
+                    params![parent_id, sql_index(block_count)?, marker],
                 )?;
             }
             transaction.execute(
@@ -119,7 +117,7 @@ impl Repository {
             ));
         }
         transaction.execute(
-            "INSERT INTO pages(parent_id,title,icon,sort_order,created_at,updated_at) SELECT ?1,'Untitled','',COALESCE(MAX(sort_order)+1,0),unixepoch(),unixepoch() FROM pages WHERE parent_id IS ?1",
+            "INSERT INTO pages(parent_id,title,icon,sort_order,created_at,updated_at) SELECT ?1,'','',COALESCE(MAX(sort_order)+1,0),unixepoch(),unixepoch() FROM pages WHERE parent_id IS ?1",
             [parent],
         )?;
         let subpage_id = transaction.last_insert_rowid();
@@ -167,7 +165,7 @@ impl Repository {
             ));
         }
         transaction.execute(
-            "INSERT INTO pages(parent_id,title,icon,sort_order,created_at,updated_at) SELECT ?1,'Untitled','',COALESCE(MAX(sort_order)+1,0),unixepoch(),unixepoch() FROM pages WHERE parent_id IS ?1",
+            "INSERT INTO pages(parent_id,title,icon,sort_order,created_at,updated_at) SELECT ?1,'','',COALESCE(MAX(sort_order)+1,0),unixepoch(),unixepoch() FROM pages WHERE parent_id IS ?1",
             [parent],
         )?;
         let subpage_id = transaction.last_insert_rowid();
@@ -619,13 +617,15 @@ mod tests {
     }
 
     #[test]
-    fn created_subpage_block_has_no_icon() {
+    fn created_subpage_block_has_an_empty_title_and_no_icon() {
         let temp_dir = tempfile::tempdir().unwrap();
         let db_path = temp_dir.path().join("test.sqlite");
         let mut repository = Repository::open(&db_path).unwrap();
         let parent_id = repository.create_page(None, "Parent Page").unwrap();
         let subpage_id = repository.create_subpage_block(parent_id, 0).unwrap();
         let subpage = repository.page(subpage_id).unwrap();
+        assert_eq!(subpage.title, "");
+        assert_eq!(subpage.display_title(), UNTITLED);
         assert_eq!(subpage.icon, "");
     }
 }

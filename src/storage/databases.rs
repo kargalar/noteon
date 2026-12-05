@@ -12,6 +12,11 @@ use crate::error::{Error, Result};
 use super::pages::{PAGE_COLUMNS, read_page};
 use super::{Repository, read_usize, sql_index};
 
+enum PropertyMove {
+    Adjacent(i32),
+    Relative { target: i64, after: bool },
+}
+
 impl Repository {
     pub fn create_database_block(&mut self, page: PageId, position: usize) -> Result<PageId> {
         self.create_database_block_inner(page, position, None)
@@ -415,6 +420,7 @@ impl Repository {
         });
         Ok(DatabaseData {
             page_id,
+            comments: self.page_comments(page_id)?,
             title,
             icon,
             view: DatabaseView::from_db(&view),
@@ -632,6 +638,25 @@ impl Repository {
         let Some(owner) = self.database_property_owner(id)? else {
             return Err(Error::Invalid("Database property not found.".into()));
         };
+        self.change_database_property_order(owner, id, PropertyMove::Adjacent(direction))
+    }
+
+    pub fn reorder_database_property(
+        &mut self,
+        database: PageId,
+        id: i64,
+        target: i64,
+        after: bool,
+    ) -> Result<()> {
+        self.change_database_property_order(database, id, PropertyMove::Relative { target, after })
+    }
+
+    fn change_database_property_order(
+        &mut self,
+        owner: PageId,
+        id: i64,
+        movement: PropertyMove,
+    ) -> Result<()> {
         let transaction = self.connection.transaction()?;
         let mut ids: Vec<i64> = {
             let mut stmt = transaction.prepare(
@@ -643,19 +668,26 @@ impl Repository {
         let Some(index) = ids.iter().position(|candidate| *candidate == id) else {
             return Err(Error::Invalid("Database property not found.".into()));
         };
-        let target = if direction < 0 {
-            index.checked_sub(1)
-        } else if direction > 0 && index + 1 < ids.len() {
-            Some(index + 1)
-        } else {
-            None
+        let destination = match movement {
+            PropertyMove::Adjacent(direction) => index
+                .checked_add_signed(direction.signum() as isize)
+                .filter(|&destination| destination < ids.len()),
+            PropertyMove::Relative { target, after } if target != id => {
+                let target = ids
+                    .iter()
+                    .position(|&candidate| candidate == target)
+                    .ok_or_else(|| Error::Invalid("Target database property not found.".into()))?;
+                Some(target + usize::from(after) - usize::from(index < target))
+            }
+            PropertyMove::Relative { .. } => None,
         };
-        if let Some(target) = target {
-            ids.swap(index, target);
+        if let Some(destination) = destination.filter(|&destination| destination != index) {
+            let moved = ids.remove(index);
+            ids.insert(destination, moved);
             for (pos, prop_id) in ids.into_iter().enumerate() {
                 transaction.execute(
                     "UPDATE database_properties SET position=?1 WHERE id=?2",
-                    params![pos as i64, prop_id],
+                    params![sql_index(pos)?, prop_id],
                 )?;
             }
         }

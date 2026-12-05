@@ -80,6 +80,23 @@ pub fn configure(context: &egui::Context) {
             .families
             .insert(FontFamily::Name(family_name.into()), font_names);
     }
+    for (name, bytes) in [
+        (
+            "noteon-other-icons",
+            include_bytes!("../../assets/other-icons.otf").as_slice(),
+        ),
+        (
+            "noteon-monochrome-icons",
+            include_bytes!("../../assets/monochrome-icons.ttf").as_slice(),
+        ),
+    ] {
+        fonts
+            .font_data
+            .insert(name.into(), Arc::new(FontData::from_static(bytes)));
+        for family in fonts.families.values_mut() {
+            family.push(name.into());
+        }
+    }
     context.set_fonts(fonts);
     apply(
         context,

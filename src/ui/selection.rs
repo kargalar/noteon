@@ -1,5 +1,26 @@
 use eframe::egui::{Id, Key, LayerId, Modifiers, Rect, Ui};
 
+const SCROLLBAR_PRESS: &str = "marquee-scrollbar-press";
+
+pub(super) fn suppress_marquee_for_scrollbar(ui: &Ui, scroll_id: Id, axis: usize) {
+    let ctx = ui.ctx();
+    // egui assigns the scrollbar's pointer ownership before the scroll area's contents run.
+    if ui.input(|input| input.pointer.primary_down())
+        && ctx
+            .read_response(scroll_id.with(axis))
+            .is_some_and(|response| response.is_pointer_button_down_on())
+    {
+        let pass = ctx.cumulative_pass_nr();
+        ctx.data_mut(|data| data.insert_temp(Id::new(SCROLLBAR_PRESS), pass));
+    }
+}
+
+pub(super) fn marquee_blocked_by_scrollbar(ui: &Ui) -> bool {
+    let ctx = ui.ctx();
+    let pass = ctx.cumulative_pass_nr();
+    ctx.data(|data| data.get_temp::<u64>(Id::new(SCROLLBAR_PRESS)) == Some(pass))
+}
+
 #[derive(Clone)]
 struct SelectionScope {
     id: Id,
@@ -13,6 +34,14 @@ pub(super) fn is_active(ui: &Ui, id: Id) -> bool {
     ui.ctx()
         .data(|data| data.get_temp::<Id>(Id::new("select-all-scopes").with("active")))
         == Some(id)
+}
+
+pub(super) fn consume_select_all(ui: &Ui) -> bool {
+    ui.input_mut(|input| {
+        let command = input.consume_key(Modifiers::COMMAND, Key::A);
+        let control = input.consume_key(Modifiers::CTRL, Key::A);
+        command || control
+    })
 }
 
 /// Route selection to its active scope, preserving text selection inside databases.
@@ -81,9 +110,7 @@ pub(super) fn select_all(ui: &Ui, id: Id, nested: bool) -> bool {
     if target != Some(id) || editing_database_text {
         return false;
     }
-    let selected = ui.input_mut(|input| {
-        input.consume_key(Modifiers::COMMAND, Key::A) || input.consume_key(Modifiers::CTRL, Key::A)
-    });
+    let selected = consume_select_all(ui);
     if selected && let Some(focused) = focused {
         ui.memory_mut(|memory| memory.surrender_focus(focused));
     }

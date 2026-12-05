@@ -6,7 +6,9 @@ use eframe::egui::{
     text::{CCursor, CCursorRange},
 };
 
-use crate::domain::model::{DatabaseData, DatabaseProperty, DatabaseRow, DatabaseView};
+use crate::domain::model::{
+    DatabaseData, DatabaseProperty, DatabaseRow, DatabaseView, DatabaseViewSettings, PageId,
+};
 use crate::worker::Action;
 
 use crate::ui::{Intent, ThemeSection, palette::Palette};
@@ -19,20 +21,22 @@ use super::property_menu::add_property_menu;
 use super::property_value::{PropertyEditorStyle, property_editor};
 use super::shared::{EMPTY_RECORD_NAME, format_date, table_border_color};
 use super::table_columns::{
-    ColumnResize, DEFAULT_TABLE_MAX_ROWS_HEIGHT, TABLE_ADD_PROP_WIDTH, TABLE_CREATED_WIDTH,
-    TABLE_HEADER_HEIGHT, TABLE_NAME_MIN_WIDTH, TABLE_NAME_TITLE_GAP, TABLE_NAME_WIDTH,
-    TABLE_OPEN_PAGE_BUTTON_MARGIN, TABLE_OPEN_PAGE_BUTTON_SIZE, TABLE_PROPERTY_WIDTH,
+    ColumnHold, ColumnResize, DEFAULT_TABLE_MAX_ROWS_HEIGHT, MobilePropertyGesture,
+    PropertyHeaderInteraction, TABLE_ADD_PROP_WIDTH, TABLE_CREATED_MIN_WIDTH, TABLE_CREATED_WIDTH,
+    TABLE_HEADER_HEIGHT, TABLE_NAME_MIN_WIDTH, TABLE_NAME_WIDTH, TABLE_OPEN_PAGE_BUTTON_MARGIN,
+    TABLE_OPEN_PAGE_BUTTON_SIZE, TABLE_PROPERTY_MIN_WIDTH, TABLE_PROPERTY_WIDTH,
     TABLE_RECORD_ICON_WIDTH, TABLE_ROW_HEIGHT, auto_fit_created_column, auto_fit_name_column,
-    auto_fit_property_column, handle_column_resize, live_column_width, show_property_header,
+    auto_fit_property_column, handle_column_resize, live_column_width, mobile_column_hold,
+    show_column_sort, show_column_width, show_property_header, update_mobile_property_press,
 };
 use super::table_filter::table_row_matches;
 use super::table_footer::{TABLE_FOOTER_HEIGHT, table_footer_cell, table_number_footer_cell};
 use super::{Drafts, toggle_sort};
 
-const MOBILE_LONG_PRESS_SECS: f64 = 0.35;
-const MOBILE_MOVE_SLOP_PX: f32 = 10.0;
+pub(super) const MOBILE_LONG_PRESS_SECS: f64 = 0.35;
+pub(super) const MOBILE_MOVE_SLOP_PX: f32 = 10.0;
 const MOBILE_REORDER_START_PX: f32 = 8.0;
-const MOBILE_ROW_DRAG_GLOBAL_ID: &str = "noteon-mobile-table-row-drag-active";
+const MOBILE_TABLE_DRAG_GLOBAL_ID: &str = "noteon-mobile-table-drag-active";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum MobileRowGesturePhase {
@@ -56,46 +60,64 @@ struct MobileRowMenu {
     opened_pass: u64,
 }
 
-pub(crate) fn is_mobile_row_drag_active_for(
-    ctx: &egui::Context,
-    database_id: crate::domain::model::PageId,
-) -> bool {
-    ctx.data(|d| {
-        d.get_temp::<MobileRowGesture>(egui::Id::new(("mobile-table-row-gesture", database_id)))
-            .is_some_and(|g| {
-                matches!(
-                    g.phase,
-                    MobileRowGesturePhase::LongPressed | MobileRowGesturePhase::Reordering
-                )
-            })
-    })
+fn route_mobile_horizontal_pan(
+    ui: &Ui,
+    press_id: egui::Id,
+    scroll_drag_id: egui::Id,
+    pan_blocked: bool,
+) {
+    let Some(origin) = ui.ctx().data(|d| d.get_temp::<egui::Pos2>(press_id)) else {
+        return;
+    };
+    let position = ui.input(|input| {
+        let pointer = &input.pointer;
+        pointer
+            .latest_pos()
+            .filter(|_| pointer.primary_down() && !pointer.primary_pressed())
+    });
+    let Some(position) = position.filter(|_| !pan_blocked) else {
+        ui.ctx().data_mut(|d| d.remove::<egui::Pos2>(press_id));
+        return;
+    };
+    let distance = position - origin;
+    if distance.length() <= MOBILE_MOVE_SLOP_PX {
+        return;
+    }
+    ui.ctx().data_mut(|d| d.remove::<egui::Pos2>(press_id));
+    if distance.x.abs() > distance.y.abs() {
+        // Give horizontal swipes to the table scroller even when a row widget
+        // or the vertical scroller was the initial drag target.
+        ui.ctx().set_dragged_id(scroll_drag_id);
+    }
 }
 
-pub(crate) fn is_mobile_row_drag_active(ctx: &egui::Context) -> bool {
+pub(crate) fn is_mobile_table_drag_active_for(ctx: &egui::Context, database: PageId) -> bool {
+    mobile_table_drag_owner(ctx) == Some(database)
+}
+
+pub(crate) fn is_mobile_table_drag_active(ctx: &egui::Context) -> bool {
+    mobile_table_drag_owner(ctx).is_some()
+}
+
+fn mobile_table_drag_owner(ctx: &egui::Context) -> Option<PageId> {
     let pass = ctx.cumulative_pass_nr();
     ctx.data(|d| {
-        d.get_temp::<(u64, crate::domain::model::PageId, bool)>(egui::Id::new(
-            MOBILE_ROW_DRAG_GLOBAL_ID,
-        ))
-        .is_some_and(|(recorded_pass, _, active)| active && recorded_pass + 1 >= pass)
+        d.get_temp::<(u64, PageId)>(egui::Id::new(MOBILE_TABLE_DRAG_GLOBAL_ID))
+            .filter(|(recorded_pass, _)| recorded_pass + 1 >= pass)
+            .map(|(_, database)| database)
     })
 }
 
-fn update_global_mobile_row_drag(
-    ctx: &egui::Context,
-    database_id: crate::domain::model::PageId,
-    pass: u64,
-    active: bool,
-) {
-    let id = egui::Id::new(MOBILE_ROW_DRAG_GLOBAL_ID);
+fn update_global_mobile_table_drag(ctx: &egui::Context, database: PageId, pass: u64, active: bool) {
+    let id = egui::Id::new(MOBILE_TABLE_DRAG_GLOBAL_ID);
     ctx.data_mut(|d| {
         if active {
-            d.insert_temp(id, (pass, database_id, true));
+            d.insert_temp(id, (pass, database));
         } else if d
-            .get_temp::<(u64, crate::domain::model::PageId, bool)>(id)
-            .is_some_and(|(_, owner, _)| owner == database_id)
+            .get_temp::<(u64, PageId)>(id)
+            .is_some_and(|(_, owner)| owner == database)
         {
-            d.remove::<(u64, crate::domain::model::PageId, bool)>(id);
+            d.remove::<(u64, PageId)>(id);
         }
     });
 }
@@ -250,6 +272,14 @@ pub(super) fn show_table(
         .unwrap_or(TABLE_CREATED_WIDTH);
 
     let mobile = crate::ui::mobile::is_mobile(ui.ctx());
+    let column_press_id = ui.make_persistent_id(("mobile-table-property-press", data.page_id));
+    let column_gesture = mobile
+        .then(|| update_mobile_property_press(ui.ctx(), column_press_id, &visible_properties, busy))
+        .flatten();
+    let column_drag_active = matches!(
+        column_gesture,
+        Some(MobilePropertyGesture::Held(_) | MobilePropertyGesture::Drag { .. })
+    );
     let row_h = if mobile { 48.0 } else { TABLE_ROW_HEIGHT };
     let header_h = if mobile { 42.0 } else { TABLE_HEADER_HEIGHT };
     let footer_h = if mobile { 36.0 } else { TABLE_FOOTER_HEIGHT };
@@ -356,12 +386,27 @@ pub(super) fn show_table(
                 MobileRowGesturePhase::LongPressed | MobileRowGesturePhase::Reordering
             )
         });
-    update_global_mobile_row_drag(ui.ctx(), data.page_id, pass_nr, reorder_drag_active);
+    let table_drag_active = reorder_drag_active || column_drag_active;
+    update_global_mobile_table_drag(ui.ctx(), data.page_id, pass_nr, table_drag_active);
 
+    let scroll_salt = ("table-horizontal-scroll", data.page_id);
+    let horizontal_scroll_id = ui.make_persistent_id(egui::Id::new(scroll_salt));
+    let horizontal_drag_id = horizontal_scroll_id.with("area");
+    let pan_press_id = horizontal_drag_id.with("mobile-press");
+    if mobile {
+        let pan_blocked = table_drag_active || ui.memory(|memory| memory.any_popup_open());
+        route_mobile_horizontal_pan(ui, pan_press_id, horizontal_drag_id, pan_blocked);
+    } else {
+        crate::ui::selection::suppress_marquee_for_scrollbar(ui, horizontal_scroll_id, 0);
+    }
+    let horizontal_dragging = mobile && ui.ctx().is_being_dragged(horizontal_drag_id);
+    let mut resize_pressed = false;
+    let mut scrollbar_pressed = false;
     ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
 
-    let settings = egui::ScrollArea::horizontal()
-        .drag_to_scroll(mobile && !reorder_drag_active)
+    let scroll = egui::ScrollArea::horizontal()
+        .id_salt(scroll_salt)
+        .drag_to_scroll(mobile && !table_drag_active)
         .auto_shrink([false, false])
         .show(ui, |ui| {
             let name_w = live_column_width(ui, ("name", data.page_id), base_name_w);
@@ -396,6 +441,7 @@ pub(super) fn show_table(
             let data_right = table_left + data_columns_width;
             let table_right = table_left + table_width.max(ui.available_width());
 
+            let mut settings = data.view_settings.clone();
             let header = show_table_header(
                 ui,
                 data,
@@ -403,13 +449,18 @@ pub(super) fn show_table(
                     name: name_w,
                     created: show_created_at.then_some(created_w),
                     properties: &property_columns,
+                    mobile_press: mobile.then_some(column_press_id),
+                    mobile_gesture: column_gesture,
                 },
                 header_h,
                 busy,
                 palette,
                 intents,
                 drafts,
+                &mut settings,
             );
+            let (header_changed, column_scroll_delta) = header.inner;
+            let header = header.response.rect;
             paint_table_row_extension(
                 ui,
                 data_right..table_right,
@@ -507,8 +558,17 @@ pub(super) fn show_table(
                 rows_start_cursor,
                 egui::vec2(table_width, natural_rows_h.min(active_rows_h)),
             );
-
-            if !mobile
+            let rows_scroll_salt = ("table-rows-vscroll", data.page_id);
+            if !mobile {
+                let rows_scroll_id = ui.make_persistent_id(egui::Id::new(rows_scroll_salt));
+                crate::ui::selection::suppress_marquee_for_scrollbar(ui, rows_scroll_id, 1);
+            }
+            let scrollbar_held = !mobile && crate::ui::selection::marquee_blocked_by_scrollbar(ui);
+            if scrollbar_held {
+                marquee_anchor = None;
+                marquee_active = false;
+                marquee_base.clear();
+            } else if !mobile
                 && primary_pressed
                 && let Some(pos) = pointer_pos
                 && ui.rect_contains_pointer(rows_area)
@@ -590,8 +650,8 @@ pub(super) fn show_table(
                 .and_then(|target_id| rows.iter().position(|r| r.page.id == target_id));
 
             let mut vscroll = egui::ScrollArea::vertical()
-                .id_salt(("table-rows-vscroll", data.page_id))
-                .drag_to_scroll(mobile && !reorder_drag_active)
+                .id_salt(rows_scroll_salt)
+                .drag_to_scroll(mobile && !reorder_drag_active && !horizontal_dragging)
                 .max_height(active_rows_h)
                 .min_scrolled_height(active_rows_h)
                 .auto_shrink([false, !fixed_height]);
@@ -1008,10 +1068,7 @@ pub(super) fn show_table(
                                     ),
                                     TABLE_OPEN_PAGE_BUTTON_SIZE,
                                 );
-                                let width_avail = (open_btn_rect.left()
-                                    - TABLE_NAME_TITLE_GAP
-                                    - ui.cursor().min.x)
-                                    .max(24.0);
+                                let width_avail = ui.available_width().max(24.0);
 
                                 let title_edit_id =
                                     egui::Id::new(("table-row-title-edit", row.page.id));
@@ -1177,27 +1234,32 @@ pub(super) fn show_table(
                                     }
                                 });
 
-                                if cell_hovered {
-                                    let open_resp = ui
-                                        .push_id(("table-row-open-page", row.page.id), |ui| {
-                                            ui.put(
-                                                open_btn_rect,
-                                                egui::Button::new("↗").frame(true),
-                                            )
-                                        })
-                                        .inner
+                                let open_button = if cell_hovered {
+                                    let mut overlay = ui.new_child(
+                                        egui::UiBuilder::new()
+                                            .id_salt(("table-row-open-page", row.page.id))
+                                            .max_rect(open_btn_rect)
+                                            .layout(egui::Layout::centered_and_justified(
+                                                egui::Direction::TopDown,
+                                            )),
+                                    );
+                                    let open_resp = overlay
+                                        .add(egui::Button::new("↗").sense(egui::Sense::click_and_drag()))
                                         .on_hover_cursor(egui::CursorIcon::PointingHand)
                                         .on_hover_text("Open page");
                                     if open_resp.clicked() {
                                         intents.push(Intent::Open(row.page.id, None));
                                     }
-                                }
+                                    Some(open_resp.rect)
+                                } else {
+                                    None
+                                };
 
                                 let is_interactive = pointer_pos.is_some_and(|pos| {
                                     sel_box_hit.is_some_and(|r| r.contains(pos))
                                         || icon_hit_rect.contains(pos)
                                         || response.rect.contains(pos)
-                                        || (cell_hovered && open_btn_rect.contains(pos))
+                                        || open_button.is_some_and(|rect| rect.contains(pos))
                                 });
 
                                 let in_empty_space = pointer_pos
@@ -1426,6 +1488,7 @@ pub(super) fn show_table(
                         } else {
                             &dragged_row.page.icon
                         };
+                        let icon = crate::ui::page_icon_text(icon);
                         let label = if dragged_row.page.title.is_empty() {
                             EMPTY_RECORD_NAME
                         } else {
@@ -1462,6 +1525,13 @@ pub(super) fn show_table(
                     }
                     ui.ctx().request_repaint();
                 }
+            }
+
+            if primary_pressed_top {
+                scrollbar_pressed = ui
+                    .ctx()
+                    .read_response(rows_scroll.id.with(1_usize))
+                    .is_some_and(|response| response.is_pointer_button_down_on());
             }
 
             let empty_top = (rows_scroll.inner_rect.top() + rows.len() as f32 * row_h
@@ -1615,8 +1685,6 @@ pub(super) fn show_table(
                 d.insert_temp(anchor_id, anchor_row);
             });
 
-            let mut settings = data.view_settings.clone();
-
             // 4. Table Calculation / Footer
             let mut calc_settings_changed = false;
             let footer = ui.horizontal(|ui| {
@@ -1656,8 +1724,12 @@ pub(super) fn show_table(
                 palette,
             );
 
-            let table_bottom = ui.cursor().min.y;
-            let total_h = (table_bottom - table_top).max(header_h);
+            let resize_bottom = if mobile {
+                header.bottom()
+            } else {
+                ui.cursor().min.y.max(table_top + header_h)
+            };
+            let resize_range = table_top..resize_bottom;
             let height_changed = !full_page
                 && !mobile
                 && show_vertical_resize_handle(
@@ -1669,69 +1741,93 @@ pub(super) fn show_table(
                     row_h,
                     palette,
                 );
-            let mut settings_changed = calc_settings_changed || height_changed;
+            let mut settings_changed = header_changed || calc_settings_changed || height_changed;
 
-            if !mobile {
-                let mut boundary_x = table_left + name_w;
+            let mut boundary_x = table_left + name_w;
+            let (width, pressed) = handle_column_resize(
+                ui,
+                ("name", data.page_id),
+                ColumnResize {
+                    x: boundary_x,
+                    vertical_range: resize_range.clone(),
+                    width: name_w,
+                    minimum_width: TABLE_NAME_MIN_WIDTH,
+                },
+                palette,
+                |ui| auto_fit_name_column(ui, &rows),
+            );
+            resize_pressed |= pressed;
+            if let Some(new_w) = width {
+                settings.table_name_width = Some(new_w);
+                settings_changed = true;
+            }
 
-                if let Some(new_w) = handle_column_resize(
+            if show_created_at {
+                boundary_x += created_w;
+                let (width, pressed) = handle_column_resize(
                     ui,
-                    ("name", data.page_id),
+                    ("created", data.page_id),
                     ColumnResize {
                         x: boundary_x,
-                        vertical_range: table_top..(table_top + total_h),
-                        width: name_w,
-                        minimum_width: TABLE_NAME_MIN_WIDTH,
+                        vertical_range: resize_range.clone(),
+                        width: created_w,
+                        minimum_width: TABLE_CREATED_MIN_WIDTH,
                     },
                     palette,
-                    |ui| auto_fit_name_column(ui, &rows),
-                ) {
-                    settings.table_name_width = Some(new_w);
+                    |ui| auto_fit_created_column(ui, &rows),
+                );
+                resize_pressed |= pressed;
+                if let Some(new_w) = width {
+                    settings.table_created_width = Some(new_w);
                     settings_changed = true;
-                }
-
-                if show_created_at {
-                    boundary_x += created_w;
-                    if let Some(new_w) = handle_column_resize(
-                        ui,
-                        ("created", data.page_id),
-                        ColumnResize {
-                            x: boundary_x,
-                            vertical_range: table_top..(table_top + total_h),
-                            width: created_w,
-                            minimum_width: 80.0,
-                        },
-                        palette,
-                        |ui| auto_fit_created_column(ui, &rows),
-                    ) {
-                        settings.table_created_width = Some(new_w);
-                        settings_changed = true;
-                    }
-                }
-
-                for &(prop, col_w) in &property_columns {
-                    boundary_x += col_w;
-                    if let Some(new_w) = handle_column_resize(
-                        ui,
-                        ("prop", data.page_id, prop.id),
-                        ColumnResize {
-                            x: boundary_x,
-                            vertical_range: table_top..(table_top + total_h),
-                            width: col_w,
-                            minimum_width: 64.0,
-                        },
-                        palette,
-                        |ui| auto_fit_property_column(ui, prop, &rows),
-                    ) {
-                        settings.table_column_widths.insert(prop.id, new_w);
-                        settings_changed = true;
-                    }
                 }
             }
 
+            for &(prop, col_w) in &property_columns {
+                boundary_x += col_w;
+                let (width, pressed) = handle_column_resize(
+                    ui,
+                    ("prop", data.page_id, prop.id),
+                    ColumnResize {
+                        x: boundary_x,
+                        vertical_range: resize_range.clone(),
+                        width: col_w,
+                        minimum_width: TABLE_PROPERTY_MIN_WIDTH,
+                    },
+                    palette,
+                    |ui| auto_fit_property_column(ui, prop, &rows),
+                );
+                resize_pressed |= pressed;
+                if let Some(new_w) = width {
+                    settings.table_column_widths.insert(prop.id, new_w);
+                    settings_changed = true;
+                }
+            }
+
+            if column_scroll_delta != 0.0 {
+                ui.scroll_with_delta_animation(
+                    egui::vec2(column_scroll_delta, 0.0),
+                    egui::style::ScrollAnimation::none(),
+                );
+                ui.ctx().request_repaint();
+            }
             settings_changed.then_some(settings)
-        })
-        .inner;
+        });
+    if primary_pressed_top
+        && !resize_pressed
+        && !scrollbar_pressed
+        && !menu_was_open_at_start
+        && scroll.content_size.x > scroll.inner_rect.width()
+        && ui.rect_contains_pointer(scroll.inner_rect)
+        && !ui
+            .ctx()
+            .read_response(scroll.id.with(0_usize))
+            .is_some_and(|response| response.is_pointer_button_down_on())
+        && !crate::ui::menus::pointer_in_menu(ui.ctx())
+        && let Some(origin) = pointer_pos_top
+    {
+        ui.ctx().data_mut(|d| d.insert_temp(pan_press_id, origin));
+    }
 
     if mobile {
         if let Some(menu) = row_menu {
@@ -1807,7 +1903,12 @@ pub(super) fn show_table(
                 MobileRowGesturePhase::LongPressed | MobileRowGesturePhase::Reordering
             )
         });
-        update_global_mobile_row_drag(ui.ctx(), data.page_id, pass_nr, next_active);
+        update_global_mobile_table_drag(
+            ui.ctx(),
+            data.page_id,
+            pass_nr,
+            next_active || column_drag_active,
+        );
         ui.ctx().data_mut(|d| {
             if let Some(g) = gesture {
                 d.insert_temp(gesture_id, g);
@@ -1871,7 +1972,7 @@ pub(super) fn show_table(
         }
     }
 
-    if let Some(settings) = settings {
+    if let Some(settings) = scroll.inner {
         data.view_settings = settings.clone();
         intents.push(Intent::Action(Action::SetDatabaseViewSettings {
             page: data.page_id,
@@ -1885,6 +1986,8 @@ struct HeaderColumns<'a> {
     name: f32,
     created: Option<f32>,
     properties: &'a [(&'a DatabaseProperty, f32)],
+    mobile_press: Option<egui::Id>,
+    mobile_gesture: Option<MobilePropertyGesture>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1897,46 +2000,182 @@ fn show_table_header(
     palette: Palette,
     intents: &mut Vec<Intent>,
     drafts: &mut Drafts<'_>,
-) -> egui::Rect {
+    settings: &mut DatabaseViewSettings,
+) -> egui::InnerResponse<(bool, f32)> {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
-        table_cell(ui, columns.name, header_h, palette, true, false, |ui, _| {
-            show_sort_header(ui, data, "title", "Aa  Name", header_h, palette, intents);
-        });
-        if let Some(width) = columns.created {
-            table_cell(ui, width, header_h, palette, false, false, |ui, _| {
+        let mut changed = false;
+        let (_, width) = table_cell_with_content_id(
+            ui,
+            columns.name,
+            header_h,
+            palette,
+            true,
+            false,
+            Some(egui::Id::new("name-header")),
+            |ui, _| {
                 show_sort_header(
                     ui,
                     data,
-                    "created_at",
-                    "🕒  Created",
+                    "title",
+                    "Aa  Name",
                     header_h,
-                    palette,
-                    intents,
-                );
-            });
-        }
-        for &(property, width) in columns.properties {
-            table_cell(ui, width, header_h, palette, false, false, |ui, hovered| {
-                show_property_header(
-                    ui,
-                    data,
-                    property,
                     PropertyEditorStyle {
-                        width,
+                        width: columns.name,
                         busy,
                         palette,
                     },
-                    hovered,
                     intents,
-                    drafts,
-                );
-            });
+                )
+            },
+        );
+        if let Some(width) = width {
+            settings.table_name_width = Some(width);
+            changed = true;
+        }
+        if let Some(width) = columns.created {
+            let (_, width) = table_cell_with_content_id(
+                ui,
+                width,
+                header_h,
+                palette,
+                false,
+                false,
+                Some(egui::Id::new("created-header")),
+                |ui, _| {
+                    show_sort_header(
+                        ui,
+                        data,
+                        "created_at",
+                        "🕒  Created",
+                        header_h,
+                        PropertyEditorStyle {
+                            width,
+                            busy,
+                            palette,
+                        },
+                        intents,
+                    )
+                },
+            );
+            if let Some(width) = width {
+                settings.table_created_width = Some(width);
+                changed = true;
+            }
+        }
+        let mut property_rects = Vec::new();
+        for &(property, width) in columns.properties {
+            let hold = columns
+                .mobile_gesture
+                .map_or(ColumnHold::Idle, |gesture| gesture.hold_for(property.id));
+            let (rect, width) = table_cell_with_content_id(
+                ui,
+                width,
+                header_h,
+                palette,
+                false,
+                hold == ColumnHold::Consumed,
+                Some(egui::Id::new(("property-header", property.id))),
+                |ui, hovered| {
+                    show_property_header(
+                        ui,
+                        data,
+                        property,
+                        PropertyEditorStyle {
+                            width,
+                            busy,
+                            palette,
+                        },
+                        match columns.mobile_press {
+                            Some(press_id) => PropertyHeaderInteraction::Mobile { press_id, hold },
+                            None => PropertyHeaderInteraction::Desktop { hovered },
+                        },
+                        intents,
+                        drafts,
+                    )
+                },
+            );
+            if let Some(width) = width {
+                settings.table_column_widths.insert(property.id, width);
+                changed = true;
+            }
+            if matches!(
+                columns.mobile_gesture,
+                Some(MobilePropertyGesture::Drag { .. })
+            ) {
+                property_rects.push((property.id, rect));
+            }
         }
         show_add_property_header(ui, data, header_h, palette, intents);
+        let scroll_delta = columns.mobile_gesture.map_or(0.0, |gesture| {
+            show_column_drop(ui, data.page_id, &property_rects, gesture, palette, intents)
+        });
+        (changed, scroll_delta)
     })
-    .response
-    .rect
+}
+
+fn show_column_drop(
+    ui: &Ui,
+    database: PageId,
+    columns: &[(i64, egui::Rect)],
+    gesture: MobilePropertyGesture,
+    palette: Palette,
+    intents: &mut Vec<Intent>,
+) -> f32 {
+    let MobilePropertyGesture::Drag {
+        property,
+        position,
+        released,
+    } = gesture
+    else {
+        return 0.0;
+    };
+    let (Some(&(_, first)), Some(&(_, last))) = (columns.first(), columns.last()) else {
+        return 0.0;
+    };
+    let clip = ui.clip_rect().intersect(ui.ctx().screen_rect());
+    let drop_area =
+        egui::Rect::from_x_y_ranges(clip.x_range(), first.y_range()).expand2(egui::vec2(0.0, 30.0));
+    if !drop_area.contains(position) {
+        return 0.0;
+    }
+
+    const EDGE: f32 = 28.0;
+    let scroll_delta = if released {
+        0.0
+    } else if first.left() < clip.left() && position.x < clip.left() + EDGE {
+        (clip.left() + EDGE - position.x) * 0.45
+    } else if last.right() > clip.right() && position.x > clip.right() - EDGE {
+        (clip.right() - EDGE - position.x) * 0.45
+    } else {
+        0.0
+    };
+
+    let slot = columns.partition_point(|&(_, rect)| rect.center().x < position.x);
+    let Some(source) = columns.iter().position(|&(id, _)| id == property) else {
+        return 0.0;
+    };
+    if slot == source || slot == source + 1 {
+        return scroll_delta;
+    }
+
+    let after = slot > source;
+    let (target, rect) = columns[slot - usize::from(after)];
+    if released {
+        intents.push(Intent::Action(Action::ReorderDatabaseProperty {
+            database,
+            property,
+            target,
+            after,
+        }));
+    } else {
+        let x = if after { rect.right() } else { rect.left() }.clamp(clip.left(), clip.right());
+        ui.painter().line_segment(
+            [egui::pos2(x, rect.top()), egui::pos2(x, rect.bottom())],
+            egui::Stroke::new(3.0_f32, palette.accent),
+        );
+    }
+    scroll_delta
 }
 
 fn show_sort_header(
@@ -1945,9 +2184,14 @@ fn show_sort_header(
     key: &str,
     label: &str,
     header_h: f32,
-    palette: Palette,
+    style: PropertyEditorStyle,
     intents: &mut Vec<Intent>,
-) {
+) -> Option<f32> {
+    let PropertyEditorStyle {
+        width,
+        busy,
+        palette,
+    } = style;
     let (arrow, color) = if data.sort_key == key {
         (if data.sort_descending { " ▼" } else { " ▲" }, palette.text)
     } else {
@@ -1963,8 +2207,31 @@ fn show_sort_header(
         )
         .frame(false),
     );
-    if response.clicked() {
-        toggle_sort(data, key, intents);
+    if crate::ui::mobile::is_mobile(ui.ctx()) {
+        let hold = mobile_column_hold(&response);
+        let popup_id = response.id.with("column-panel");
+        if hold == ColumnHold::OpenPanel {
+            ui.memory_mut(|memory| memory.open_popup(popup_id));
+        } else if hold == ColumnHold::Idle && response.clicked() {
+            toggle_sort(data, key, intents);
+        }
+        let min_width = if key == "title" {
+            TABLE_NAME_MIN_WIDTH
+        } else {
+            TABLE_CREATED_MIN_WIDTH
+        };
+        crate::ui::menus::popup_below_widget(ui, popup_id, &response, |ui| {
+            ui.label(RichText::new(label).strong());
+            let new_width = show_column_width(ui, width, min_width, busy);
+            show_column_sort(ui, data, key, intents);
+            new_width
+        })
+        .and_then(|response| response.inner)
+    } else {
+        if response.clicked() {
+            toggle_sort(data, key, intents);
+        }
+        None
     }
 }
 
@@ -2103,6 +2370,29 @@ fn table_cell<R>(
     is_selected: bool,
     add_contents: impl FnOnce(&mut Ui, bool) -> R,
 ) -> (egui::Rect, R) {
+    table_cell_with_content_id(
+        ui,
+        width,
+        height,
+        palette,
+        is_first_column,
+        is_selected,
+        None,
+        add_contents,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn table_cell_with_content_id<R>(
+    ui: &mut Ui,
+    width: f32,
+    height: f32,
+    palette: Palette,
+    is_first_column: bool,
+    is_selected: bool,
+    content_id: Option<egui::Id>,
+    add_contents: impl FnOnce(&mut Ui, bool) -> R,
+) -> (egui::Rect, R) {
     let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
     let hovered = response.hovered() || ui.rect_contains_pointer(rect);
     let fill = if is_selected {
@@ -2135,12 +2425,16 @@ fn table_cell<R>(
         egui::pos2(rect.left() + 8.0, rect.top()),
         egui::pos2(rect.right() - 4.0, rect.bottom()),
     );
-    let mut child_ui = ui.new_child(
-        egui::UiBuilder::new()
-            .id_salt(("table-cell-content", rect.min.x as i32))
-            .max_rect(content_rect)
-            .layout(egui::Layout::left_to_right(egui::Align::Center)),
-    );
+    let builder = egui::UiBuilder::new()
+        .max_rect(content_rect)
+        .layout(egui::Layout::left_to_right(egui::Align::Center));
+    // Header popups keep their identity when resizing or scrolling moves the cell.
+    let builder = if let Some(id) = content_id {
+        builder.id_salt(id)
+    } else {
+        builder.id_salt(("table-cell-content", rect.min.x as i32))
+    };
+    let mut child_ui = ui.new_child(builder);
     child_ui.set_clip_rect(rect.intersect(ui.clip_rect()));
     let inner = add_contents(&mut child_ui, hovered);
     (rect, inner)

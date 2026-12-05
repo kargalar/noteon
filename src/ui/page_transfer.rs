@@ -100,6 +100,7 @@ pub fn take_paste(
         parent: Some(parent),
         position,
         replace_block,
+        selected_blocks: Vec::new(),
         copy: !clipboard.cut,
     })
 }
@@ -155,6 +156,7 @@ pub fn drop_target(
                 parent,
                 position,
                 replace_block: None,
+                selected_blocks: Vec::new(),
                 copy: false,
             }));
         }

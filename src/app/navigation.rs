@@ -39,15 +39,27 @@ impl NoteonApp {
         if self.pending_documents.values().any(|(page, _)| *page == id) {
             return;
         }
-        self.generation += 1;
-        let generation = self.generation;
-        self.pending_documents.insert(generation, (id, None));
-        if !self.send(Request::Document {
-            page: id,
-            generation,
-        }) {
-            self.pending_documents.remove(&generation);
+        if !self.request_document(id, None) {
             self.pending_dialog = None;
+        }
+    }
+
+    pub(super) fn load_visible_document(&mut self, id: PageId) {
+        if self.ready
+            && !self.busy
+            && !self.closing
+            && self
+                .editors
+                .get(&id)
+                .and_then(|editor| editor.document.as_ref())
+                .is_none()
+            && self
+                .sidebar
+                .page(id)
+                .is_some_and(|page| page.trashed_by.is_none())
+            && !self.pending_documents.values().any(|(page, _)| *page == id)
+        {
+            self.request_document(id, None);
         }
     }
 
@@ -108,17 +120,22 @@ impl NoteonApp {
         }
         self.flush(true);
         self.selected = Some(id);
-        self.generation += 1;
-        self.pending_documents.insert(self.generation, (id, jump));
-        self.loading = self.send(Request::Document {
-            page: id,
-            generation: self.generation,
-        });
-        if !self.loading {
-            self.pending_documents.remove(&self.generation);
-        }
+        self.loading = self.request_document(id, jump);
         self.sidebar.reveal(id);
         self.record_navigation(id, add_history);
+    }
+
+    fn request_document(&mut self, id: PageId, jump: Option<usize>) -> bool {
+        self.generation += 1;
+        let generation = self.generation;
+        if !self.send(Request::Document {
+            page: id,
+            generation,
+        }) {
+            return false;
+        }
+        self.pending_documents.insert(generation, (id, jump));
+        true
     }
 
     pub(super) fn record_navigation(&mut self, id: PageId, add_history: bool) {

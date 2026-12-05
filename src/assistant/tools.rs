@@ -1,14 +1,16 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value, json};
 
 use crate::domain::markdown;
 use crate::domain::model::{
     Block, BlockKind, DatabaseData, DatabaseProperty, DatabaseView, PROPERTY_TYPES, Page, PageEdit,
-    PageId, PropertyOption, StyledBlockContent,
+    PageId, PropertyOption, SaveBatch, StyledBlockContent,
 };
 use crate::error::{Error, Result};
 use crate::storage::Repository;
+
+use super::attachments::read_jpeg;
 
 const SUBPAGE_MARKER: char = '↗';
 const MAX_BLOCKS_PER_READ: usize = 1000;
@@ -17,12 +19,14 @@ const MAX_TITLE_LENGTH: usize = 500;
 
 pub struct ToolHost {
     repository: Repository,
+    attachment_directory: PathBuf,
 }
 
 impl ToolHost {
     pub fn open(database: &Path) -> Result<Self> {
         Ok(Self {
             repository: Repository::open(database)?,
+            attachment_directory: std::path::absolute(database)?.with_file_name("attachments"),
         })
     }
 
@@ -31,8 +35,10 @@ impl ToolHost {
             "list_pages" => self.list_pages(args),
             "search_notes" => self.search_notes(args),
             "read_page" => self.read_page(args),
+            "list_page_images" => self.list_page_images(args),
             "create_page" => self.create_page(args),
             "update_page" => self.update_page(args),
+            "set_page_cover_image" => self.set_page_cover_image(args),
             "move_page" => self.move_page(args),
             "trash_pages" => self.trash_pages(args),
             "restore_pages" => self.restore_pages(args),
@@ -119,6 +125,86 @@ impl ToolHost {
         }))
     }
 
+    fn list_page_images(&self, args: &Value) -> Result<Value> {
+        let page = self.repository.page(req_i64(args, "page_id")?)?;
+        let offset = opt_i64(args, "offset").unwrap_or(0).max(0);
+        let limit = opt_i64(args, "limit").unwrap_or(50).clamp(1, 100);
+        let blocks = self
+            .repository
+            .page_image_blocks(page.id, offset, limit + 1)?;
+        let next_offset = (blocks.len() > limit as usize).then(|| offset.saturating_add(limit));
+        let images: Vec<Value> = blocks.iter().take(limit as usize)
+            .map(|(id, position, path)| {
+                json!({ "block_id": id, "position": position, "name": image_name(path) })
+            })
+            .collect();
+        Ok(json!({
+            "page_id": page.id,
+            "cover_image": page.cover_image.as_deref().map(image_name),
+            "images": images,
+            "next_offset": next_offset,
+        }))
+    }
+
+    pub(super) fn view_page_image(&self, args: &Value) -> Result<(Value, Vec<u8>)> {
+        let page_id = req_i64(args, "page_id")?;
+        let block_id = args
+            .get("block_id")
+            .map(|_| req_i64(args, "block_id"))
+            .transpose()?;
+        let reference = self.page_image_reference(page_id, block_id)?;
+        let jpeg = read_jpeg(&self.image_path(&reference))?;
+        Ok((
+            json!({
+                "page_id": page_id,
+                "block_id": block_id,
+                "name": image_name(&reference),
+                "source": if block_id.is_some() { "image_block" } else { "page_cover" },
+            }),
+            jpeg,
+        ))
+    }
+
+    fn page_image_reference(&self, page_id: PageId, block_id: Option<i64>) -> Result<String> {
+        if let Some(id) = block_id {
+            self.repository
+                .page_image_block_path(page_id, id)?
+                .ok_or_else(|| {
+                    Error::Invalid(format!("Image block {id} is not on page {page_id}."))
+                })
+        } else {
+            self.repository
+                .page(page_id)?
+                .cover_image
+                .ok_or_else(|| Error::Invalid(format!("Page {page_id} has no cover image.")))
+        }
+    }
+
+    fn image_path(&self, reference: &str) -> PathBuf {
+        self.attachment_directory.with_file_name(reference)
+    }
+
+    // Keep existing linked images usable. New image paths must come from Noteon
+    // so a tool call cannot register an unrelated file and then read it as a page image.
+    fn validate_image_reference(&self, reference: &str) -> Result<()> {
+        if self.repository.references_page_image(reference)? {
+            return Ok(());
+        }
+        let root = &self.attachment_directory;
+        let path = self.image_path(reference);
+        if let Ok(canonical_root) = root.canonicalize()
+            && (path.starts_with(root) || path.starts_with(&canonical_root))
+            && path
+                .canonicalize()
+                .is_ok_and(|path| path.starts_with(&canonical_root) && path.is_file())
+        {
+            return Ok(());
+        }
+        Err(Error::Invalid(
+            "Use an image already stored in or linked from the Noteon workspace.".into(),
+        ))
+    }
+
     fn create_page(&mut self, args: &Value) -> Result<Value> {
         let parent = opt_i64(args, "parent_id");
         let title = opt_str(args, "title").unwrap_or_default();
@@ -152,6 +238,46 @@ impl ToolHost {
         Ok(json!({ "page": page_summary(&self.repository.page(id)?) }))
     }
 
+    fn set_page_cover_image(&mut self, args: &Value) -> Result<Value> {
+        let page_id = req_i64(args, "page_id")?;
+        let cover = match args.get("source") {
+            Some(Value::Null) => None,
+            Some(source) => {
+                self.repository.page(page_id)?;
+                let source_page = req_i64(source, "page_id")?;
+                let block_id = source
+                    .get("block_id")
+                    .map(|_| req_i64(source, "block_id"))
+                    .transpose()?;
+                let reference = self.page_image_reference(source_page, block_id)?;
+                let path = self.image_path(&reference);
+                let data_directory = self
+                    .attachment_directory
+                    .parent()
+                    .ok_or(Error::DataDirectory)?;
+                Some(
+                    self.repository
+                        .import_cover_image(page_id, &path, data_directory)?,
+                )
+            }
+            None => {
+                return Err(Error::Invalid(
+                    "Provide an image source or null to remove the cover image.".into(),
+                ));
+            }
+        };
+        let result = self
+            .repository
+            .set_page_cover_image(page_id, cover.as_deref());
+        if result.is_err()
+            && let Some(path) = &cover
+        {
+            let _ = std::fs::remove_file(path);
+        }
+        result?;
+        Ok(json!({ "page_id": page_id, "has_cover_image": cover.is_some() }))
+    }
+
     fn move_page(&mut self, args: &Value) -> Result<Value> {
         let id = req_i64(args, "page_id")?;
         self.repository.move_page(id, opt_i64(args, "parent_id"))?;
@@ -182,6 +308,9 @@ impl ToolHost {
         } else {
             parse_block_specs(args.get("blocks"))?
         };
+        for (_, content, _, _) in blocks.iter().filter(|(kind, ..)| *kind == BlockKind::Image) {
+            self.validate_image_reference(content)?;
+        }
         let count = self.repository.page(id)?.block_count;
         let position = opt_i64(args, "position").map_or(count, |value| value.max(0) as usize);
         self.repository
@@ -214,9 +343,14 @@ impl ToolHost {
                     Error::Invalid(format!("Block {block_id} is not on page {page}."))
                 })?;
             apply_block_edit(block, edit)?;
+            if block.kind == BlockKind::Image
+                && (edit.get("kind").is_some() || edit.get("content").is_some())
+            {
+                self.validate_image_reference(&block.content)?;
+            }
             changed.push(block.clone());
         }
-        let batch = crate::domain::model::SaveBatch {
+        let batch = SaveBatch {
             pages: Vec::new(),
             blocks: changed,
         };
@@ -506,7 +640,7 @@ fn apply_block_edit(block: &mut Block, edit: &Value) -> Result<()> {
         block.kind = parse_kind(&kind)?;
     }
     if let Some(content) = opt_str(edit, "content") {
-        if block.kind == BlockKind::Code {
+        if matches!(block.kind, BlockKind::Code | BlockKind::Image) {
             block.content = content;
             block.text_styles.clear();
         } else {
@@ -523,7 +657,7 @@ fn apply_block_edit(block: &mut Block, edit: &Value) -> Result<()> {
 
 fn parse_kind(raw: &str) -> Result<BlockKind> {
     let kind = BlockKind::from_db(raw);
-    if kind.as_str() == raw && BlockKind::ALL.contains(&kind) {
+    if kind.as_str() == raw && (BlockKind::ALL.contains(&kind) || kind == BlockKind::Image) {
         Ok(kind)
     } else {
         Err(Error::Invalid(format!("Unsupported block kind: {raw}")))
@@ -539,7 +673,7 @@ fn parse_block_specs(value: Option<&Value>) -> Result<Vec<StyledBlockContent>> {
         .map(|spec| {
             let kind = parse_kind(&opt_str(spec, "kind").unwrap_or_else(|| "text".into()))?;
             let content = opt_str(spec, "content").unwrap_or_default();
-            let (plain, styles) = if kind == BlockKind::Code {
+            let (plain, styles) = if matches!(kind, BlockKind::Code | BlockKind::Image) {
                 (content, Vec::new())
             } else {
                 markdown::parse_inline_styles(&content)
@@ -602,9 +736,17 @@ fn page_summary(page: &Page) -> Value {
         "is_database": page.is_database,
         "trashed": page.trashed_by.is_some(),
         "block_count": page.block_count,
+        "has_cover_image": page.cover_image.is_some(),
         "priority": page.priority,
         "updated_at": page.updated_at,
     })
+}
+
+fn image_name(path: &str) -> String {
+    Path::new(path).file_name().map_or_else(
+        || "Image".into(),
+        |name| name.to_string_lossy().into_owned(),
+    )
 }
 
 fn block_json(block: &Block) -> Value {

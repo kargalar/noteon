@@ -38,6 +38,7 @@ fn test_database() -> DatabaseData {
 
     DatabaseData {
         page_id: 100,
+        comments: Vec::new(),
         title: "Test Database".into(),
         icon: "▦".into(),
         view: DatabaseView::Table,
@@ -92,7 +93,7 @@ fn frame_database_view(
                     ui,
                     database,
                     None,
-                    &[],
+                    true,
                     false,
                     Palette::new(false),
                     &mut intents,
@@ -107,7 +108,93 @@ fn frame_database_view(
 }
 
 #[test]
-fn full_page_views_fill_the_tab_after_resizing() {
+fn desktop_column_menu_stays_open_until_clicked_outside() {
+    let context = egui::Context::default();
+    let mut database = test_database();
+    database
+        .properties
+        .push(noteon::domain::model::DatabaseProperty {
+            id: 7,
+            name: "Status".into(),
+            kind: "text".into(),
+            options: Vec::new(),
+        });
+    let mut properties = HashMap::new();
+    let mut titles = HashMap::new();
+    let mut values = HashMap::new();
+    let mut frame = |events| {
+        context.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1000.0, 800.0),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    show_embedded(
+                        ui,
+                        &mut database,
+                        Palette::new(false),
+                        &mut Vec::new(),
+                        &mut Drafts {
+                            properties: &mut properties,
+                            titles: &mut titles,
+                            values: &mut values,
+                        },
+                    );
+                });
+            },
+        )
+    };
+    let label = |output: &egui::FullOutput, expected: &str| {
+        output.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.text().ends_with(expected) => {
+                Some(text.pos + text.galley.size() * 0.5)
+            }
+            _ => None,
+        })
+    };
+    let click = |frame: &mut dyn FnMut(Vec<Event>) -> egui::FullOutput, pos| {
+        frame(vec![Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            frame(vec![Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            }]);
+        }
+        frame(Vec::new())
+    };
+
+    let initial = frame(Vec::new());
+    let header = label(&initial, "  Status").unwrap();
+    let hovered = frame(vec![Event::PointerMoved(header)]);
+    let more = label(&hovered, "⋯").unwrap();
+    let opened = click(&mut frame, more);
+    assert!(label(&opened, "Edit property").is_some());
+
+    let outside = egui::pos2(100.0, 730.0);
+    let moved = frame(vec![Event::PointerMoved(outside)]);
+    let edit =
+        label(&moved, "Edit property").expect("leaving the header must keep the menu visible");
+    let submenu = click(&mut frame, edit);
+    assert!(label(&submenu, "EDIT PROPERTY").is_some());
+    let moved = frame(vec![Event::PointerMoved(outside)]);
+    assert!(label(&moved, "EDIT PROPERTY").is_some());
+
+    let closed = click(&mut frame, outside);
+    assert!(label(&closed, "Edit property").is_none());
+    assert!(label(&closed, "EDIT PROPERTY").is_none());
+    let hovered = frame(vec![Event::PointerMoved(header)]);
+    assert!(label(&hovered, "Edit property").is_none());
+}
+
+#[test]
+fn full_page_views_respect_page_width_after_resizing() {
     let mut data = test_database();
     data.gallery_columns = 6;
     data.properties
@@ -134,58 +221,67 @@ fn full_page_views_fill_the_tab_after_resizing() {
     ] {
         data.view = view;
         for size in [egui::vec2(1320.0, 1180.0), egui::vec2(620.0, 520.0)] {
-            let mut tab_rect = egui::Rect::NOTHING;
-            let output = context.run(
-                egui::RawInput {
-                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
-                    ..Default::default()
-                },
-                |context| {
-                    egui::CentralPanel::default().show(context, |ui| {
-                        tab_rect = ui.available_rect_before_wrap();
-                        show(
-                            ui,
-                            &mut data,
-                            None,
-                            &[],
-                            false,
-                            palette,
-                            &mut Vec::new(),
-                            &mut drafts,
-                        );
-                    });
-                },
-            );
-            let footer_label = match view {
-                DatabaseView::Table => "Count 4",
-                DatabaseView::Gallery => "+ New record",
-                DatabaseView::Board => "+ New",
-            };
-            let footer = output
-                .shapes
-                .iter()
-                .filter_map(|shape| match &shape.shape {
-                    egui::Shape::Text(text) if text.galley.text() == footer_label => {
-                        Some(text.pos.y)
-                    }
-                    _ => None,
-                })
-                .fold(f32::NEG_INFINITY, f32::max);
-            assert!(
-                (0.0..40.0).contains(&(tab_rect.bottom() - footer)),
-                "{view:?} footer at {footer}, tab bottom at {}",
-                tab_rect.bottom()
-            );
-            assert!(
+            for full_width in [true, false] {
+                let mut tab_rect = egui::Rect::NOTHING;
+                let output = context.run(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                        ..Default::default()
+                    },
+                    |context| {
+                        egui::CentralPanel::default().show(context, |ui| {
+                            tab_rect = ui.available_rect_before_wrap();
+                            show(
+                                ui,
+                                &mut data,
+                                None,
+                                full_width,
+                                false,
+                                palette,
+                                &mut Vec::new(),
+                                &mut drafts,
+                            );
+                        });
+                    },
+                );
+                let footer_label = match view {
+                    DatabaseView::Table => "Count 4",
+                    DatabaseView::Gallery => "+ New record",
+                    DatabaseView::Board => "+ New",
+                };
+                let footer = output
+                    .shapes
+                    .iter()
+                    .filter_map(|shape| match &shape.shape {
+                        egui::Shape::Text(text) if text.galley.text() == footer_label => {
+                            Some(text.pos.y)
+                        }
+                        _ => None,
+                    })
+                    .fold(f32::NEG_INFINITY, f32::max);
+                assert!(
+                    (0.0..40.0).contains(&(tab_rect.bottom() - footer)),
+                    "{view:?} footer at {footer}, tab bottom at {}",
+                    tab_rect.bottom()
+                );
+                let inset = if full_width { 0.0 } else { 24.0 };
+                assert!(
                 output.shapes.iter().any(|shape| {
                     matches!(&shape.shape, egui::Shape::LineSegment { points, stroke }
                     if stroke.color == palette.border.linear_multiply(0.4)
                         && points[0].y == points[1].y
-                        && (points[0].x - tab_rect.left()).abs() < 1.0
-                        && (points[1].x - tab_rect.right()).abs() < 1.0)
+                        && if full_width {
+                            (points[0].x - tab_rect.left()).abs() < 1.0
+                                && (points[1].x - tab_rect.right()).abs() < 1.0
+                        } else {
+                            points[0].x >= tab_rect.left() + inset - 1.0
+                                && points[1].x <= tab_rect.right() - inset + 1.0
+                                && ((points[0].x + points[1].x) * 0.5 - tab_rect.center().x).abs() < 1.0
+                        })
                 }),
-                "{view:?} divider should span the tab"
+                "{view:?} divider should match the page width (full width: {full_width})"
             );
+            }
         }
     }
     assert_eq!(data.view_settings.table_height, Some(120.0));
@@ -817,6 +913,40 @@ fn dragging_a_table_record_icon_reorders_only_in_custom_sort() {
 }
 
 #[test]
+fn gallery_ctrl_wheel_changes_only_the_gallery_under_the_pointer() {
+    let context = egui::Context::default();
+    let mut database = test_database();
+    database.view = DatabaseView::Gallery;
+    let wheel = |y, modifiers| Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Line,
+        delta: egui::vec2(0.0, y),
+        modifiers,
+    };
+    let mut frame = |position, y, modifiers| {
+        frame_database_view(
+            &context,
+            &mut database,
+            vec![Event::PointerMoved(position), wheel(y, modifiers)],
+            modifiers,
+            true,
+        )
+    };
+    let within_gallery = egui::pos2(160.0, 175.0);
+    assert!(frame(egui::pos2(160.0, 12.0), 1.0, Modifiers::CTRL).is_empty());
+    assert!(frame(within_gallery, -1.0, Modifiers::NONE).is_empty());
+    for (delta, expected) in [(1.0, 2), (-2.0, 4), (10.0, 1)] {
+        let intents = frame(within_gallery, delta, Modifiers::CTRL);
+        assert!(matches!(
+            intents.as_slice(),
+            [Intent::Action(noteon::worker::Action::SetDatabaseGalleryColumns { page: 100, columns })]
+                if *columns == expected
+        ));
+    }
+    assert!(frame(within_gallery, 1.0, Modifiers::CTRL).is_empty());
+    assert_eq!(database.gallery_columns, 1);
+}
+
+#[test]
 fn gallery_select_and_delete_rows() {
     let context = egui::Context::default();
     noteon::ui::theme::configure(&context);
@@ -927,6 +1057,92 @@ fn dragging_table_text_keeps_edit_focus_without_selecting_rows() {
         assert!(selected.is_empty());
         assert_eq!(context.memory(|memory| memory.focused()), focused);
     }
+}
+
+#[test]
+fn dragging_table_rows_scrollbar_keeps_the_existing_selection() {
+    let context = egui::Context::default();
+    let mut database = test_database();
+    for id in 5..=60 {
+        let mut row = database.rows[0].clone();
+        row.page.id = id;
+        row.page.title = format!("Record {id}");
+        database.rows.push(row);
+    }
+    let mut scroll_id = egui::Id::NULL;
+    let _ = context.run(egui::RawInput::default(), |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            ui.vertical(|ui| {
+                ui.vertical(|ui| {
+                    egui::ScrollArea::horizontal().show(ui, |ui| {
+                        scroll_id = ui.make_persistent_id(egui::Id::new((
+                            "table-rows-vscroll",
+                            database.page_id,
+                        )));
+                    });
+                });
+            });
+        });
+    });
+    let selection_id = egui::Id::new(("database-selected-rows", database.page_id));
+    context.data_mut(|state| state.insert_temp(selection_id, HashSet::from([1_i64])));
+    for _ in 0..3 {
+        frame_database(&context, &mut database, Vec::new(), Modifiers::NONE);
+    }
+    let scrollbar_id = scroll_id.with(1_usize);
+    let track = context.read_response(scrollbar_id).unwrap().rect;
+    let start = track.center_top() + egui::vec2(0.0, 24.0);
+    let end = start + egui::vec2(-730.0, 220.0);
+    let press = |pos, pressed| Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    frame_database(
+        &context,
+        &mut database,
+        vec![Event::PointerMoved(start), press(start, true)],
+        Modifiers::NONE,
+    );
+    assert!(
+        context
+            .read_response(scrollbar_id)
+            .unwrap()
+            .is_pointer_button_down_on()
+    );
+    frame_database(
+        &context,
+        &mut database,
+        vec![Event::PointerMoved(end)],
+        Modifiers::NONE,
+    );
+    assert!(context.is_being_dragged(scrollbar_id));
+    assert!(
+        egui::scroll_area::State::load(&context, scroll_id)
+            .unwrap()
+            .offset
+            .y
+            > 0.0
+    );
+    let active_id = egui::Id::new(("database-table-marquee-active", database.page_id));
+    assert!(
+        !context
+            .data(|state| state.get_temp::<bool>(active_id))
+            .unwrap_or(false)
+    );
+    frame_database(
+        &context,
+        &mut database,
+        vec![press(end, false)],
+        Modifiers::NONE,
+    );
+    assert_eq!(
+        context
+            .data(|state| state.get_temp::<HashSet<i64>>(selection_id))
+            .unwrap(),
+        HashSet::from([1]),
+    );
 }
 
 #[test]
@@ -1131,7 +1347,7 @@ fn test_backspace_deletes_text_in_name_cell() {
                     ui,
                     database,
                     None,
-                    &[],
+                    true,
                     false,
                     Palette::new(false),
                     &mut intents,
@@ -1306,7 +1522,7 @@ fn test_focus_retention_in_full_page_text_property() {
                         ui,
                         database,
                         None,
-                        &[],
+                        true,
                         false,
                         Palette::new(false),
                         &mut intents,

@@ -121,7 +121,11 @@ impl Search {
                                 let hit = &self.hits[index];
                                 let mut label = egui::text::LayoutJob::default();
                                 label.append(
-                                    &format!("{}  {}\n", hit.icon, hit.title),
+                                    &format!(
+                                        "{}  {}\n",
+                                        crate::ui::page_icon_text(&hit.icon),
+                                        hit.title
+                                    ),
                                     0.0,
                                     egui::TextFormat::simple(
                                         egui::FontId::proportional(14.0),
@@ -233,7 +237,7 @@ impl Search {
                         let hit = &self.hits[index];
                         let mut label = egui::text::LayoutJob::default();
                         label.append(
-                            &format!("{}  {}\n", hit.icon, hit.title),
+                            &format!("{}  {}\n", crate::ui::page_icon_text(&hit.icon), hit.title),
                             0.0,
                             egui::TextFormat::simple(
                                 egui::FontId::proportional(15.0),

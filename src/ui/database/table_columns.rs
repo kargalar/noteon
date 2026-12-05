@@ -292,7 +292,7 @@ pub(super) fn mobile_column_hold(response: &egui::Response) -> ColumnHold {
 }
 
 #[derive(Clone, Copy, Default)]
-struct MobilePropertyPress {
+struct PropertyPress {
     property: i64,
     origin: egui::Pos2,
     started_at: f64,
@@ -300,7 +300,7 @@ struct MobilePropertyPress {
 }
 
 #[derive(Clone, Copy)]
-pub(super) enum MobilePropertyGesture {
+pub(super) enum PropertyGesture {
     Held(i64),
     OpenPanel(i64),
     Drag {
@@ -310,7 +310,7 @@ pub(super) enum MobilePropertyGesture {
     },
 }
 
-impl MobilePropertyGesture {
+impl PropertyGesture {
     pub(super) fn hold_for(self, property: i64) -> ColumnHold {
         match self {
             Self::OpenPanel(id) if id == property => ColumnHold::OpenPanel,
@@ -322,13 +322,14 @@ impl MobilePropertyGesture {
     }
 }
 
-pub(super) fn update_mobile_property_press(
+pub(super) fn update_property_press(
     ctx: &egui::Context,
     press_id: egui::Id,
     properties: &[&DatabaseProperty],
     busy: bool,
-) -> Option<MobilePropertyGesture> {
-    let mut press = ctx.data_mut(|state| state.remove_temp::<MobilePropertyPress>(press_id))?;
+    mobile: bool,
+) -> Option<PropertyGesture> {
+    let mut press = ctx.data_mut(|state| state.remove_temp::<PropertyPress>(press_id))?;
     let (position, down, released, elapsed) = ctx.input(|input| {
         let pointer = &input.pointer;
         let cancelled = pointer.primary_pressed()
@@ -360,8 +361,9 @@ pub(super) fn update_mobile_property_press(
     }
 
     let delta = position - press.origin;
-    let moved = delta.length() > MOBILE_MOVE_SLOP_PX;
-    if elapsed < MOBILE_LONG_PRESS_SECS {
+    let slop = if mobile { MOBILE_MOVE_SLOP_PX } else { 5.0 };
+    let moved = delta.length() > slop;
+    if mobile && elapsed < MOBILE_LONG_PRESS_SECS {
         if down && !moved {
             ctx.data_mut(|state| state.insert_temp(press_id, press));
             ctx.request_repaint_after(std::time::Duration::from_secs_f64(
@@ -372,32 +374,42 @@ pub(super) fn update_mobile_property_press(
     }
 
     let can_reorder = !busy && properties.len() > 1;
-    if can_reorder && delta.x.abs() >= MOBILE_MOVE_SLOP_PX && delta.x.abs() >= delta.y.abs() {
+    if can_reorder && delta.x.abs() >= slop && delta.x.abs() >= delta.y.abs() {
         press.dragging = true;
     }
-    if (press.dragging && !can_reorder) || (!press.dragging && moved) {
+    if (press.dragging && !can_reorder)
+        || (!press.dragging && (moved || (!mobile && !down)))
+    {
         return None;
     }
     if down {
-        ctx.stop_dragging();
+        if mobile || press.dragging {
+            ctx.stop_dragging();
+        }
         ctx.data_mut(|state| state.insert_temp(press_id, press));
     }
-    Some(if press.dragging {
-        MobilePropertyGesture::Drag {
+    if press.dragging {
+        Some(PropertyGesture::Drag {
             property: press.property,
             position,
             released,
-        }
-    } else if released {
-        MobilePropertyGesture::OpenPanel(press.property)
+        })
+    } else if mobile {
+        Some(if released {
+            PropertyGesture::OpenPanel(press.property)
+        } else {
+            PropertyGesture::Held(press.property)
+        })
     } else {
-        MobilePropertyGesture::Held(press.property)
-    })
+        None
+    }
 }
 
 pub(super) enum PropertyHeaderInteraction {
     Desktop {
         hovered: bool,
+        press_id: egui::Id,
+        hold: ColumnHold,
     },
     Mobile {
         press_id: egui::Id,
@@ -519,7 +531,7 @@ pub(super) fn show_property_header(
     let options_open = !mobile && ui.memory(|memory| memory.is_popup_open(options_id));
     let show_more = matches!(
         interaction,
-        PropertyHeaderInteraction::Desktop { hovered: true }
+        PropertyHeaderInteraction::Desktop { hovered: true, .. }
     ) || options_open;
     let text_width = if show_more {
         (column_width - 38.0).max(24.0)
@@ -538,30 +550,37 @@ pub(super) fn show_property_header(
         .frame(false),
     );
 
-    if let PropertyHeaderInteraction::Mobile { press_id, hold } = interaction {
-        if resp.is_pointer_button_down_on()
-            && let Some((origin, started_at)) = ui.input(|input| {
-                input
-                    .pointer
-                    .interact_pos()
-                    .filter(|_| input.pointer.primary_pressed())
-                    .map(|position| (position, input.time))
-            })
-        {
-            ui.ctx().data_mut(|state| {
-                state.insert_temp(
-                    press_id,
-                    MobilePropertyPress {
-                        property: property.id,
-                        origin,
-                        started_at,
-                        dragging: false,
-                    },
-                );
-            });
+    let (press_id, hold) = match interaction {
+        PropertyHeaderInteraction::Desktop { press_id, hold, .. }
+        | PropertyHeaderInteraction::Mobile { press_id, hold } => (press_id, hold),
+    };
+    if !busy
+        && resp.is_pointer_button_down_on()
+        && let Some((origin, started_at)) = ui.input(|input| {
+            input
+                .pointer
+                .interact_pos()
+                .filter(|_| input.pointer.primary_pressed())
+                .map(|position| (position, input.time))
+        })
+    {
+        ui.ctx().data_mut(|state| {
+            state.insert_temp(
+                press_id,
+                PropertyPress {
+                    property: property.id,
+                    origin,
+                    started_at,
+                    dragging: false,
+                },
+            );
+        });
+        if mobile {
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_secs_f64(MOBILE_LONG_PRESS_SECS));
         }
+    }
+    if mobile {
         let popup_id = resp.id.with("column-panel");
         if hold == ColumnHold::OpenPanel || resp.secondary_clicked() {
             ui.memory_mut(|memory| memory.open_popup(popup_id));
@@ -579,16 +598,16 @@ pub(super) fn show_property_header(
     }
 
     let resp = resp.on_hover_text(format!(
-        "{} (Left click: sort · Double click: rename · Right click: column options)",
+        "{} (Drag to move · Double click: rename · Right click: column options)",
         property.name
     ));
-    if resp.double_clicked() && !busy {
+    if hold == ColumnHold::Idle && resp.double_clicked() && !busy {
         ui.ctx().data_mut(|state| {
             state.insert_temp(rename_id, property.name.clone());
         });
         ui.memory_mut(|memory| memory.request_focus(rename_id));
         ui.ctx().request_repaint();
-    } else if resp.clicked() {
+    } else if hold == ColumnHold::Idle && resp.clicked() {
         toggle_sort(data, &sort_key, intents);
     }
 
@@ -677,7 +696,11 @@ mod property_header_tests {
                                     busy: false,
                                     palette: Palette::new(false),
                                 },
-                                PropertyHeaderInteraction::Desktop { hovered: false },
+                                PropertyHeaderInteraction::Desktop {
+                                    hovered: false,
+                                    press_id: egui::Id::new("test-column-press"),
+                                    hold: ColumnHold::Idle,
+                                },
                                 &mut intents,
                                 &mut Drafts {
                                     properties: &mut properties,

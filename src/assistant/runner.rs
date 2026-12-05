@@ -44,6 +44,10 @@ pub struct RunHandle {
 }
 
 impl RunHandle {
+    pub(super) fn is_canceled(&self) -> bool {
+        self.cancellation.load(Ordering::Acquire)
+    }
+
     pub fn cancel(&self) {
         self.cancellation.store(true, Ordering::Release);
         if let Ok(mut guard) = self.child.lock()

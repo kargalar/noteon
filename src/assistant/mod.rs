@@ -54,6 +54,13 @@ pub enum Role {
     Error,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub(crate) enum TaskOutcome {
+    Completed,
+    Failed,
+    Stopped,
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 pub struct ChatMessage {
     pub role: Role,
@@ -63,6 +70,8 @@ pub struct ChatMessage {
     turn: Option<u64>,
     #[serde(default)]
     pub(crate) reverted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) outcome: Option<TaskOutcome>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -455,6 +464,7 @@ impl Assistant {
                 images: previews,
                 turn: None,
                 reverted: false,
+                outcome: None,
             },
             images,
             page,
@@ -523,6 +533,7 @@ impl Assistant {
             images: Vec::new(),
             turn: None,
             reverted: false,
+            outcome: None,
         });
         if matches!(role, Role::Assistant | Role::Error) {
             chat.unread = true;
@@ -618,8 +629,30 @@ impl Assistant {
     }
 
     fn finish_run(&mut self, chat: usize, turn: u64, result: Result<(), String>) {
-        if let Err(message) = result {
-            self.note_in(chat, Role::Error, message);
+        let outcome = if self
+            .running
+            .as_ref()
+            .is_some_and(|run| run.handle.is_canceled())
+        {
+            TaskOutcome::Stopped
+        } else {
+            match result {
+                Ok(()) => TaskOutcome::Completed,
+                Err(message) => {
+                    self.note_in(chat, Role::Error, message);
+                    TaskOutcome::Failed
+                }
+            }
+        };
+        let chat = &mut self.history.chats[chat];
+        if let Some(message) = chat
+            .messages
+            .iter_mut()
+            .rev()
+            .find(|message| message.turn == Some(turn))
+        {
+            message.outcome = Some(outcome);
+            chat.unread = true;
         }
         if let Some(checkpoint) = self
             .history
@@ -744,6 +777,10 @@ mod tests {
         let saved = ChatHistory::load(directory.path());
         assert_eq!(saved.selected, 1);
         assert_eq!(saved.chats[0].messages[1].text, "First chat reply");
+        assert_eq!(
+            saved.chats[0].latest_outcome(),
+            Some(TaskOutcome::Completed)
+        );
         assert!(saved.chats[0].unread);
 
         assistant.select_chat(0);
@@ -762,6 +799,50 @@ mod tests {
     }
 
     #[test]
+    fn intermediate_reply_stays_active_and_a_canceled_run_is_stopped() {
+        let context = egui::Context::default();
+        let directory = tempfile::tempdir().unwrap();
+        let mut assistant = Assistant {
+            quota: Some(CodexQuota {
+                remaining_percent: 100.0,
+                resets_at: None,
+                plan_type: None,
+            }),
+            ..Assistant::default()
+        };
+        assistant.chat_mut().input = "Check my notes".into();
+        assistant.enqueue(None);
+        let (release, wait) = std::sync::mpsc::channel();
+        assistant.start_next(&context, directory.path(), |request| {
+            runner::start_remote_task(request.context, move |events, _| {
+                let _ = events.send(RunEvent::Message("Still checking…".into()));
+                wait.recv_timeout(Duration::from_secs(3)).unwrap();
+                Ok(())
+            })
+        });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while assistant.chat().messages.len() < 2 {
+            assert!(Instant::now() < deadline);
+            assistant.poll();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(assistant.chat_is_running(0));
+        assert_eq!(assistant.chat().latest_outcome(), None);
+        assistant.cancel();
+        release.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while assistant.is_running() {
+            assert!(Instant::now() < deadline);
+            assistant.poll();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(
+            assistant.chat().latest_outcome(),
+            Some(TaskOutcome::Stopped)
+        );
+    }
+
+    #[test]
     fn prompt_contains_active_page_and_recent_history() {
         let history = vec![
             ChatMessage {
@@ -770,6 +851,7 @@ mod tests {
                 images: Vec::new(),
                 turn: None,
                 reverted: false,
+                outcome: None,
             },
             ChatMessage {
                 role: Role::Activity,
@@ -777,6 +859,7 @@ mod tests {
                 images: Vec::new(),
                 turn: None,
                 reverted: false,
+                outcome: None,
             },
             ChatMessage {
                 role: Role::Assistant,
@@ -784,6 +867,7 @@ mod tests {
                 images: Vec::new(),
                 turn: None,
                 reverted: false,
+                outcome: None,
             },
         ];
         let page = PageContext {

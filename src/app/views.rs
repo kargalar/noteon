@@ -63,6 +63,11 @@ impl NoteonApp {
         intents: &mut Vec<Intent>,
         assistant_actions: &mut Vec<crate::ui::assistant_panel::AssistantAction>,
     ) {
+        let palette = if self.mobile_screen == MobileScreen::Assistant {
+            crate::ui::assistant_panel::panel_palette(palette)
+        } else {
+            palette
+        };
         let is_database_selected = self
             .selected
             .and_then(|id| self.sidebar.page(id))
@@ -694,6 +699,7 @@ impl NoteonApp {
             self.assistant.open,
         );
         if self.assistant.open {
+            let panel_palette = crate::ui::assistant_panel::panel_palette(palette);
             let sidebar_width = if self.sidebar_pinned {
                 config::SIDEBAR_WIDTH
             } else {
@@ -708,16 +714,20 @@ impl NoteonApp {
                 .show_separator_line(false)
                 .frame(
                     egui::Frame::new()
-                        .fill(palette.sidebar)
-                        .corner_radius(16)
-                        .outer_margin(egui::Margin::symmetric(8, 8))
-                        .inner_margin(egui::Margin::same(16))
-                        .stroke(Stroke::new(1.0_f32, palette.border)),
+                        .fill(palette.background)
+                        .inner_margin(egui::Margin::same(8)),
                 )
                 .show(context, |ui| {
-                    ui.multiply_opacity(assistant_opacity);
-                    *assistant_actions =
-                        crate::ui::assistant_panel::show(ui, &mut self.assistant, palette);
+                    egui::Frame::new()
+                        .fill(panel_palette.background)
+                        .corner_radius(18)
+                        .inner_margin(egui::Margin::same(14))
+                        .stroke(Stroke::new(1.0_f32, panel_palette.border))
+                        .show(ui, |ui| {
+                            ui.multiply_opacity(assistant_opacity);
+                            *assistant_actions =
+                                crate::ui::assistant_panel::show(ui, &mut self.assistant, palette);
+                        });
                 });
         }
         let available_area = context.available_rect();
@@ -1952,7 +1962,11 @@ impl NoteonApp {
                         &mut db_ctx,
                     ));
                 } else {
-                    if !self.pending_documents.values().any(|(page, _)| *page == dialog_page_id) {
+                    if !self
+                        .pending_documents
+                        .values()
+                        .any(|(page, _)| *page == dialog_page_id)
+                    {
                         intents.push(Intent::LoadDocument(dialog_page_id));
                     }
                     ui.vertical_centered(|ui| {

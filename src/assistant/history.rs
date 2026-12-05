@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::Result;
 
-use super::{Attachments, ChatMessage};
+use super::{Attachments, ChatMessage, Role, TaskOutcome};
 
 const HISTORY_FILE: &str = "assistant-chats.json";
 
@@ -18,6 +18,16 @@ pub(crate) struct Chat {
     pub input: String,
     #[serde(skip)]
     pub attachments: Attachments,
+}
+
+impl Chat {
+    pub fn latest_outcome(&self) -> Option<TaskOutcome> {
+        self.messages
+            .iter()
+            .rev()
+            .find(|message| message.role == Role::User && !message.reverted)?
+            .outcome
+    }
 }
 
 #[derive(Deserialize, Serialize)]

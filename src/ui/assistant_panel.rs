@@ -1,7 +1,9 @@
 use eframe::egui::{self, FontFamily, FontId, RichText, ScrollArea, Stroke, TextEdit, TextFormat};
 
 use crate::assistant::attachments::{ImagePreview, MAX_IMAGES};
-use crate::assistant::{Assistant, ChatMessage, DEFAULT_MODEL, EFFORT_LEVELS, Role, UndoTarget};
+use crate::assistant::{
+    Assistant, ChatMessage, DEFAULT_MODEL, EFFORT_LEVELS, Role, TaskOutcome, UndoTarget,
+};
 use crate::domain::markdown;
 use crate::domain::model::{BlockKind, InlineFontFamily, InlineTextStyle, TextStyleRange};
 use crate::ui::palette::Palette;
@@ -26,6 +28,76 @@ pub(crate) fn input_id(chat: usize) -> egui::Id {
     egui::Id::new((INPUT_ID, chat))
 }
 
+pub(crate) fn panel_palette(workspace: Palette) -> Palette {
+    let gray = egui::Color32::from_gray;
+    if workspace.is_dark() {
+        Palette {
+            background: gray(0x10),
+            sidebar: gray(0x1c),
+            text: gray(0xf4),
+            muted: gray(0xa4),
+            border: gray(0x32),
+            accent: gray(0xee),
+            primary_text: gray(0x17),
+            accent_soft: gray(0x30),
+            hover: gray(0x3c),
+            code: gray(0x24),
+            field: gray(0x18),
+            ..workspace
+        }
+    } else {
+        Palette {
+            background: gray(0xf5),
+            sidebar: egui::Color32::WHITE,
+            text: gray(0x20),
+            muted: gray(0x60),
+            border: gray(0xe0),
+            accent: gray(0x28),
+            primary_text: egui::Color32::WHITE,
+            accent_soft: gray(0xe8),
+            hover: gray(0xdd),
+            code: gray(0xef),
+            field: gray(0xfa),
+            ..workspace
+        }
+    }
+}
+
+fn working_blue(palette: Palette) -> egui::Color32 {
+    if palette.is_dark() {
+        egui::Color32::from_rgb(117, 174, 255)
+    } else {
+        egui::Color32::from_rgb(36, 95, 195)
+    }
+}
+
+fn style_panel(ui: &mut egui::Ui, palette: Palette) {
+    let style = ui.style_mut();
+    style.spacing.item_spacing.x = 6.0;
+    style.visuals.extreme_bg_color = palette.field;
+    style.visuals.window_fill = palette.sidebar;
+    style.visuals.window_stroke.color = palette.border;
+    style.visuals.selection.bg_fill = palette.hover;
+    style.visuals.selection.stroke.color = palette.accent;
+    style.visuals.text_cursor.stroke.color = palette.accent;
+    style.visuals.widgets.noninteractive.fg_stroke.color = palette.text;
+    style.visuals.widgets.noninteractive.bg_stroke.color = palette.border;
+    let widgets = &mut style.visuals.widgets;
+    for (widget, fill) in [
+        (&mut widgets.inactive, palette.sidebar),
+        (&mut widgets.hovered, palette.hover),
+        (&mut widgets.active, palette.accent_soft),
+        (&mut widgets.open, palette.accent_soft),
+    ] {
+        widget.weak_bg_fill = fill;
+        widget.bg_fill = fill;
+        widget.bg_stroke = Stroke::new(1.0_f32, palette.border);
+        widget.fg_stroke.color = palette.text;
+        widget.corner_radius = 10.into();
+        widget.expansion = 0.0;
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AssistantAction {
     Send,
@@ -42,6 +114,8 @@ pub fn show(
     assistant: &mut Assistant,
     palette: Palette,
 ) -> Vec<AssistantAction> {
+    let palette = panel_palette(palette);
+    style_panel(ui, palette);
     let mut actions = Vec::new();
     let mobile = super::mobile::is_mobile(ui.ctx());
     show_header(ui, assistant, palette, mobile, &mut actions);
@@ -67,13 +141,28 @@ pub fn show(
     }
     ui.separator();
     ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
-        show_input(ui, assistant, palette, mobile, &mut actions);
-        ui.separator();
-        ScrollArea::vertical()
-            .id_salt(("assistant-history", assistant.current()))
-            .auto_shrink([false, false])
-            .stick_to_bottom(true)
-            .show(ui, |ui| show_history(ui, assistant, palette, mobile));
+        let editing = ui.memory(|memory| memory.has_focus(input_id(assistant.current())));
+        let edge = if editing {
+            palette.border.lerp_to_gamma(palette.accent, 0.55)
+        } else {
+            palette.border
+        };
+        egui::Frame::new()
+            .fill(palette.sidebar)
+            .stroke(Stroke::new(1.0_f32, edge))
+            .corner_radius(16)
+            .inner_margin(egui::Margin::symmetric(10, 8))
+            .show(ui, |ui| {
+                show_input(ui, assistant, palette, mobile, &mut actions)
+            });
+        ui.add_space(4.0);
+        ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+            ScrollArea::vertical()
+                .id_salt(("assistant-history", assistant.current()))
+                .auto_shrink([false, false])
+                .stick_to_bottom(true)
+                .show(ui, |ui| show_history(ui, assistant, palette, mobile));
+        });
     });
     if hovering_files && assistant.chat().attachments.can_add() {
         ui.painter().rect_stroke(
@@ -83,13 +172,14 @@ pub fn show(
             egui::StrokeKind::Inside,
         );
     }
-    show_undo_dialog(ui.ctx(), assistant, &mut actions);
+    show_undo_dialog(ui.ctx(), assistant, palette, &mut actions);
     actions
 }
 
 fn show_undo_dialog(
     context: &egui::Context,
     assistant: &Assistant,
+    palette: Palette,
     actions: &mut Vec<AssistantAction>,
 ) {
     let id = egui::Id::new(UNDO_CONFIRM_ID);
@@ -97,7 +187,12 @@ fn show_undo_dialog(
         return;
     };
     let mut close = false;
-    let modal = egui::Modal::new(id).show(context, |ui| {
+    let modal = egui::Modal::new(id).frame(
+        egui::Frame::window(&context.style())
+            .fill(palette.sidebar)
+            .stroke(Stroke::new(1.0_f32, palette.border)),
+    ).show(context, |ui| {
+        style_panel(ui, palette);
         ui.set_width((context.screen_rect().width() - 40.0).clamp(160.0, 360.0));
         ui.heading("Undo to this message?");
         ui.label("The workspace will return to its state before this message, including changes made in other chats or by hand. This chat will keep the selected message and remove everything after it.");
@@ -134,7 +229,11 @@ fn show_chats(ui: &mut egui::Ui, assistant: &mut Assistant, palette: Palette, mo
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui
-                .add(egui::Button::new("+ New chat").min_size(egui::vec2(0.0, row_height)))
+                .add(
+                    egui::Button::new(RichText::new("+ New chat").color(palette.accent).strong())
+                        .fill(palette.accent_soft)
+                        .min_size(egui::vec2(0.0, row_height)),
+                )
                 .clicked()
             {
                 assistant.new_chat();
@@ -178,10 +277,12 @@ fn show_chats(ui: &mut egui::Ui, assistant: &mut Assistant, palette: Palette, mo
                             selected = Some(id);
                         }
                         if running {
-                            ui.add(egui::Spinner::new().size(14.0))
+                            ui.add(egui::Spinner::new().size(14.0).color(working_blue(palette)))
                                 .on_hover_text("Working…");
                         } else if queued {
                             small_label(ui, "Queued", palette.muted);
+                        } else if let Some(outcome) = assistant.chats()[id].latest_outcome() {
+                            show_task_outcome(ui, palette, outcome, true);
                         }
                         if assistant.chats()[id].unread {
                             unread_dot(ui);
@@ -239,8 +340,22 @@ fn show_header(
         return;
     }
     ui.horizontal(|ui| {
-        ui.heading("Assistant");
+        egui::Frame::new()
+            .fill(palette.accent_soft)
+            .corner_radius(8)
+            .inner_margin(egui::Margin::symmetric(6, 3))
+            .show(ui, |ui| {
+                ui.label(RichText::new("✦").size(15.0).color(palette.accent));
+            });
+        ui.label(
+            RichText::new("Assistant")
+                .size(16.0)
+                .strong()
+                .color(palette.text),
+        );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.spacing_mut().button_padding.x = 4.0;
+            ui.spacing_mut().item_spacing.x = 2.0;
             if quiet_button(ui, "×", palette.muted)
                 .on_hover_text("Close (Ctrl+J)")
                 .clicked()
@@ -253,7 +368,7 @@ fn show_header(
             {
                 actions.push(AssistantAction::ToggleSettings);
             }
-            if quiet_button(ui, "▱", palette.muted)
+            if quiet_button(ui, "⌫", palette.muted)
                 .on_hover_text("Clear chat")
                 .clicked()
             {
@@ -261,7 +376,9 @@ fn show_header(
             }
             let undo = ui.add_enabled(
                 assistant.can_undo(),
-                egui::Button::new(RichText::new("↶ Undo AI").color(palette.text)).frame(false),
+                egui::Button::new(RichText::new("↶").color(palette.muted))
+                    .frame(false)
+                    .min_size(egui::vec2(28.0, 28.0)),
             );
             if undo
                 .on_hover_text("Restore the workspace to just before the last AI change")
@@ -280,8 +397,9 @@ fn show_settings(
     actions: &mut Vec<AssistantAction>,
 ) {
     egui::Frame::new()
-        .fill(palette.code)
-        .corner_radius(12)
+        .fill(palette.sidebar)
+        .stroke(Stroke::new(1.0_f32, palette.border))
+        .corner_radius(14)
         .inner_margin(egui::Margin::same(12))
         .show(ui, |ui| {
             small_label(ui, "Model", palette.muted);
@@ -323,7 +441,18 @@ fn show_history(ui: &mut egui::Ui, assistant: &mut Assistant, palette: Palette, 
     if assistant.chat().messages.is_empty() && !assistant.chat_is_queued(assistant.current()) {
         show_welcome(ui, assistant, palette, mobile);
     }
+    let mut outcome = None;
     for (idx, message) in assistant.chat().messages.iter().enumerate() {
+        if message.role == Role::User {
+            if let Some(previous) = outcome {
+                show_task_outcome(ui, palette, previous, false);
+            }
+            outcome = if message.reverted {
+                None
+            } else {
+                message.outcome
+            };
+        }
         let target = UndoTarget::Message {
             chat: assistant.current(),
             index: idx,
@@ -334,9 +463,12 @@ fn show_history(ui: &mut egui::Ui, assistant: &mut Assistant, palette: Palette, 
     }
     if assistant.chat_is_running(assistant.current()) {
         ui.horizontal(|ui| {
-            ui.spinner();
-            small_label(ui, "Working…", palette.muted);
+            let blue = working_blue(palette);
+            ui.add(egui::Spinner::new().size(14.0).color(blue));
+            small_label(ui, "Working…", blue);
         });
+    } else if let Some(outcome) = outcome {
+        show_task_outcome(ui, palette, outcome, false);
     }
     let mut remove = None;
     let remove_size = egui::Vec2::splat(if mobile { 38.0 } else { 22.0 });
@@ -363,24 +495,55 @@ fn show_history(ui: &mut egui::Ui, assistant: &mut Assistant, palette: Palette, 
     }
 }
 
+fn show_task_outcome(ui: &mut egui::Ui, palette: Palette, outcome: TaskOutcome, compact: bool) {
+    let (icon, label, color) = match outcome {
+        TaskOutcome::Completed => {
+            let green = if palette.is_dark() {
+                egui::Color32::from_rgb(101, 211, 158)
+            } else {
+                egui::Color32::from_rgb(8, 116, 72)
+            };
+            ("✓", "Completed", green)
+        }
+        TaskOutcome::Failed => ("!", "Failed", palette.danger),
+        TaskOutcome::Stopped => ("■", "Stopped", palette.muted),
+    };
+    if compact {
+        ui.label(RichText::new(icon).strong().color(color))
+            .on_hover_text(label);
+    } else {
+        small_label(ui, &format!("{icon} {label}"), color);
+        ui.add_space(6.0);
+    }
+}
+
 fn show_welcome(ui: &mut egui::Ui, assistant: &mut Assistant, palette: Palette, mobile: bool) {
-    ui.label(
-        RichText::new("Ask me to read, write, organize or restructure your notes and tables.")
-            .color(palette.muted),
-    );
-    ui.add_space(6.0);
+    egui::Frame::new()
+        .fill(palette.accent_soft)
+        .corner_radius(16)
+        .inner_margin(egui::Margin::same(14))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(
+                RichText::new("Work with your notes")
+                    .size(18.0)
+                    .strong()
+                    .color(palette.text),
+            );
+            ui.label(
+                RichText::new("Ask a question or make a change to your workspace.")
+                    .color(palette.muted),
+            );
+        });
+    ui.add_space(5.0);
     for suggestion in SUGGESTIONS {
-        let clicked = if mobile {
-            ui.add(
-                egui::Button::new(suggestion)
-                    .wrap()
-                    .min_size(egui::vec2(ui.available_width(), 40.0)),
-            )
+        if ui
+            .add(egui::Button::new(suggestion).wrap().min_size(egui::vec2(
+                ui.available_width(),
+                if mobile { 40.0 } else { 34.0 },
+            )))
             .clicked()
-        } else {
-            ui.button(suggestion).clicked()
-        };
-        if clicked {
+        {
             assistant.chat_mut().input = suggestion.to_string();
             assistant.focus_input = true;
         }
@@ -422,7 +585,7 @@ fn show_message(
             show_bubble(ui, message, palette.sidebar, palette, footer);
         }
     }
-    ui.add_space(4.0);
+    ui.add_space(6.0);
 }
 
 enum BubbleFooter {
@@ -442,10 +605,18 @@ fn show_bubble(
     palette: Palette,
     footer: BubbleFooter,
 ) {
+    let mut margin = egui::Margin::ZERO;
+    match message.role {
+        Role::User if !matches!(footer, BubbleFooter::None) => margin.left = 18,
+        Role::Assistant => margin.right = 12,
+        _ => {}
+    }
     egui::Frame::new()
         .fill(fill)
-        .corner_radius(12)
-        .inner_margin(egui::Margin::symmetric(10, 7))
+        .stroke(Stroke::new(1.0_f32, palette.border))
+        .corner_radius(15)
+        .inner_margin(egui::Margin::symmetric(12, 8))
+        .outer_margin(margin)
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             if !message.images.is_empty() {
@@ -664,6 +835,7 @@ fn text_format_for(style: &InlineTextStyle, font_size: f32, palette: Palette) ->
     };
     let size = if is_code { font_size - 1.0 } else { font_size };
     let mut format = TextFormat::simple(FontId::new(size, family), palette.text);
+    format.line_height = Some(font_size * 1.42);
     format.italics = style.italic;
     if style.strikethrough {
         format.strikethrough = Stroke::new(1.0_f32, palette.muted);
@@ -689,76 +861,66 @@ fn show_input(
         && ui.input_mut(|input| {
             !input.modifiers.shift && input.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
         });
-    let hint = if mobile {
-        "Ask about your notes…"
+    let status = assistant.quota.as_ref().map_or_else(
+        || {
+            if mobile || cfg!(target_os = "android") {
+                "Uses paired computer’s Codex plan".to_owned()
+            } else {
+                "Uses your Codex plan".to_owned()
+            }
+        },
+        |quota| quota.compact_label(),
+    );
+    let color = if assistant
+        .quota
+        .as_ref()
+        .is_some_and(|quota| quota.remaining_percent <= 10.0)
+    {
+        palette.danger
     } else {
-        "Ask about your notes…  (Enter to send, Shift+Enter for a new line)"
+        palette.muted
     };
+    small_label(ui, &status, color);
+    let button_height = if mobile { 38.0 } else { 26.0 };
     let send = ui
-        .horizontal_wrapped(|ui| {
-            let send = ui
-                .add_enabled(assistant.can_submit(), primary_button("Send", palette))
+        .horizontal(|ui| {
+            let attach = ui.add_enabled(
+                assistant.chat().attachments.can_add(),
+                egui::Button::new("Add image").min_size(egui::vec2(0.0, button_height)),
+            );
+            if attach
+                .on_hover_text(format!(
+                    "Choose images or drop them onto the panel. Up to {MAX_IMAGES} per message."
+                ))
                 .clicked()
-                || submit;
+            {
+                assistant.chat_mut().attachments.pick(ui.ctx());
+            }
             if assistant.chat_is_running(assistant.current())
                 && ui
-                    .add(egui::Button::new("■ Stop").min_size(egui::vec2(0.0, 38.0)))
+                    .add(egui::Button::new("Stop").min_size(egui::vec2(0.0, button_height)))
                     .clicked()
             {
                 actions.push(AssistantAction::Stop);
             }
-            let attach = ui.add_enabled(
-                assistant.chat().attachments.can_add(),
-                egui::Button::new("Add image")
-                    .min_size(egui::vec2(0.0, if mobile { 38.0 } else { 0.0 })),
-            );
-            if attach
-            .on_hover_text(format!(
-                "Choose an image or drop images onto the assistant. Up to {MAX_IMAGES} per message."
-            ))
-            .clicked()
-        {
-                assistant.chat_mut().attachments.pick(ui.ctx());
-        }
-            if assistant.chat().attachments.is_loading() {
-                ui.spinner();
-            }
-            let status = assistant.quota.as_ref().map_or_else(
-                || {
-                    if mobile || cfg!(target_os = "android") {
-                        "Uses paired computer’s Codex plan".to_owned()
-                    } else {
-                        "Uses your Codex plan".to_owned()
-                    }
-                },
-                |quota| quota.compact_label(),
-            );
-            let color = if assistant
-                .quota
-                .as_ref()
-                .is_some_and(|quota| quota.remaining_percent <= 10.0)
-            {
-                palette.danger
-            } else {
-                palette.muted
-            };
-            small_label(ui, &status, color);
-            send
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().interact_size.y = button_height;
+                let send = ui.add_enabled(assistant.can_submit(), primary_button("Send", palette));
+                if mobile {
+                    send.clicked()
+                } else {
+                    send.on_hover_text("Enter to send · Shift+Enter for a new line")
+                        .clicked()
+                }
+            })
+            .inner
+                || submit
         })
         .inner;
     if send {
         actions.push(AssistantAction::Send);
     }
-    let response = ui.add(
-        TextEdit::multiline(&mut assistant.chat_mut().input)
-            .id(id)
-            .desired_rows(2)
-            .desired_width(f32::INFINITY)
-            .hint_text(hint),
-    );
-    if std::mem::take(&mut assistant.focus_input) || send {
-        response.request_focus();
-    }
+    ui.separator();
     let mut remove = None;
     if !assistant.chat().attachments.is_empty() {
         ui.horizontal_wrapped(|ui| {
@@ -786,6 +948,24 @@ fn show_input(
     if let Some(error) = &assistant.chat().attachments.error {
         ui.label(RichText::new(error).small().color(palette.danger));
     }
+    if assistant.chat().attachments.is_loading() {
+        ui.horizontal(|ui| {
+            ui.add(egui::Spinner::new().size(13.0).color(working_blue(palette)));
+            small_label(ui, "Preparing image…", palette.muted);
+        });
+    }
+    let response = ui.add(
+        TextEdit::multiline(&mut assistant.chat_mut().input)
+            .id(id)
+            .frame(false)
+            .desired_rows(2)
+            .desired_width(f32::INFINITY)
+            .text_color(palette.text)
+            .hint_text(RichText::new("Message the assistant…").color(palette.muted)),
+    );
+    if std::mem::take(&mut assistant.focus_input) || send {
+        response.request_focus();
+    }
 }
 
 fn show_preview(ui: &mut egui::Ui, preview: &ImagePreview, edge: f32) {
@@ -803,6 +983,61 @@ fn show_preview(ui: &mut egui::Ui, preview: &ImagePreview, edge: f32) {
 mod tests {
     use super::*;
     use crate::assistant::{CodexQuota, PageContext, attachments::validate_jpeg, runner};
+
+    #[test]
+    fn messages_and_composer_keep_their_visual_order_at_narrow_widths() {
+        for mobile in [false, true] {
+            let context = egui::Context::default();
+            crate::ui::mobile::set_mobile_mode(&context, mobile);
+            let mut assistant = Assistant::default();
+            assistant.note(Role::User, "Summarize the page.");
+            assistant.note(Role::Assistant, "The summary is ready.\n\n- First action");
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(if mobile { 320.0 } else { 600.0 }, 520.0),
+                )),
+                ..Default::default()
+            };
+            let output = context.run(input, |context| {
+                if mobile {
+                    egui::CentralPanel::default().show(context, |ui| {
+                        show(ui, &mut assistant, Palette::new(false));
+                    });
+                } else {
+                    egui::SidePanel::right("assistant")
+                        .exact_width(250.0)
+                        .show(context, |ui| {
+                            show(ui, &mut assistant, Palette::new(true));
+                        });
+                }
+            });
+            let y = |label: &str| {
+                output
+                    .shapes
+                    .iter()
+                    .find_map(|shape| match &shape.shape {
+                        egui::Shape::Text(text) if text.galley.text() == label => {
+                            let center = text.pos + text.galley.size() * 0.5;
+                            shape.clip_rect.contains(center).then_some(center.y)
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| panic!("Missing visible label: {label}"))
+            };
+            let positions = [
+                y("Summarize the page."),
+                y("The summary is ready."),
+                y("First action"),
+                y("Message the assistant…"),
+                y("Send"),
+            ];
+            assert!(
+                positions.windows(2).all(|pair| pair[0] < pair[1]),
+                "mobile={mobile}, label positions={positions:?}"
+            );
+        }
+    }
 
     #[test]
     fn chat_list_shows_unread_replies_and_opens_the_selected_chat() {
@@ -955,6 +1190,10 @@ mod tests {
             }
         };
         wait_for_completion(&mut assistant);
+        assert_eq!(
+            assistant.chat().latest_outcome(),
+            Some(TaskOutcome::Completed)
+        );
         assistant.start_next(&context, directory.path(), |request| {
             assert_eq!(request.model, "gpt-6.1-terra");
             assert!(request.prompt.contains("Active page: id=2"));
@@ -966,6 +1205,7 @@ mod tests {
             })
         });
         wait_for_completion(&mut assistant);
+        assert_eq!(assistant.chat().latest_outcome(), Some(TaskOutcome::Failed));
         assistant.start_next(&context, directory.path(), |request| {
             assert_eq!(request.model, "gpt-6.2-sol");
             assert!(request.prompt.contains("Active page: id=3"));

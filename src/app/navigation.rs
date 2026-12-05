@@ -59,6 +59,7 @@ impl NoteonApp {
                 .is_some_and(|page| page.trashed_by.is_none())
             && !self.pending_documents.values().any(|(page, _)| *page == id)
         {
+            self.flush(true);
             self.request_document(id, None);
         }
     }

@@ -547,26 +547,33 @@ impl PageActions<'_> {
                         ui.close_menu();
                     }
                     if !page.is_database {
-                        let collapse_id = egui::Id::new(("page-properties-collapsed", page.id));
-                        let is_collapsed = ui
-                            .ctx()
-                            .data_mut(|d| {
-                                d.get_persisted::<bool>(collapse_id)
-                                    .or_else(|| d.get_temp::<bool>(collapse_id))
-                            })
-                            .unwrap_or(false);
-                        let toggle_label = if is_collapsed {
-                            "👁  Özellikleri göster"
+                        if crate::ui::mobile::is_mobile(ui.ctx()) {
+                            if ui.button("👁  Özellikleri göster").clicked() {
+                                crate::ui::page_properties::open_mobile_sheet(ui.ctx(), page.id);
+                                ui.close_menu();
+                            }
                         } else {
-                            "👁  Özellikleri gizle"
-                        };
-                        if ui.button(toggle_label).clicked() {
-                            let new_state = !is_collapsed;
-                            ui.ctx().data_mut(|d| {
-                                d.insert_temp(collapse_id, new_state);
-                                d.insert_persisted(collapse_id, new_state);
-                            });
-                            ui.close_menu();
+                            let collapse_id = egui::Id::new(("page-properties-collapsed", page.id));
+                            let is_collapsed = ui
+                                .ctx()
+                                .data_mut(|d| {
+                                    d.get_persisted::<bool>(collapse_id)
+                                        .or_else(|| d.get_temp::<bool>(collapse_id))
+                                })
+                                .unwrap_or(false);
+                            let toggle_label = if is_collapsed {
+                                "👁  Özellikleri göster"
+                            } else {
+                                "👁  Özellikleri gizle"
+                            };
+                            if ui.button(toggle_label).clicked() {
+                                let new_state = !is_collapsed;
+                                ui.ctx().data_mut(|d| {
+                                    d.insert_temp(collapse_id, new_state);
+                                    d.insert_persisted(collapse_id, new_state);
+                                });
+                                ui.close_menu();
+                            }
                         }
                     }
                     if can_find && ui.button("🔍  Sayfada ara\tCtrl + F").clicked() {
@@ -900,26 +907,33 @@ fn title(
                 changed = true;
                 ui.close_menu();
             }
-            let collapse_id = egui::Id::new(("page-properties-collapsed", page.id));
-            let is_collapsed = ui
-                .ctx()
-                .data_mut(|d| {
-                    d.get_persisted::<bool>(collapse_id)
-                        .or_else(|| d.get_temp::<bool>(collapse_id))
-                })
-                .unwrap_or(false);
-            let toggle_label = if is_collapsed {
-                "👁  Özellikleri göster"
+            if crate::ui::mobile::is_mobile(ui.ctx()) {
+                if ui.button("👁  Özellikleri göster").clicked() {
+                    crate::ui::page_properties::open_mobile_sheet(ui.ctx(), page.id);
+                    ui.close_menu();
+                }
             } else {
-                "👁  Özellikleri gizle"
-            };
-            if ui.button(toggle_label).clicked() {
-                let new_state = !is_collapsed;
-                ui.ctx().data_mut(|d| {
-                    d.insert_temp(collapse_id, new_state);
-                    d.insert_persisted(collapse_id, new_state);
-                });
-                ui.close_menu();
+                let collapse_id = egui::Id::new(("page-properties-collapsed", page.id));
+                let is_collapsed = ui
+                    .ctx()
+                    .data_mut(|d| {
+                        d.get_persisted::<bool>(collapse_id)
+                            .or_else(|| d.get_temp::<bool>(collapse_id))
+                    })
+                    .unwrap_or(false);
+                let toggle_label = if is_collapsed {
+                    "👁  Özellikleri göster"
+                } else {
+                    "👁  Özellikleri gizle"
+                };
+                if ui.button(toggle_label).clicked() {
+                    let new_state = !is_collapsed;
+                    ui.ctx().data_mut(|d| {
+                        d.insert_temp(collapse_id, new_state);
+                        d.insert_persisted(collapse_id, new_state);
+                    });
+                    ui.close_menu();
+                }
             }
             if ui.button("🔍  Sayfada ara\tCtrl + F").clicked() {
                 intents.push(Intent::FindInPage);

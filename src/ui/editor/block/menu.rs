@@ -1,6 +1,6 @@
 use eframe::egui::{self, Rect, RichText, Sense, Ui, vec2};
 
-use crate::domain::model::{Block, BlockId, BlockKind, DropPlacement};
+use crate::domain::model::{Block, BlockId, BlockKind};
 use crate::worker::Action;
 
 use crate::ui::text;
@@ -66,85 +66,14 @@ pub(super) fn show_menu(
     );
     let handle = handle
         .on_hover_text("Block menu · Drag to move · Hold Shift to drop above or below all columns");
-    if handle.drag_started() {
+    if handle.drag_started_by(egui::PointerButton::Primary) {
         let payload_blocks = if selected && !selected_blocks.is_empty() {
             selected_blocks.to_vec()
         } else {
             vec![block.id]
         };
         handle.dnd_set_drag_payload((block.page_id, payload_blocks));
-    }
-    let hover_payload = row_response
-        .dnd_hover_payload::<(i64, Vec<i64>)>()
-        .map(|p| (p.0, p.1.clone()))
-        .or_else(|| {
-            row_response
-                .dnd_hover_payload::<(i64, i64)>()
-                .map(|p| (p.0, vec![p.1]))
-        });
-
-    if let Some((page_id, source_blocks)) = hover_payload
-        && page_id == block.page_id
-        && !source_blocks.contains(&block.id)
-        && let Some(pointer) = ui.ctx().pointer_interact_pos()
-    {
-        let side_zone = rect.width() * 0.22;
-        let placement = if !mobile && pointer.x <= rect.left() + side_zone {
-            DropPlacement::Left
-        } else if !mobile && pointer.x >= rect.right() - side_zone {
-            DropPlacement::Right
-        } else if block.column_group.is_some() && !ui.input(|input| input.modifiers.shift) {
-            if pointer.y < rect.center().y {
-                DropPlacement::BeforeInColumn
-            } else {
-                DropPlacement::AfterInColumn
-            }
-        } else if pointer.y < rect.center().y {
-            DropPlacement::Before
-        } else {
-            DropPlacement::After
-        };
-        let preview = match placement {
-            DropPlacement::Before | DropPlacement::BeforeInColumn => {
-                Rect::from_min_max(rect.left_top(), rect.right_top() + vec2(0.0, 3.0))
-            }
-            DropPlacement::After | DropPlacement::AfterInColumn => {
-                Rect::from_min_max(rect.left_bottom() - vec2(0.0, 3.0), rect.right_bottom())
-            }
-            DropPlacement::Left => {
-                Rect::from_min_max(rect.left_top(), rect.left_bottom() + vec2(side_zone, 0.0))
-            }
-            DropPlacement::Right => {
-                Rect::from_min_max(rect.right_top() - vec2(side_zone, 0.0), rect.right_bottom())
-            }
-        };
-        ui.painter().rect_filled(
-            preview,
-            4.0,
-            if mobile {
-                palette.accent
-            } else {
-                palette.accent_soft
-            },
-        );
-
-        let release_payload = row_response
-            .dnd_release_payload::<(i64, Vec<i64>)>()
-            .map(|p| (p.0, p.1.clone()))
-            .or_else(|| {
-                row_response
-                    .dnd_release_payload::<(i64, i64)>()
-                    .map(|p| (p.0, vec![p.1]))
-            });
-
-        if let Some((page, sources)) = release_payload {
-            intents.push(Intent::Action(Action::ArrangeBlocks {
-                page,
-                sources,
-                target: block.id,
-                placement,
-            }));
-        }
+        ui.ctx().request_repaint();
     }
     let is_page_link = block.kind == BlockKind::Text && block.content.trim_start().starts_with('↗');
     let file_link_data = if block.kind == BlockKind::Text && !is_page_link {

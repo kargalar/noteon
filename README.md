@@ -69,7 +69,11 @@ The APK is created at `mobile/app/build/outputs/apk/debug/app-debug.apk` and sup
 1. Connect the computer and phone to the same local network. Keep Noteon open on both.
 2. In Windows Noteon, open **Sync** and tick the pages to share. A selected page includes its subpages and database records.
 3. Click **Pair a device**. On Android, open **Sync → Scan QR code** and point the camera at the code. The scanner can also open an image of the QR code.
-4. The first sync copies the selected pages. Afterward, Noteon reconnects automatically and checks every 15 seconds. It sends changed pages and any attachments the other device still needs.
+4. The first sync copies the selected pages. Afterward, Noteon checks about every 15 seconds while the phone app is active and schedules a background check every 30 minutes. Android can defer background checks. Noteon sends changed pages and any attachments the other device still needs.
+
+After pairing, closing the Windows window leaves sync running in the notification area. From the Noteon icon, choose **Open Noteon** or **Stop sync and exit**. The computer needs to be awake and on the same local network as the phone.
+
+In **Workspace settings → Data**, turn on **Start in the background when I sign in to Windows** to start Noteon in the notification area at sign-in. The setting is off by default.
 
 Edits work in both directions. From Android, mark a new phone page in **Share phone pages** to add it to the Windows sync scope. Manage the ongoing scope in Windows. Clearing a selection keeps the existing copies and stops future changes from syncing unless an ancestor is still selected.
 

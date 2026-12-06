@@ -1,5 +1,7 @@
 ﻿#[cfg(target_os = "android")]
 pub mod android;
+#[cfg(windows)]
+pub mod login_startup;
 pub(crate) mod touch;
 
 #[cfg(target_os = "android")]

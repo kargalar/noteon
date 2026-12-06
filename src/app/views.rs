@@ -1258,6 +1258,10 @@ impl NoteonApp {
     }
 
     fn show_settings(&mut self, context: &egui::Context, palette: Palette) -> Vec<Intent> {
+        #[cfg(windows)]
+        if !self.settings_open {
+            self.login_startup = None;
+        }
         let mut intents = Vec::new();
         let mut settings_open = self.settings_open;
         let screen = context.screen_rect();
@@ -1659,6 +1663,23 @@ impl NoteonApp {
                     });
             }
         } else {
+            #[cfg(windows)]
+            if !mobile {
+                let enabled = self.login_startup.get_or_insert_with(|| {
+                    crate::platform::login_startup::enabled().unwrap_or(false)
+                });
+                let mut requested = *enabled;
+                if ui.checkbox(&mut requested, "Start in the background when I sign in to Windows")
+                    .on_hover_text("Open Noteon from the notification area.")
+                    .changed()
+                {
+                    match crate::platform::login_startup::set_enabled(requested) {
+                        Ok(()) => *enabled = requested,
+                        Err(error) => self.error = Some(format!("Could not update Windows startup: {error}")),
+                    }
+                }
+                ui.separator();
+            }
             ui.label(
                 RichText::new("Your data stays on this device.")
                     .size(21.0)

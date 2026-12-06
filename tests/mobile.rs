@@ -374,10 +374,9 @@ fn mobile_table_holding_a_column_header_opens_its_editor() {
         );
         frame(Vec::new(), 1.4);
         let (held, _) = frame(Vec::new(), 1.45);
-        assert_eq!(
+        assert!(
             collect_text_rects(&held, "Column width").is_empty(),
-            sort_key == "101",
-            "{header} should wait for release when it can be dragged"
+            "{header} should wait for release so it can be dragged"
         );
         let (_, release) = frame(
             vec![
@@ -427,29 +426,10 @@ fn mobile_table_holding_a_column_header_opens_its_editor() {
             "{header} should save the new width"
         );
 
-        let (mut output, _) = frame(Vec::new(), 2.0);
+        let (output, _) = frame(Vec::new(), 2.0);
         if sort_key == "101" {
-            let name = collect_text_rects(&output, "Status")[0].center();
-            for (index, event) in click_events(name).into_iter().enumerate() {
-                frame(vec![event], 2.1 + index as f64 * 0.05);
-            }
-            frame(vec![Event::Text(" updated".into())], 2.3);
-            let (edited, intents) = frame(
-                vec![Event::Key {
-                    key: egui::Key::Enter,
-                    physical_key: None,
-                    pressed: true,
-                    repeat: false,
-                    modifiers: Modifiers::NONE,
-                }],
-                2.35,
-            );
-            assert!(intents.iter().any(|intent| matches!(
-                intent,
-                Intent::Action(Action::RenameDatabaseProperty { property: 101, name })
-                    if name.contains("updated")
-            )));
-            output = edited;
+            assert!(collect_text_rects(&output, "Status").is_empty());
+            assert!(!collect_text_rects(&output, "Rename").is_empty());
         }
         let sort = collect_text_rects(&output, "▼  Sort descending")[0].center();
         let mut sort_intents = Vec::new();
@@ -461,6 +441,49 @@ fn mobile_table_holding_a_column_header_opens_its_editor() {
             Intent::Action(Action::SetDatabaseSort { page: 1, key, descending: true })
                 if key == sort_key
         )));
+        if sort_key == "101" {
+            frame(
+                vec![
+                    Event::PointerMoved(pos),
+                    Event::PointerButton {
+                        pos,
+                        button: PointerButton::Secondary,
+                        pressed: true,
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+                2.7,
+            );
+            let (output, _) = frame(
+                vec![Event::PointerButton {
+                    pos,
+                    button: PointerButton::Secondary,
+                    pressed: false,
+                    modifiers: Modifiers::NONE,
+                }],
+                2.75,
+            );
+            let rename = collect_text_rects(&output, "Rename")[0].center();
+            for (index, event) in click_events(rename).into_iter().enumerate() {
+                frame(vec![event], 2.8 + index as f64 * 0.05);
+            }
+            frame(vec![Event::Text(" updated".into())], 3.0);
+            let (_, intents) = frame(
+                vec![Event::Key {
+                    key: egui::Key::Enter,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                }],
+                3.05,
+            );
+            assert!(intents.iter().any(|intent| matches!(
+                intent,
+                Intent::Action(Action::RenameDatabaseProperty { property: 101, name })
+                    if name.contains("updated")
+            )));
+        }
     }
 }
 
@@ -540,10 +563,11 @@ fn mobile_table_property_drag_requires_a_hold_and_reorders_across_visible_and_of
         assert!(drag_intents.is_empty());
         assert!(collect_text_rects(&dragged, "Column width").is_empty());
         if hold {
-            assert_eq!(
-                collect_text_rects(&dragged, "◌  Status")[0].left(),
-                status.left()
-            );
+            if reverse {
+                assert!(collect_text_rects(&dragged, "◌  Status")[0].left() > status.left());
+            } else {
+                assert!(collect_text_rects(&dragged, "◌  Status").is_empty());
+            }
         }
         if scroll {
             for step in 0..24 {
@@ -1912,9 +1936,12 @@ fn mobile_editor_shows_header_actions_stacks_columns_and_evaluates_number_on_blu
         !collect_text_rects(&output, "🖼  Kapak ekle").is_empty(),
         "mobile page header must show 🖼  Kapak ekle without hover"
     );
+    let props_header = *collect_text_rects(&output, "▸  PROPERTIES  ·  1")
+        .first()
+        .expect("collapsed mobile properties header");
     assert!(
-        !collect_text_rects(&output, "+  Add property").is_empty(),
-        "mobile page properties must show +  Add property without hover"
+        collect_text_rects(&output, "+  Add property").is_empty(),
+        "mobile page properties must stay collapsed inline until tapped"
     );
 
     // Multi-column blocks stack vertically on mobile instead of crushing side-by-side.
@@ -1929,14 +1956,24 @@ fn mobile_editor_shows_header_actions_stacks_columns_and_evaluates_number_on_blu
         "mobile editor must stack multi-column blocks vertically (left={left_rect:?}, right={right_rect:?})"
     );
 
-    // Focus the number property input ("Empty (number)"), type "500+20", then blur by tapping the page title.
-    let value_pos = collect_text_rects(&output, "Empty (number)")
+    // Tap the collapsed properties header to open the bottom sheet.
+    for event in click_events(props_header.center()) {
+        run_editor_frame(&context, vec![event], &mut editor);
+    }
+    let (sheet_output, _) = run_editor_frame(&context, Vec::new(), &mut editor);
+    assert!(
+        !collect_text_rects(&sheet_output, "+  Add property").is_empty(),
+        "mobile properties bottom sheet must show +  Add property without hover"
+    );
+
+    // Focus the number property input ("Empty (number)"), type "500+20", then blur by tapping the sheet header.
+    let value_pos = collect_text_rects(&sheet_output, "Empty (number)")
         .first()
         .expect("Price empty number hint")
         .center();
-    let title_pos = collect_text_rects(&output, "Mobile Note")
+    let blur_pos = collect_text_rects(&sheet_output, "PROPERTIES  ·  1")
         .first()
-        .expect("Mobile Note page title")
+        .expect("properties bottom sheet header")
         .center();
     for event in click_events(value_pos) {
         run_editor_frame(&context, vec![event], &mut editor);
@@ -1948,7 +1985,7 @@ fn mobile_editor_shows_header_actions_stacks_columns_and_evaluates_number_on_blu
     );
 
     let mut blur_intents = Vec::new();
-    for event in click_events(title_pos) {
+    for event in click_events(blur_pos) {
         let (_, frame_intents) = run_editor_frame(&context, vec![event], &mut editor);
         blur_intents.extend(frame_intents);
     }
@@ -2116,7 +2153,7 @@ fn mobile_sidebar_scrolls_large_move_menu_without_laying_out_every_destination()
 fn mobile_page_properties_stay_compact_and_whole_page_scrolls() {
     let context = mobile_context();
     let mut page = make_page(1, None, "Scrollable Mobile Page", 0);
-    page.block_count = 20;
+    page.block_count = 40;
     let properties = vec![
         PageProperty {
             id: 1,
@@ -2156,7 +2193,7 @@ fn mobile_page_properties_stay_compact_and_whole_page_scrolls() {
     ];
     let mut outline = Vec::new();
     let mut blocks = Vec::new();
-    for idx in 0..20 {
+    for idx in 0..page.block_count {
         let content = format!("Block {idx}");
         outline.push(BlockStub {
             id: (idx + 1) as i64,
@@ -2206,17 +2243,21 @@ fn mobile_page_properties_stay_compact_and_whole_page_scrolls() {
     assert_eq!(title_rects.len(), 2, "breadcrumb and page title");
     let breadcrumb_rect = title_rects[0];
     let title_y_before = title_rects[1].min.y;
-    let props_header_y = collect_text_rects(&output, "▾  PROPERTIES  ·  5")
+    let props_header_rect = *collect_text_rects(&output, "▸  PROPERTIES  ·  5")
         .first()
-        .expect("properties header")
-        .min
-        .y;
+        .expect("collapsed mobile properties header");
+    let props_header_y = props_header_rect.min.y;
+    assert!(
+        collect_text_rects(&output, "Alice").is_empty()
+            && collect_text_rects(&output, "+  Add property").is_empty(),
+        "mobile page properties must stay collapsed inline"
+    );
     let first_block_rect = *collect_text_rects(&output, "Block 0")
         .first()
         .expect("Block 0");
     assert!(
-        first_block_rect.min.y - props_header_y < 300.0,
-        "5 mobile properties + Created + Add must stay compact (<300px), got {}",
+        first_block_rect.min.y - props_header_y < 80.0,
+        "collapsed mobile properties header must stay compact (<80px), got {}",
         first_block_rect.min.y - props_header_y
     );
     assert!(
@@ -2225,9 +2266,67 @@ fn mobile_page_properties_stay_compact_and_whole_page_scrolls() {
         first_block_rect.min.y
     );
 
+    // Tapping the collapsed properties header opens them in a bottom sheet without expanding inline.
+    for event in click_events(props_header_rect.center()) {
+        run_editor_frame(&context, vec![event], &mut editor);
+    }
+    let (sheet_output, _) = run_editor_frame(&context, Vec::new(), &mut editor);
+    let sheet_title = *collect_text_rects(&sheet_output, "PROPERTIES  ·  5")
+        .first()
+        .expect("bottom sheet properties header");
+    assert!(
+        sheet_title.min.y > 200.0,
+        "properties bottom sheet must be anchored near the bottom of the screen, got y={}",
+        sheet_title.min.y
+    );
+    assert!(
+        !collect_text_rects(&sheet_output, "Alice").is_empty()
+            && !collect_text_rects(&sheet_output, "+  Add property").is_empty(),
+        "properties bottom sheet must show property rows and add button"
+    );
+    let block_y_while_open = collect_text_rects(&sheet_output, "Block 0")
+        .first()
+        .expect("Block 0")
+        .min
+        .y;
+    assert!(
+        (block_y_while_open - first_block_rect.min.y).abs() < 1.0,
+        "opening the mobile properties bottom sheet must not expand inline properties"
+    );
+
+    // Close the bottom sheet via its close button.
+    let close_pos = collect_text_rects(&sheet_output, "✕")
+        .into_iter()
+        .find(|rect| (rect.center().y - sheet_title.center().y).abs() < 24.0)
+        .expect("bottom sheet close button")
+        .center();
+    for event in click_events(close_pos) {
+        run_editor_frame(&context, vec![event], &mut editor);
+    }
+    let (closed_output, _) = run_editor_frame(&context, Vec::new(), &mut editor);
+    assert!(
+        collect_text_rects(&closed_output, "Alice").is_empty(),
+        "closing the bottom sheet must hide property rows"
+    );
+
+    // Re-open and close by tapping the dimmed backdrop above the sheet.
+    for event in click_events(props_header_rect.center()) {
+        run_editor_frame(&context, vec![event], &mut editor);
+    }
+    let (reopened_output, _) = run_editor_frame(&context, Vec::new(), &mut editor);
+    assert!(!collect_text_rects(&reopened_output, "Alice").is_empty());
+    for event in click_events(Pos2::new(195.0, 80.0)) {
+        run_editor_frame(&context, vec![event], &mut editor);
+    }
+    let (after_backdrop, _) = run_editor_frame(&context, Vec::new(), &mut editor);
+    assert!(
+        collect_text_rects(&after_backdrop, "Alice").is_empty(),
+        "tapping backdrop must dismiss the properties bottom sheet"
+    );
+
     // Swipe upward starting over the properties area to scroll the whole page.
     let swipe_x = 180.0;
-    let start_y = (props_header_y + 150.0).min(first_block_rect.min.y - 10.0);
+    let start_y = (props_header_y + 150.0).min(first_block_rect.min.y + 40.0);
     run_editor_frame(
         &context,
         vec![
@@ -2270,17 +2369,17 @@ fn mobile_page_properties_stay_compact_and_whole_page_scrolls() {
     );
 
     // Focus a block TextEdit and swipe vertically over it to confirm focused TextEdit doesn't block scrolling.
-    let block_pos = collect_text_rects(&scrolled_output, "Block 4")
+    let block_pos = collect_text_rects(&scrolled_output, "Block 10")
         .first()
-        .expect("Block 4")
+        .expect("Block 10")
         .center();
     for event in click_events(block_pos) {
         run_editor_frame(&context, vec![event], &mut editor);
     }
     let (focused_out, _) = run_editor_frame(&context, Vec::new(), &mut editor);
-    let block4_y_before = collect_text_rects(&focused_out, "Block 4")
+    let block4_y_before = collect_text_rects(&focused_out, "Block 10")
         .first()
-        .expect("Block 4 before focused swipe")
+        .expect("Block 10 before focused swipe")
         .min
         .y;
     run_editor_frame(
@@ -2314,7 +2413,7 @@ fn mobile_page_properties_stay_compact_and_whole_page_scrolls() {
         &mut editor,
     );
     let (after_focused_swipe, _) = run_editor_frame(&context, Vec::new(), &mut editor);
-    let block4_moved_up = collect_text_rects(&after_focused_swipe, "Block 4")
+    let block4_moved_up = collect_text_rects(&after_focused_swipe, "Block 10")
         .first()
         .is_none_or(|r| r.min.y < block4_y_before - 100.0);
     assert!(

@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{LazyLock, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
@@ -45,6 +45,9 @@ static PICKER: Mutex<Option<mpsc::SyncSender<Option<PathBuf>>>> = Mutex::new(Non
 static VIDEO_PREVIEWS: LazyLock<Mutex<HashMap<String, Option<VideoPreviewInfo>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 static ACTIVE: AtomicBool = AtomicBool::new(false);
+static BACKGROUND_TOKEN: AtomicI64 = AtomicI64::new(0);
+static BACKGROUND_IDLE: AtomicBool = AtomicBool::new(false);
+static SYNC_WORKER: Mutex<Option<mpsc::Sender<crate::worker::Request>>> = Mutex::new(None);
 static KEYBOARD: AtomicBool = AtomicBool::new(false);
 static KEYBOARD_HIDDEN: AtomicBool = AtomicBool::new(false);
 static WINDOW_INSETS: Mutex<[i32; 4]> = Mutex::new([0; 4]);
@@ -59,6 +62,7 @@ pub fn android_main(app: AndroidApp) {
     }
     *CONTEXT.lock().unwrap() = None;
     *BRIDGE.lock().unwrap() = None;
+    ACTIVE.store(false, Ordering::Release);
 }
 
 fn run(app: AndroidApp) -> std::result::Result<(), Box<dyn std::error::Error>> {
@@ -124,7 +128,73 @@ fn wake() {
 }
 
 pub fn is_active() -> bool {
-    ACTIVE.load(Ordering::Relaxed)
+    ACTIVE.load(Ordering::Acquire)
+}
+
+pub(crate) fn schedule_background_sync(paired: bool) {
+    call(|env, activity| {
+        env.call_method(
+            activity,
+            "setBackgroundSync",
+            "(Z)V",
+            &[JValue::Bool(paired.into())],
+        )
+        .map(|_| ())
+    });
+}
+
+pub(crate) fn set_background_idle(idle: bool) {
+    BACKGROUND_IDLE.store(idle, Ordering::Release);
+}
+
+pub(crate) fn set_sync_worker(worker: Option<mpsc::Sender<crate::worker::Request>>) {
+    set_background_idle(false);
+    *SYNC_WORKER.lock().unwrap() = worker;
+}
+
+pub(crate) fn background_sync_allowed(token: i64) -> bool {
+    token != 0 && BACKGROUND_TOKEN.load(Ordering::Acquire) == token && !is_active()
+}
+
+pub(crate) fn background_apply_ready(token: i64) -> bool {
+    background_sync_allowed(token) && BACKGROUND_IDLE.load(Ordering::Acquire)
+}
+
+pub(crate) fn background_apply(
+    workspace: &Path,
+    updates: Vec<crate::storage::sync_data::Update>,
+    token: i64,
+) -> Result<Vec<crate::storage::sync_data::Applied>> {
+    let worker = SYNC_WORKER.lock().unwrap().clone();
+    let Some(worker) = worker else {
+        let bridge = BRIDGE.lock().unwrap();
+        if bridge.is_some() || !background_sync_allowed(token) {
+            return Err(Error::WorkerUnavailable);
+        }
+        return crate::storage::Repository::open_fast(workspace)?
+            .apply_sync_batch(workspace.parent().ok_or(Error::DataDirectory)?, updates)
+            .map(|batch| batch.results);
+    };
+    if !background_apply_ready(token) {
+        return Err(Error::Invalid(
+            "The workspace is busy. Sync will retry.".into(),
+        ));
+    }
+    let timeout = Duration::from_secs(15);
+    let (reply, result) = mpsc::sync_channel(1);
+    worker
+        .send(crate::worker::Request::Sync(Box::new(
+            crate::sync::ApplyJob {
+                updates,
+                reply,
+                expires: Instant::now() + timeout,
+                background_token: Some(token),
+            },
+        )))
+        .map_err(|_| Error::WorkerUnavailable)?;
+    result
+        .recv_timeout(timeout)
+        .map_err(|_| Error::WorkerUnavailable)?
 }
 
 pub fn finish() {
@@ -477,8 +547,43 @@ extern "system" fn Java_com_kargalar_noteon_NoteonActivity_nativeState(
     _: JObject,
     active: jboolean,
 ) {
-    ACTIVE.store(active != 0, Ordering::Relaxed);
-    wake();
+    ACTIVE.store(active != 0, Ordering::Release);
+    if let Some(context) = CONTEXT.lock().unwrap().as_ref() {
+        context.request_repaint();
+    }
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_com_kargalar_noteon_BackgroundSyncJob_nativeToken(
+    _: JNIEnv,
+    _: JObject,
+    token: jlong,
+    active: jboolean,
+) {
+    if active != 0 {
+        BACKGROUND_TOKEN.store(token, Ordering::Release);
+    } else {
+        let _ = BACKGROUND_TOKEN.compare_exchange(token, 0, Ordering::AcqRel, Ordering::Acquire);
+    }
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_com_kargalar_noteon_BackgroundSyncJob_nativeSync(
+    mut env: JNIEnv,
+    _: JObject,
+    directory: JString,
+    token: jlong,
+) {
+    let Ok(directory) = env.get_string(&directory) else {
+        return;
+    };
+    let directory = PathBuf::from(String::from(directory));
+    if let Err(error) =
+        crate::sync::run_background_mobile(&directory.join(crate::config::DATABASE_FILE), token)
+        && background_sync_allowed(token)
+    {
+        log::debug!("Background sync: {error}");
+    }
 }
 
 #[unsafe(no_mangle)]

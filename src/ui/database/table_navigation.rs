@@ -30,7 +30,7 @@ impl TableNavigation {
         ui: &Ui,
         data: &DatabaseData,
         rows: &[&DatabaseRow],
-        properties: &[&DatabaseProperty],
+        columns: &[Option<i64>],
         busy: bool,
         drafts: &mut Drafts<'_>,
     ) -> Self {
@@ -64,7 +64,8 @@ impl TableNavigation {
         }
         // A submitted number must be valid before leaving its cell or creating a record.
         if let Some(property) = current.target.property
-            && properties
+            && data
+                .properties
                 .iter()
                 .any(|item| item.id == property && item.kind == "number")
             && let Some(value) = drafts.values.get_mut(&(current.target.record, property))
@@ -82,14 +83,6 @@ impl TableNavigation {
                 state.remove::<String>(egui::Id::new(("database-table-find-query", data.page_id)));
             });
         } else {
-            let columns: Vec<_> = std::iter::once(None)
-                .chain(
-                    properties
-                        .iter()
-                        .filter(|property| is_editable(property))
-                        .map(|property| Some(property.id)),
-                )
-                .collect();
             let Some(row) = rows
                 .iter()
                 .position(|row| row.page.id == current.target.record)

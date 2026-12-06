@@ -395,7 +395,14 @@ fn selected_table_blocks_copy_and_cut_paste_with_their_content() {
                 .set_database_property(record, score.id, "42")
                 .unwrap();
             let mut settings = repository.database(database).unwrap().view_settings;
+            use noteon::domain::model::TableColumn;
             settings.table_visible_properties = Some(vec![score.id]);
+            settings.table_show_name = false;
+            settings.table_column_order = vec![
+                TableColumn::Property(score.id),
+                TableColumn::Created,
+                TableColumn::Name,
+            ];
             settings.table_column_widths.insert(score.id, 180.0);
             repository
                 .set_database_view_settings(database, &settings)
@@ -538,6 +545,15 @@ fn selected_table_blocks_copy_and_cut_paste_with_their_content() {
             assert_eq!(
                 cloned_data.view_settings.table_column_widths[&cloned_score.id],
                 180.0
+            );
+            assert!(!cloned_data.table_column_visible(TableColumn::Name));
+            assert_eq!(
+                cloned_data.view_settings.table_column_order,
+                [
+                    TableColumn::Property(cloned_score.id),
+                    TableColumn::Created,
+                    TableColumn::Name
+                ],
             );
             assert_eq!(cloned_data.sort_key, cloned_score.id.to_string());
             assert_eq!(cloned_data.rows.len(), 1);

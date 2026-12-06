@@ -21,6 +21,8 @@ use crate::assistant::{
 };
 use crate::domain::model::PageId;
 use crate::error::Result;
+#[cfg(not(target_os = "android"))]
+use crate::storage::Repository;
 use crate::storage::sync_data::{Applied, Snapshot, SnapshotPatch, SyncStore, Update, Version};
 
 use super::assets::{Asset, AssetRecord, MAX_ASSET_BYTES};
@@ -39,6 +41,8 @@ const LOCAL_EDIT_SYNC_DELAY: Duration = Duration::from_millis(400);
 const PAIR_HEADER: &str = "noteon-pair-v1:";
 const DISCOVERY_HEADER: &str = "noteon-find-v1:";
 const DISCOVERY_REPLY: &str = "noteon-here-v1:";
+#[cfg(target_os = "android")]
+static MOBILE_SESSION: Mutex<()> = Mutex::new(());
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Role {
@@ -86,6 +90,8 @@ pub struct ApplyJob {
     pub(crate) updates: Vec<Update>,
     pub(crate) reply: mpsc::SyncSender<Result<Vec<Applied>>>,
     pub(crate) expires: Instant,
+    #[cfg(target_os = "android")]
+    pub(crate) background_token: Option<i64>,
 }
 
 pub struct Controller {
@@ -107,6 +113,7 @@ impl Controller {
             status: status.clone(),
             context,
             running: running.clone(),
+            background: None,
         };
         let thread = thread::Builder::new()
             .name("noteon-lan-sync".into())
@@ -118,6 +125,44 @@ impl Controller {
         Ok(Self {
             commands: commands_tx,
             jobs: jobs_rx,
+            status,
+            running,
+            thread: Some(thread),
+        })
+    }
+
+    #[cfg(windows)]
+    pub fn has_background_peer(workspace: &Path) -> Result<bool> {
+        let directory = workspace.parent().ok_or(crate::error::Error::DataDirectory)?;
+        if !directory.join("sync-device.sqlite").is_file() {
+            return Ok(false);
+        }
+        Ok(!Device::open(directory)?.peers()?.is_empty())
+    }
+
+    #[cfg(windows)]
+    pub fn start_background_host(workspace: PathBuf) -> Result<Self> {
+        let (commands, receiver) = mpsc::channel();
+        let (jobs, unused) = mpsc::channel();
+        let status = Arc::new(Mutex::new(Status::default()));
+        let running = Arc::new(AtomicBool::new(true));
+        let runtime = Runtime {
+            jobs,
+            status: status.clone(),
+            context: egui::Context::default(),
+            running: running.clone(),
+            background: Some((workspace.clone(), 0)),
+        };
+        let thread = thread::Builder::new()
+            .name("noteon-lan-background".into())
+            .spawn(move || {
+                if let Err(error) = start(&workspace, runtime.clone(), receiver, Role::Computer) {
+                    runtime.message(error.to_string(), false);
+                }
+            })?;
+        Ok(Self {
+            commands,
+            jobs: unused,
             status,
             running,
             thread: Some(thread),
@@ -259,9 +304,23 @@ struct Runtime {
     status: SharedStatus,
     context: egui::Context,
     running: Arc<AtomicBool>,
+    background: Option<(PathBuf, i64)>,
 }
 
 impl Runtime {
+    fn can_sync(&self) -> bool {
+        if !self.running.load(Ordering::Acquire) {
+            return false;
+        }
+        #[cfg(target_os = "android")]
+        return match &self.background {
+            Some((_, token)) => crate::platform::android::background_sync_allowed(*token),
+            None => crate::platform::android::is_active(),
+        };
+        #[cfg(not(target_os = "android"))]
+        true
+    }
+
     fn status(&self, update: impl FnOnce(&mut Status)) {
         update(
             &mut self
@@ -304,6 +363,17 @@ impl Runtime {
     }
 
     fn apply_batch(&self, updates: Vec<Update>) -> Result<Vec<Applied>> {
+        if let Some((path, _token)) = &self.background {
+            if !self.can_sync() {
+                return Err(invalid("Sync paused."));
+            }
+            #[cfg(target_os = "android")]
+            return crate::platform::android::background_apply(path, updates, *_token);
+            #[cfg(not(target_os = "android"))]
+            return Repository::open_fast(path)?
+                .apply_sync_batch(path.parent().unwrap_or(Path::new(".")), updates)
+                .map(|batch| batch.results);
+        }
         let (reply, receiver) = mpsc::sync_channel(1);
         let timeout = Duration::from_secs(15);
         self.jobs
@@ -311,6 +381,8 @@ impl Runtime {
                 updates,
                 reply,
                 expires: Instant::now() + timeout,
+                #[cfg(target_os = "android")]
+                background_token: None,
             })
             .map_err(|_| invalid("The workspace closed."))?;
         #[cfg(target_os = "android")]
@@ -324,6 +396,35 @@ impl Runtime {
             .recv_timeout(timeout)
             .map_err(|_| invalid("The workspace is busy. Sync will retry."))?
     }
+}
+
+#[cfg(target_os = "android")]
+pub(crate) fn run_background_mobile(workspace: &Path, token: i64) -> Result<()> {
+    let Ok(_session) = MOBILE_SESSION.try_lock() else {
+        return Ok(());
+    };
+    if !crate::platform::android::background_sync_allowed(token) || !workspace.is_file() {
+        return Ok(());
+    }
+    let device = Device::open(workspace.parent().ok_or(crate::error::Error::DataDirectory)?)?;
+    let Some(mut hub) = device.hub()? else {
+        return Ok(());
+    };
+    let mut store = SyncStore::open(workspace)?;
+    let (jobs, _unused) = mpsc::channel();
+    let runtime = Runtime {
+        jobs,
+        status: Arc::new(Mutex::new(Status::default())),
+        context: egui::Context::default(),
+        running: Arc::new(AtomicBool::new(true)),
+        background: Some((workspace.to_path_buf(), token)),
+    };
+    let original = hub.address;
+    sync_with_hub(&runtime, &mut store, &mut hub)?;
+    if hub.address != original && runtime.can_sync() {
+        device.set_hub(&hub)?;
+    }
+    Ok(())
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -681,16 +782,20 @@ fn host_loop(
     let mut next_pending_update = Instant::now();
     let mut last_pending_stamp: Option<(i64, u64, Vec<String>)> = None;
     let mut peers = guard(&server.device).peers()?;
+    let foreground = server.runtime.background.is_none();
+    let wait = if foreground { 120 } else { 350 };
     let permissions = guard(&server.device).assistant_peers()?;
     server.runtime.status(|status| {
         status.peers = peers.clone();
         status.assistant_peers = permissions;
         status.message = "Select the pages to sync, then pair a device.".into();
     });
-    set_marks(&server.runtime, &guard(&server.store), false)?;
+    if foreground {
+        set_marks(&server.runtime, &guard(&server.store), false)?;
+    }
 
     loop {
-        match commands.recv_timeout(Duration::from_millis(120)) {
+        match commands.recv_timeout(Duration::from_millis(wait)) {
             Ok(Command::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Ok(command) => {
@@ -762,8 +867,9 @@ fn host_loop(
                 server.runtime.status(|status| status.pairing_code = None);
             }
         }
-        let updated_peers = guard(&server.device).peers()?;
-        if peers != updated_peers {
+        if foreground {
+            let updated_peers = guard(&server.device).peers()?;
+            if peers != updated_peers {
             peers = updated_peers;
             let permissions = guard(&server.device).assistant_peers()?;
             server.runtime.status(|status| {
@@ -772,6 +878,7 @@ fn host_loop(
             });
             set_marks(&server.runtime, &guard(&server.store), false)?;
             next_pending_update = Instant::now();
+            }
         }
         {
             let mut last_seen = guard(&server.last_seen);
@@ -789,7 +896,7 @@ fn host_loop(
                 );
             }
         }
-        if Instant::now() >= next_pending_update
+        if foreground && Instant::now() >= next_pending_update
             && let Ok(store) = server.store.try_lock()
         {
             let ids: Vec<_> = peers.iter().map(|(id, _)| id.as_str()).collect();
@@ -1380,6 +1487,11 @@ fn mobile_loop(
         if let Some(hub) = &mut hub
             && Instant::now() >= next
         {
+            #[cfg(target_os = "android")]
+            let Ok(_session) = MOBILE_SESSION.try_lock() else {
+                next = Instant::now() + OFFLINE_RETRY;
+                continue;
+            };
             let original = hub.address;
             match sync_with_hub(&runtime, &mut store, hub) {
                 Ok((changed, issue)) => {
@@ -1414,15 +1526,18 @@ fn mobile_loop(
 }
 
 fn update_mobile_status(runtime: &Runtime, store: &SyncStore, hub: Option<&Hub>) -> Result<()> {
-    let known = match hub {
-        Some(hub) => store.known_pages(&hub.id)?.into_iter().collect(),
-        None => HashSet::new(),
+    let (known, shared) = match hub {
+        Some(hub) => (
+            store.known_pages(&hub.id)?.into_iter().collect(),
+            store.local_pages(&store.mobile_scope(&hub.id)?)?.into_iter().collect(),
+        ),
+        None => (HashSet::new(), HashSet::new()),
     };
     runtime.status(|status| {
         status.peers = hub
             .map(|hub| vec![(hub.id.as_str().into(), "Computer".into())])
             .unwrap_or_default();
-        status.shared.clear();
+        status.shared = shared;
         status.known = known;
         status.connected = false;
         status.message = if hub.is_none() {
@@ -1432,6 +1547,8 @@ fn update_mobile_status(runtime: &Runtime, store: &SyncStore, hub: Option<&Hub>)
         }
         .into();
     });
+    #[cfg(target_os = "android")]
+    crate::platform::android::schedule_background_sync(hub.is_some());
     Ok(())
 }
 
@@ -1587,10 +1704,11 @@ fn sync_session(
         None => (None, None),
     };
     channel.send(&Request::SyncDelta {
-        state_hash: saved_state_hash,
-        scope_hash: saved_scope_hash,
+        state_hash: saved_state_hash.clone(),
+        scope_hash: saved_scope_hash.clone(),
     })?;
-    channel.set_read_timeout(Some(Duration::from_secs(120)))?;
+    let timeout = if runtime.background.is_some() { 20 } else { 120 };
+    channel.set_read_timeout(Some(Duration::from_secs(timeout)))?;
     let manifest = channel.receive()?;
     channel.reset_read_timeout()?;
     let Response::SyncDelta {
@@ -1603,6 +1721,21 @@ fn sync_session(
     else {
         return Err(invalid("Unexpected sync manifest."));
     };
+    if !runtime.can_sync() {
+        return Err(invalid("Sync paused."));
+    }
+    if versions.is_empty()
+        && scope_keys.is_none()
+        && saved_state_hash.as_deref() == Some(&state_hash)
+        && saved_scope_hash.as_deref() == Some(&scope_hash)
+        && !store.has_local_sync_work(hub)?
+    {
+        channel.send(&Request::Finish)?;
+        return match channel.receive()? {
+            Response::Finished(None) => Ok((0, None)),
+            _ => Err(invalid("Unexpected sync completion response.")),
+        };
+    }
     let mut scope_updated = scope_keys.is_some();
     let mut all_scope_keys = match scope_keys {
         Some(keys) => keys,
@@ -1620,7 +1753,7 @@ fn sync_session(
     let mut pending_pulls = Vec::new();
     for remote in &versions {
         #[cfg(target_os = "android")]
-        if !crate::platform::android::is_active() {
+        if !runtime.can_sync() {
             return Err(invalid("Sync paused."));
         }
         handled_keys.insert(remote.key.clone());
@@ -1706,7 +1839,7 @@ fn sync_session(
     let dirty_keys = store.dirty_synced_keys(hub, &all_scope_keys)?;
     for key in dirty_keys {
         #[cfg(target_os = "android")]
-        if !crate::platform::android::is_active() {
+        if !runtime.can_sync() {
             return Err(invalid("Sync paused."));
         }
         if handled_keys.contains(&key) {
@@ -1774,6 +1907,9 @@ fn sync_session(
         }
     }
     for candidate in order_versions(candidates) {
+        if !runtime.can_sync() {
+            return Err(invalid("Sync paused."));
+        }
         let Some((snapshot, local)) = candidate_snapshots.remove(&candidate.key) else {
             continue;
         };
@@ -2184,6 +2320,7 @@ mod tests {
             status: Arc::new(Mutex::new(Status::default())),
             context: egui::Context::default(),
             running: Arc::new(AtomicBool::new(true)),
+            background: None,
         }
     }
 
@@ -2258,6 +2395,17 @@ mod tests {
             .unwrap();
         computer
             .set_database_view(database, DatabaseView::Board)
+            .unwrap();
+        use crate::domain::model::TableColumn;
+        let mut settings = computer.database(database).unwrap().view_settings;
+        settings.table_show_created_at = false;
+        settings.table_column_order = vec![
+            TableColumn::Property(property.id),
+            TableColumn::Created,
+            TableColumn::Name,
+        ];
+        computer
+            .set_database_view_settings(database, &settings)
             .unwrap();
         let attachment = host_dir.join("receipt.txt");
         std::fs::write(&attachment, vec![5; 180_000]).unwrap();
@@ -2388,6 +2536,15 @@ mod tests {
             .iter()
             .find(|property| property.name == "Quantity")
             .unwrap();
+        assert!(!database_data.table_column_visible(TableColumn::Created));
+        assert_eq!(
+            database_data.view_settings.table_column_order,
+            [
+                TableColumn::Property(quantity.id),
+                TableColumn::Created,
+                TableColumn::Name
+            ]
+        );
         assert_eq!(
             database_data.rows[0].values.get(&quantity.id).unwrap(),
             "42"

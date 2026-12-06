@@ -2,7 +2,8 @@ use eframe::egui::{self, FontFamily, FontId, RichText, ScrollArea, Stroke, TextE
 
 use crate::assistant::attachments::{ImagePreview, MAX_IMAGES};
 use crate::assistant::{
-    Assistant, ChatMessage, DEFAULT_MODEL, EFFORT_LEVELS, Role, TaskOutcome, UndoTarget,
+    API_MODEL_PRESETS, Assistant, AssistantProvider, ChatMessage, DEFAULT_API_BASE_URL,
+    DEFAULT_API_MODEL, DEFAULT_MODEL, EFFORT_LEVELS, Role, TaskOutcome, UndoTarget,
 };
 use crate::domain::markdown;
 use crate::domain::model::{BlockKind, InlineFontFamily, InlineTextStyle, TextStyleRange};
@@ -396,41 +397,130 @@ fn show_settings(
     palette: Palette,
     actions: &mut Vec<AssistantAction>,
 ) {
+    let mobile = super::mobile::is_mobile(ui.ctx()) || cfg!(target_os = "android");
     egui::Frame::new()
         .fill(palette.sidebar)
         .stroke(Stroke::new(1.0_f32, palette.border))
         .corner_radius(14)
         .inner_margin(egui::Margin::same(12))
         .show(ui, |ui| {
-            small_label(ui, "Model", palette.muted);
-            let model = &mut assistant.settings.model;
-            let selected = model.trim();
-            let selected_label = MODEL_OPTIONS
-                .iter()
-                .find(|(id, _)| *id == selected)
-                .map_or(selected, |(_, label)| *label);
-            let mut model_changed = false;
-            egui::ComboBox::from_id_salt("assistant-model")
-                .selected_text(selected_label)
-                .width(ui.available_width())
-                .wrap_mode(egui::TextWrapMode::Truncate)
-                .show_ui(ui, |ui| {
-                    for (id, label) in MODEL_OPTIONS {
-                        model_changed |= ui.selectable_value(model, id.to_owned(), label).changed();
-                    }
-                });
-            small_label(ui, "Reasoning effort", palette.muted);
-            let mut effort_changed = false;
+            let mut changed = false;
+            small_label(ui, "Provider", palette.muted);
             ui.horizontal_wrapped(|ui| {
-                for level in EFFORT_LEVELS {
-                    let selected = assistant.settings.effort == level;
-                    if ui.selectable_label(selected, level).clicked() {
-                        assistant.settings.effort = level.to_string();
-                        effort_changed = true;
-                    }
+                let codex_label = if mobile {
+                    "PC Codex plan"
+                } else {
+                    "Codex account"
+                };
+                if ui
+                    .selectable_label(
+                        assistant.settings.provider == AssistantProvider::Codex,
+                        codex_label,
+                    )
+                    .clicked()
+                    && assistant.settings.provider != AssistantProvider::Codex
+                {
+                    assistant.settings.provider = AssistantProvider::Codex;
+                    changed = true;
+                }
+                if ui
+                    .selectable_label(
+                        assistant.settings.provider == AssistantProvider::OpenAiApi,
+                        "OpenAI API",
+                    )
+                    .clicked()
+                    && assistant.settings.provider != AssistantProvider::OpenAiApi
+                {
+                    assistant.settings.provider = AssistantProvider::OpenAiApi;
+                    changed = true;
                 }
             });
-            if model_changed || effort_changed {
+            ui.add_space(4.0);
+            match assistant.settings.provider {
+                AssistantProvider::Codex => {
+                    small_label(ui, "Model", palette.muted);
+                    let model = &mut assistant.settings.model;
+                    let selected = model.trim();
+                    let selected_label = MODEL_OPTIONS
+                        .iter()
+                        .find(|(id, _)| *id == selected)
+                        .map_or(selected, |(_, label)| *label);
+                    egui::ComboBox::from_id_salt("assistant-model")
+                        .selected_text(selected_label)
+                        .width(ui.available_width())
+                        .wrap_mode(egui::TextWrapMode::Truncate)
+                        .show_ui(ui, |ui| {
+                            for (id, label) in MODEL_OPTIONS {
+                                changed |=
+                                    ui.selectable_value(model, id.to_owned(), label).changed();
+                            }
+                        });
+                    small_label(ui, "Reasoning effort", palette.muted);
+                    ui.horizontal_wrapped(|ui| {
+                        for level in EFFORT_LEVELS {
+                            let selected = assistant.settings.effort == level;
+                            if ui.selectable_label(selected, level).clicked() {
+                                assistant.settings.effort = level.to_string();
+                                changed = true;
+                            }
+                        }
+                    });
+                }
+                AssistantProvider::OpenAiApi => {
+                    small_label(ui, "Base URL (OpenAI-compatible)", palette.muted);
+                    changed |= ui
+                        .add(
+                            TextEdit::singleline(&mut assistant.settings.api_base_url)
+                                .hint_text(DEFAULT_API_BASE_URL)
+                                .desired_width(f32::INFINITY),
+                        )
+                        .changed();
+                    ui.add_space(2.0);
+                    small_label(ui, "API Key", palette.muted);
+                    ui.horizontal(|ui| {
+                        let toggle_width = 50.0;
+                        let field_width = (ui.available_width() - toggle_width - 6.0).max(80.0);
+                        changed |= ui
+                            .add(
+                                TextEdit::singleline(&mut assistant.settings.api_key)
+                                    .password(!assistant.show_api_key)
+                                    .hint_text("sk-...")
+                                    .desired_width(field_width),
+                            )
+                            .changed();
+                        let toggle_label = if assistant.show_api_key {
+                            "Hide"
+                        } else {
+                            "Show"
+                        };
+                        if ui
+                            .add_sized([toggle_width, 22.0], egui::Button::new(toggle_label))
+                            .clicked()
+                        {
+                            assistant.show_api_key = !assistant.show_api_key;
+                        }
+                    });
+                    ui.add_space(2.0);
+                    small_label(ui, "Model", palette.muted);
+                    changed |= ui
+                        .add(
+                            TextEdit::singleline(&mut assistant.settings.api_model)
+                                .hint_text(DEFAULT_API_MODEL)
+                                .desired_width(f32::INFINITY),
+                        )
+                        .changed();
+                    ui.horizontal_wrapped(|ui| {
+                        for preset in API_MODEL_PRESETS {
+                            let selected = assistant.settings.api_model.trim() == preset;
+                            if ui.selectable_label(selected, preset).clicked() {
+                                assistant.settings.api_model = preset.to_owned();
+                                changed = true;
+                            }
+                        }
+                    });
+                }
+            }
+            if changed {
                 actions.push(AssistantAction::SettingsChanged);
             }
         });
@@ -861,26 +951,76 @@ fn show_input(
         && ui.input_mut(|input| {
             !input.modifiers.shift && input.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
         });
-    let status = assistant.quota.as_ref().map_or_else(
-        || {
-            if mobile || cfg!(target_os = "android") {
-                "Uses paired computer’s Codex plan".to_owned()
+    let (status, color) = match assistant.settings.provider {
+        AssistantProvider::Codex => {
+            let status = assistant.quota.as_ref().map_or_else(
+                || {
+                    if mobile || cfg!(target_os = "android") {
+                        "Uses paired computer’s Codex plan".to_owned()
+                    } else {
+                        "Uses your Codex plan".to_owned()
+                    }
+                },
+                |quota| quota.compact_label(),
+            );
+            let color = if assistant
+                .quota
+                .as_ref()
+                .is_some_and(|quota| quota.remaining_percent <= 10.0)
+            {
+                palette.danger
             } else {
-                "Uses your Codex plan".to_owned()
+                palette.muted
+            };
+            (status, color)
+        }
+        AssistantProvider::OpenAiApi => {
+            if assistant.settings.requires_api_key() {
+                ("OpenAI API · Add API key in ⚙".to_owned(), palette.danger)
+            } else {
+                (
+                    format!("OpenAI API · {}", assistant.settings.effective_api_model()),
+                    palette.muted,
+                )
             }
-        },
-        |quota| quota.compact_label(),
-    );
-    let color = if assistant
-        .quota
-        .as_ref()
-        .is_some_and(|quota| quota.remaining_percent <= 10.0)
-    {
-        palette.danger
-    } else {
-        palette.muted
+        }
     };
-    small_label(ui, &status, color);
+    ui.horizontal_wrapped(|ui| {
+        small_label(ui, &status, color);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let mut switched = false;
+            if ui
+                .selectable_label(
+                    assistant.settings.provider == AssistantProvider::OpenAiApi,
+                    RichText::new("API").small(),
+                )
+                .on_hover_text("Use OpenAI-compatible API")
+                .clicked()
+                && assistant.settings.provider != AssistantProvider::OpenAiApi
+            {
+                assistant.settings.provider = AssistantProvider::OpenAiApi;
+                if assistant.settings.requires_api_key() {
+                    assistant.settings_open = true;
+                }
+                switched = true;
+            }
+            if ui
+                .selectable_label(
+                    assistant.settings.provider == AssistantProvider::Codex,
+                    RichText::new("Codex").small(),
+                )
+                .on_hover_text("Use your PC Codex account plan")
+                .clicked()
+                && assistant.settings.provider != AssistantProvider::Codex
+            {
+                assistant.settings.provider = AssistantProvider::Codex;
+                switched = true;
+            }
+            if switched {
+                actions.push(AssistantAction::SettingsChanged);
+            }
+        });
+    });
     let button_height = if mobile { 38.0 } else { 26.0 };
     let send = ui
         .horizontal(|ui| {

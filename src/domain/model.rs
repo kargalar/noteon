@@ -520,6 +520,68 @@ pub fn format_calc_number(val: f64) -> String {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TableColumn {
+    Name,
+    Created,
+    #[serde(untagged)]
+    Property(i64),
+}
+
+impl TableColumn {
+    pub fn move_relative(order: &mut Vec<Self>, column: Self, target: Self, after: bool) {
+        if column == target {
+            return;
+        }
+        if let Some(source) = order.iter().position(|&item| item == column)
+            && let Some(destination) = order.iter().position(|&item| item == target)
+        {
+            order.remove(source);
+            order.insert(
+                destination + usize::from(after) - usize::from(source < destination),
+                column,
+            );
+        }
+    }
+}
+
+impl DatabaseData {
+    pub fn table_column_order(&self) -> Vec<TableColumn> {
+        let mut remaining =
+            std::collections::HashSet::from([TableColumn::Name, TableColumn::Created]);
+        remaining.extend(
+            self.properties
+                .iter()
+                .map(|property| TableColumn::Property(property.id)),
+        );
+        self.view_settings
+            .table_column_order
+            .iter()
+            .copied()
+            .chain([TableColumn::Name, TableColumn::Created])
+            .chain(
+                self.properties
+                    .iter()
+                    .map(|property| TableColumn::Property(property.id)),
+            )
+            .filter(|column| remaining.remove(column))
+            .collect()
+    }
+
+    pub fn table_column_visible(&self, column: TableColumn) -> bool {
+        match column {
+            TableColumn::Name => self.view_settings.table_show_name,
+            TableColumn::Created => self.view_settings.table_show_created_at,
+            TableColumn::Property(id) => self
+                .view_settings
+                .table_visible_properties
+                .as_ref()
+                .is_none_or(|visible| visible.contains(&id)),
+        }
+    }
+}
+
 #[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
 #[serde(default)]
 pub struct DatabaseViewSettings {
@@ -528,7 +590,9 @@ pub struct DatabaseViewSettings {
     pub gallery_show_description: bool,
     pub gallery_show_created_at: bool,
     pub gallery_visible_properties: Option<Vec<i64>>,
+    pub table_show_name: bool,
     pub table_show_created_at: bool,
+    pub table_column_order: Vec<TableColumn>,
     pub table_visible_properties: Option<Vec<i64>>,
     pub table_column_widths: std::collections::HashMap<i64, f32>,
     pub table_name_width: Option<f32>,
@@ -548,7 +612,9 @@ impl Default for DatabaseViewSettings {
             gallery_show_description: false,
             gallery_show_created_at: true,
             gallery_visible_properties: None,
+            table_show_name: true,
             table_show_created_at: true,
+            table_column_order: Vec::new(),
             table_visible_properties: None,
             table_column_widths: std::collections::HashMap::new(),
             table_name_width: None,

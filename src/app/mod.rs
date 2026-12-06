@@ -88,6 +88,8 @@ pub struct NoteonApp {
     trashed_pages_history: Vec<Vec<PageId>>,
     trashed_pages_redo: Vec<Vec<PageId>>,
     settings_open: bool,
+    #[cfg(windows)]
+    login_startup: Option<bool>,
     restore_confirm: bool,
     settings_theme_tab: bool,
     settings_theme_highlight: Option<(crate::ui::ThemeSection, Instant)>,
@@ -178,6 +180,8 @@ impl NoteonApp {
             trashed_pages_history: Vec::new(),
             trashed_pages_redo: Vec::new(),
             settings_open: false,
+            #[cfg(windows)]
+            login_startup: None,
             restore_confirm: false,
             settings_theme_tab: false,
             settings_theme_highlight: None,
@@ -396,6 +400,9 @@ impl eframe::App for NoteonApp {
         self.poll_assistant(context);
         self.shortcuts(context);
         self.request_searches();
+        #[cfg(target_os = "android")]
+        self.flush(!crate::platform::android::is_active());
+        #[cfg(not(target_os = "android"))]
         self.flush(false);
         self.close_safely(context);
         self.show(context);
@@ -406,6 +413,13 @@ impl eframe::App for NoteonApp {
         }
         #[cfg(target_os = "android")]
         {
+            crate::platform::android::set_background_idle(
+                self.ready && !self.busy && !self.closing && self.saves.is_idle()
+                    && self.pending_gallery_columns.is_empty()
+                    && !self.assistant.is_running()
+                    && !self.assistant.has_queued()
+                    && !self.assistant.undo_pending(),
+            );
             self.mobile_text_focus =
                 crate::platform::android::update_keyboard(context, self.mobile_text_focus);
         }

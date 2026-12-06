@@ -108,6 +108,14 @@ public final class NoteonActivity extends NativeActivity {
         super.onPause();
     }
 
+    public void setBackgroundSync(boolean paired) {
+        try {
+            BackgroundSyncJob.schedule(this, paired);
+        } catch (RuntimeException error) {
+            android.util.Log.w("Noteon", "Could not configure background sync.", error);
+        }
+    }
+
     @Override protected void onDestroy() {
         videoPreviewExecutor.shutdownNow();
         if (Build.VERSION.SDK_INT >= 33 && backCallback != null) {

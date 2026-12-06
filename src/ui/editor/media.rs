@@ -53,6 +53,7 @@ enum ImageLookup {
 struct ImageLoadRequest {
     key: String,
     path: PathBuf,
+    video_thumbnail: bool,
     context: Context,
 }
 
@@ -93,7 +94,11 @@ impl ImageLoader {
             .name("noteon-image-loader".into())
             .spawn(move || {
                 while let Ok(request) = request_rx.recv() {
-                    let result = decode_image_file(&request.path);
+                    let result = if request.video_thumbnail {
+                        decode_video_thumbnail(&request.path)
+                    } else {
+                        decode_image_file(&request.path)
+                    };
                     let _ = response_tx.send(ImageLoadResponse {
                         key: request.key,
                         result,
@@ -108,6 +113,87 @@ impl ImageLoader {
             cache: HashMap::new(),
         }
     }
+}
+
+#[cfg(windows)]
+fn windows_video_thumbnail(path: &Path) -> Option<ColorImage> {
+    use windows::Storage::FileProperties::{ThumbnailMode, ThumbnailOptions, ThumbnailType};
+    use windows::Storage::{StorageFile, Streams::DataReader};
+    use windows::core::HSTRING;
+
+    let file = StorageFile::GetFileFromPathAsync(&HSTRING::from(path.as_os_str()))
+        .ok()?
+        .join()
+        .ok()?;
+    let thumbnail = file
+        .GetThumbnailAsync(ThumbnailMode::SingleItem, 256, ThumbnailOptions::None)
+        .ok()?
+        .join()
+        .ok()?;
+    if thumbnail.Type().ok()? != ThumbnailType::Image {
+        return None;
+    }
+    let size = u32::try_from(thumbnail.Size().ok()?).ok()?;
+    if size == 0 || size > 4 * 1024 * 1024 {
+        return None;
+    }
+    let reader = DataReader::CreateDataReader(&thumbnail.GetInputStreamAt(0).ok()?).ok()?;
+    if reader.LoadAsync(size).ok()?.join().ok()? != size {
+        return None;
+    }
+    let mut bytes = vec![0; size as usize];
+    reader.ReadBytes(&mut bytes).ok()?;
+    color_image_from_thumbnail(&bytes).ok()
+}
+
+#[cfg(not(target_os = "android"))]
+fn color_image_from_thumbnail(bytes: &[u8]) -> Result<ColorImage, ()> {
+    let pixels = image::load_from_memory(bytes).map_err(|_| ())?.to_rgba8();
+    Ok(ColorImage::from_rgba_unmultiplied(
+        [pixels.width() as usize, pixels.height() as usize],
+        pixels.as_raw(),
+    ))
+}
+
+#[cfg(not(target_os = "android"))]
+fn decode_video_thumbnail(path: &Path) -> Result<ColorImage, ()> {
+    #[cfg(windows)]
+    if let Some(thumbnail) = windows_video_thumbnail(path) {
+        return Ok(thumbnail);
+    }
+
+    let mut command = Command::new("ffmpeg");
+    command
+        .args(["-nostdin", "-loglevel", "error", "-i"])
+        .arg(path)
+        .args([
+            "-map",
+            "0:V:0",
+            "-frames:v",
+            "1",
+            "-vf",
+            "scale=256:256:force_original_aspect_ratio=decrease",
+            "-c:v",
+            "png",
+            "-f",
+            "image2pipe",
+            "pipe:1",
+        ]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x08000000);
+    }
+    let output = command.output().map_err(|_| ())?;
+    if !output.status.success() {
+        return Err(());
+    }
+    color_image_from_thumbnail(&output.stdout)
+}
+
+#[cfg(target_os = "android")]
+fn decode_video_thumbnail(_path: &Path) -> Result<ColorImage, ()> {
+    Err(())
 }
 
 struct FullscreenState {
@@ -528,9 +614,13 @@ pub fn show_video(
             }
         });
     } else {
+        let preview = lookup_thumbnail(ui.ctx(), &format!("video-thumbnail:{key}"), path, true);
         ui.allocate_ui(size, |ui| {
             ui.centered_and_justified(|ui| {
-                if videos_failed(&key) {
+                if let ImageLookup::Loaded(preview) = preview {
+                    let frame_size = fit_size(preview.size_vec2(), size);
+                    ui.add(egui::Image::new((preview.id(), frame_size)).corner_radius(4));
+                } else if videos_failed(&key) {
                     ui.label("FFmpeg is required. Add it to PATH and restart Noteon.");
                 } else {
                     ui.label("Press ▶ to play the video.");
@@ -637,6 +727,15 @@ pub fn open_media_viewer(
 }
 
 fn lookup_image(context: &Context, key: &str, path: &Path) -> ImageLookup {
+    lookup_thumbnail(context, key, path, false)
+}
+
+fn lookup_thumbnail(
+    context: &Context,
+    key: &str,
+    path: &Path,
+    video_thumbnail: bool,
+) -> ImageLookup {
     IMAGE_LOADER.with(|loader| {
         let mut loader = loader.borrow_mut();
         while let Ok(response) = loader.response_rx.try_recv() {
@@ -647,18 +746,6 @@ fn lookup_image(context: &Context, key: &str, path: &Path) -> ImageLookup {
                         color_image,
                         TextureOptions::LINEAR,
                     );
-                    if loader.cache.len() >= IMAGE_CACHE_LIMIT
-                        && let Some(oldest) = loader
-                            .cache
-                            .iter()
-                            .find(|(k, v)| {
-                                k.as_str() != response.key
-                                    && !matches!(v, CachedImageState::Loading)
-                            })
-                            .map(|(k, _)| k.clone())
-                    {
-                        loader.cache.remove(&oldest);
-                    }
                     loader
                         .cache
                         .insert(response.key, CachedImageState::Loaded(texture));
@@ -674,18 +761,157 @@ fn lookup_image(context: &Context, key: &str, path: &Path) -> ImageLookup {
             Some(CachedImageState::Loading) => ImageLookup::Loading,
             Some(CachedImageState::Failed) => ImageLookup::Failed,
             None => {
+                if loader.cache.len() >= IMAGE_CACHE_LIMIT {
+                    let evictable = loader
+                        .cache
+                        .iter()
+                        .find(|(_, state)| !matches!(state, CachedImageState::Loading))
+                        .map(|(key, _)| key.clone());
+                    if let Some(oldest) = evictable {
+                        loader.cache.remove(&oldest);
+                    } else {
+                        return ImageLookup::Loading;
+                    }
+                }
                 loader
                     .cache
                     .insert(key.to_owned(), CachedImageState::Loading);
                 let _ = loader.request_tx.send(ImageLoadRequest {
                     key: key.to_owned(),
                     path: path.to_path_buf(),
+                    video_thumbnail,
                     context: context.clone(),
                 });
                 ImageLookup::Loading
             }
         }
     })
+}
+
+pub(super) fn paint_drop_previews(
+    ui: &Ui,
+    pointer: egui::Pos2,
+    area: Rect,
+    palette: Palette,
+    files: &[MediaGalleryItem],
+) {
+    const THUMBNAIL_SIZE: Vec2 = vec2(144.0, 96.0);
+    const GAP: f32 = 6.0;
+    if files.is_empty() || area.width() < 48.0 || area.height() < 50.0 {
+        return;
+    }
+    let width = THUMBNAIL_SIZE.x.min(area.width() - GAP * 2.0);
+    let height = THUMBNAIL_SIZE.y.min(area.height() - GAP * 2.0);
+    let count = files
+        .len()
+        .min(3)
+        .min(((area.width() - GAP) / (width + GAP)).floor() as usize);
+    let panel_width = count as f32 * (width + GAP) - GAP;
+    let x = (pointer.x + 18.0)
+        .min(area.right() - panel_width - GAP)
+        .max(area.left() + GAP);
+    let below = pointer.y + 20.0;
+    let y = if below + height <= area.bottom() {
+        below
+    } else {
+        (pointer.y - height - 20.0).max(area.top() + GAP)
+    };
+    let painter = ui
+        .ctx()
+        .layer_painter(egui::LayerId::new(
+            egui::Order::Tooltip,
+            ui.id().with("media-drop-preview"),
+        ))
+        .with_clip_rect(area);
+    for (index, file) in files.iter().take(count).enumerate() {
+        let rect = Rect::from_min_size(
+            pos2(x + index as f32 * (width + GAP), y),
+            vec2(width, height),
+        );
+        let preview = drop_thumbnail(ui.ctx(), file);
+        painter.rect_filled(rect, 7.0, palette.background);
+        let inner = rect.shrink(5.0);
+        let label = Rect::from_min_max(pos2(inner.left(), inner.bottom() - 19.0), inner.max);
+        let preview_area = Rect::from_min_max(inner.min, pos2(inner.right(), label.top()));
+        match preview {
+            ImageLookup::Loaded(texture) => {
+                painter.image(
+                    texture.id(),
+                    Rect::from_center_size(
+                        preview_area.center(),
+                        fit_size(texture.size_vec2(), preview_area.size()),
+                    ),
+                    Rect::from_min_max(egui::Pos2::ZERO, pos2(1.0, 1.0)),
+                    Color32::WHITE,
+                );
+            }
+            ImageLookup::Loading | ImageLookup::Failed => {
+                let placeholder = match preview {
+                    ImageLookup::Loading => "Loading preview…",
+                    _ if file.is_video => "▶  Video",
+                    _ => "Image",
+                };
+                painter.with_clip_rect(preview_area).text(
+                    preview_area.center(),
+                    egui::Align2::CENTER_CENTER,
+                    placeholder,
+                    FontId::proportional(11.0),
+                    palette.muted,
+                );
+            }
+        }
+        let name = file
+            .path
+            .file_name()
+            .unwrap_or(file.path.as_os_str())
+            .to_string_lossy();
+        painter.with_clip_rect(label).text(
+            label.left_center(),
+            egui::Align2::LEFT_CENTER,
+            name,
+            FontId::proportional(11.0),
+            palette.text,
+        );
+        painter.rect_stroke(
+            rect,
+            7.0,
+            Stroke::new(1.0_f32, palette.accent),
+            egui::StrokeKind::Inside,
+        );
+    }
+    if files.len() > count {
+        let right = x + panel_width - 6.0;
+        let badge = Rect::from_min_max(pos2(right - 35.0, y + 7.0), pos2(right, y + 26.0));
+        painter.rect_filled(badge, 4.0, palette.background);
+        painter.text(
+            badge.center(),
+            egui::Align2::CENTER_CENTER,
+            format!("+{}", files.len() - count),
+            FontId::proportional(11.0),
+            palette.text,
+        );
+    }
+}
+
+fn drop_thumbnail(context: &Context, file: &MediaGalleryItem) -> ImageLookup {
+    let key = file.path.to_string_lossy();
+    if !file.is_video {
+        return lookup_image(context, &key, &file.path);
+    }
+    #[cfg(target_os = "android")]
+    {
+        use crate::platform::android::{VideoPreviewState, request_video_preview, video_preview};
+        request_video_preview(&file.path);
+        return match video_preview(&file.path) {
+            VideoPreviewState::Ready(info) => info.thumb_path.map_or(ImageLookup::Failed, |path| {
+                lookup_image(context, &path.to_string_lossy(), &path)
+            }),
+            VideoPreviewState::Loading => ImageLookup::Loading,
+            VideoPreviewState::Unavailable => ImageLookup::Failed,
+        };
+    }
+    #[cfg(not(target_os = "android"))]
+    lookup_thumbnail(context, &format!("video-thumbnail:{key}"), &file.path, true)
 }
 
 pub fn paint_cover(ui: &Ui, path: &Path, rect: egui::Rect, focus: Vec2) -> Option<Vec2> {

@@ -86,6 +86,9 @@ pub(super) fn show_view_options(
         match view {
             DatabaseView::Table => {
                 changed |= ui
+                    .checkbox(&mut settings.table_show_name, "Show Name")
+                    .changed();
+                changed |= ui
                     .checkbox(&mut settings.table_show_created_at, "Show created date")
                     .changed();
                 ui.separator();

@@ -194,6 +194,11 @@ impl Worker {
                             (operation, result)
                         }
                         Request::Sync(job) => {
+                            #[cfg(target_os = "android")]
+                            if job.background_token.is_some_and(|token| !crate::platform::android::background_apply_ready(token)) {
+                                let _ = job.reply.send(Err(Error::WorkerUnavailable));
+                                continue;
+                            }
                             let mut result = if job.expires <= std::time::Instant::now() {
                                 Err(Error::Invalid(
                                     "The sync request expired. Sync will retry.".into(),
@@ -245,6 +250,8 @@ impl Worker {
                     });
                 }
             })?;
+        #[cfg(target_os = "android")]
+        crate::platform::android::set_sync_worker(Some(sender.clone()));
         Ok(Self {
             sender,
             events: receiver,
@@ -261,6 +268,8 @@ impl Worker {
 
 impl Drop for Worker {
     fn drop(&mut self) {
+        #[cfg(target_os = "android")]
+        crate::platform::android::set_sync_worker(None);
         let _ = self.sender.send(Request::Shutdown);
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();

@@ -176,6 +176,8 @@ fn desktop_column_menu_stays_open_until_clicked_outside() {
     let more = label(&hovered, "⋯").unwrap();
     let opened = click(&mut frame, more);
     assert!(label(&opened, "Edit property").is_some());
+    assert!(label(&opened, "Hide").is_some());
+    assert!(label(&opened, "Delete property").is_some());
 
     let outside = egui::pos2(100.0, 730.0);
     let moved = frame(vec![Event::PointerMoved(outside)]);
@@ -191,6 +193,237 @@ fn desktop_column_menu_stays_open_until_clicked_outside() {
     assert!(label(&closed, "EDIT PROPERTY").is_none());
     let hovered = frame(vec![Event::PointerMoved(header)]);
     assert!(label(&hovered, "Edit property").is_none());
+}
+
+#[test]
+fn desktop_column_drag_shifts_columns_before_committing_on_release() {
+    use noteon::domain::model::DatabaseProperty;
+    use noteon::worker::Action;
+
+    let context = egui::Context::default();
+    let mut data = test_database();
+    data.view_settings.table_show_created_at = false;
+    data.properties = [(42, "First"), (43, "Second")]
+        .into_iter()
+        .map(|(id, name)| DatabaseProperty {
+            id,
+            name: name.into(),
+            kind: "text".into(),
+            options: Vec::new(),
+        })
+        .collect();
+    let mut frame = |events| {
+        let mut intents = Vec::new();
+        let output = context.run(
+            egui::RawInput {
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    show_embedded(
+                        ui,
+                        &mut data,
+                        Palette::new(false),
+                        &mut intents,
+                        &mut Drafts {
+                            properties: &mut HashMap::new(),
+                            titles: &mut HashMap::new(),
+                            values: &mut HashMap::new(),
+                        },
+                    );
+                });
+            },
+        );
+        (output, intents)
+    };
+    let label_position = |output: &egui::FullOutput, label: &str| {
+        output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text().ends_with(label) => {
+                    Some(text.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing label {label}"))
+    };
+    let (initial, _) = frame(Vec::new());
+    let start = label_position(&initial, "  First");
+    let second = label_position(&initial, "  Second");
+    let end = second + egui::vec2(36.0, 0.0);
+    let button = |position, pressed| Event::PointerButton {
+        pos: position,
+        pressed,
+        button: egui::PointerButton::Primary,
+        modifiers: Modifiers::NONE,
+    };
+    frame(vec![Event::PointerMoved(start)]);
+    frame(vec![button(start, true)]);
+    let (preview, intents) = frame(vec![Event::PointerMoved(end)]);
+    assert!(intents.is_empty());
+    assert!(label_position(&preview, "  Second").x < second.x - 100.0);
+
+    let (_, intents) = frame(vec![button(end, false)]);
+    assert!(matches!(
+        intents.as_slice(),
+        [Intent::Action(Action::ReorderDatabaseProperty {
+            database: 100,
+            property: 42,
+            target: 43,
+            after: true,
+        })]
+    ));
+    frame(vec![Event::PointerMoved(start)]);
+    let secondary = |pressed| Event::PointerButton {
+        pos: start,
+        pressed,
+        button: egui::PointerButton::Secondary,
+        modifiers: Modifiers::NONE,
+    };
+    frame(vec![secondary(true)]);
+    frame(vec![secondary(false)]);
+    let (menu, _) = frame(Vec::new());
+    let hide = label_position(&menu, "Hide");
+    frame(vec![Event::PointerMoved(hide)]);
+    frame(vec![button(hide, true)]);
+    let (_, intents) = frame(vec![button(hide, false)]);
+    assert!(matches!(
+        intents.as_slice(),
+        [Intent::Action(Action::SetDatabaseViewSettings { page: 100, settings })]
+            if settings.table_visible_properties.as_deref() == Some(&[43])
+    ));
+}
+
+#[test]
+fn builtin_columns_reorder_and_hide_without_exposing_delete() {
+    use noteon::{domain::model::TableColumn, storage::Repository, worker::Action};
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("table.sqlite");
+    let mut repository = Repository::open(&path).unwrap();
+    let database = repository.create_database(None).unwrap();
+    let record = repository.create_database_record(database).unwrap();
+    repository
+        .set_database_sort(database, "manual", false)
+        .unwrap();
+    let mut data = repository.database(database).unwrap();
+    let status = TableColumn::Property(data.properties[0].id);
+    let context = egui::Context::default();
+    let frame = |data: &mut DatabaseData, events| {
+        let mut intents = Vec::new();
+        let output = context.run(
+            egui::RawInput {
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    show_embedded(
+                        ui,
+                        data,
+                        Palette::new(false),
+                        &mut intents,
+                        &mut Drafts {
+                            properties: &mut HashMap::new(),
+                            titles: &mut HashMap::new(),
+                            values: &mut HashMap::new(),
+                        },
+                    );
+                });
+            },
+        );
+        (output, intents)
+    };
+    let label = |output: &egui::FullOutput, expected: &str| {
+        output.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.text().ends_with(expected) => {
+                Some(text.visual_bounding_rect().center())
+            }
+            _ => None,
+        })
+    };
+    let button = |pos, button, pressed| Event::PointerButton {
+        pos,
+        button,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    let primary = egui::PointerButton::Primary;
+    let secondary = egui::PointerButton::Secondary;
+
+    for (heading, target, expected) in [
+        (
+            "  Name",
+            "  Status",
+            [TableColumn::Created, status, TableColumn::Name],
+        ),
+        (
+            "  Created",
+            "  Name",
+            [status, TableColumn::Name, TableColumn::Created],
+        ),
+    ] {
+        let (initial, _) = frame(&mut data, Vec::new());
+        let start = label(&initial, heading).unwrap();
+        let original_target = label(&initial, target).unwrap();
+        let end = original_target + egui::vec2(24.0, 0.0);
+        frame(&mut data, vec![Event::PointerMoved(start)]);
+        frame(&mut data, vec![button(start, primary, true)]);
+        let (dragging, intents) = frame(&mut data, vec![Event::PointerMoved(end)]);
+        assert!(intents.is_empty());
+        assert!(label(&dragging, target).unwrap().x < original_target.x - 50.0);
+        let (_, intents) = frame(&mut data, vec![button(end, primary, false)]);
+        assert!(matches!(intents.as_slice(),
+            [Intent::Action(Action::SetDatabaseViewSettings { page, settings })]
+            if *page == database && settings.table_column_order == expected
+        ));
+        assert_eq!(data.table_column_order(), expected);
+    }
+
+    for heading in ["  Name", "  Created"] {
+        let (initial, _) = frame(&mut data, Vec::new());
+        let position = label(&initial, heading).unwrap();
+        frame(&mut data, vec![Event::PointerMoved(position)]);
+        frame(&mut data, vec![button(position, secondary, true)]);
+        frame(&mut data, vec![button(position, secondary, false)]);
+        let (menu, _) = frame(&mut data, Vec::new());
+        assert!(label(&menu, "Delete property").is_none());
+        assert!(label(&menu, "Delete").is_none());
+        let hide = label(&menu, "Hide").unwrap();
+        frame(&mut data, vec![Event::PointerMoved(hide)]);
+        frame(&mut data, vec![button(hide, primary, true)]);
+        let (_, intents) = frame(&mut data, vec![button(hide, primary, false)]);
+        let [Intent::Action(Action::SetDatabaseViewSettings { page, settings })] =
+            intents.as_slice()
+        else {
+            panic!("Hide must save visibility");
+        };
+        repository
+            .set_database_view_settings(*page, settings)
+            .unwrap();
+        data = repository.database(database).unwrap();
+        let (hidden, _) = frame(&mut data, Vec::new());
+        assert!(label(&hidden, heading).is_none());
+    }
+
+    assert_eq!(data.rows[0].page.id, record);
+    assert!(!data.table_column_visible(TableColumn::Name));
+    assert!(!data.table_column_visible(TableColumn::Created));
+    assert!(label(&frame(&mut data, Vec::new()).0, "+ New").is_some());
+    drop(repository);
+    let mut data = Repository::open(&path).unwrap().database(database).unwrap();
+    assert_eq!(
+        data.table_column_order(),
+        [status, TableColumn::Name, TableColumn::Created]
+    );
+    assert!(!data.table_column_visible(TableColumn::Name));
+    assert!(!data.table_column_visible(TableColumn::Created));
+    data.view_settings.table_show_name = true;
+    data.view_settings.table_show_created_at = true;
+    let (restored, _) = frame(&mut data, Vec::new());
+    assert!(label(&restored, "  Name").unwrap().x < label(&restored, "  Created").unwrap().x);
 }
 
 #[test]

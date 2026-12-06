@@ -228,10 +228,16 @@ pub(super) fn host(
     let broker = Broker::start()?;
     let run = runner::start_relay(
         RunRequest {
+            provider: crate::assistant::AssistantProvider::Codex,
             prompt: request.prompt,
+            system_prompt: String::new(),
+            history: Vec::new(),
+            user_message: String::new(),
             images,
             model: request.model,
             effort: request.effort,
+            api_base_url: String::new(),
+            api_key: String::new(),
             data_directory: workspace.path().to_owned(),
             context,
         },

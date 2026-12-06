@@ -28,12 +28,24 @@ pub enum RunEvent {
     Finished(std::result::Result<(), String>),
 }
 
+#[derive(Clone, Debug)]
+pub struct ConversationMessage {
+    pub role: &'static str,
+    pub text: String,
+}
+
 pub struct RunRequest {
+    pub provider: super::AssistantProvider,
     pub prompt: String,
+    pub system_prompt: String,
+    pub history: Vec<ConversationMessage>,
+    pub user_message: String,
     pub images: Vec<Vec<u8>>,
     pub data_directory: PathBuf,
     pub model: String,
     pub effort: String,
+    pub api_base_url: String,
+    pub api_key: String,
     pub context: egui::Context,
 }
 
@@ -111,7 +123,12 @@ fn start_task(
 pub fn start(request: RunRequest) -> RunHandle {
     start_task(
         request.context.clone(),
-        move |sender, shared, cancellation| run(&request, sender, shared, cancellation, None),
+        move |sender, shared, cancellation| match request.provider {
+            super::AssistantProvider::Codex => run(&request, sender, shared, cancellation, None),
+            super::AssistantProvider::OpenAiApi => {
+                super::openai::run(&request, sender, cancellation)
+            }
+        },
     )
 }
 

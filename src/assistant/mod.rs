@@ -1,6 +1,7 @@
 pub(crate) mod attachments;
 mod history;
 pub mod mcp;
+pub mod openai;
 pub mod runner;
 mod schema;
 pub mod tools;
@@ -33,6 +34,9 @@ const READ_ONLY_TOOLS: [&str; 6] = [
 pub const DEFAULT_MODEL: &str = "gpt-6-luna";
 pub const DEFAULT_EFFORT: &str = "high";
 pub const EFFORT_LEVELS: [&str; 3] = ["low", "medium", "high"];
+pub const DEFAULT_API_BASE_URL: &str = "https://api.openai.com/v1";
+pub const DEFAULT_API_MODEL: &str = "gpt-4o";
+pub const API_MODEL_PRESETS: [&str; 4] = ["gpt-4o", "gpt-4o-mini", "gpt-4.1", "o4-mini"];
 
 const SYSTEM_PREAMBLE: &str = "You are the Noteon Assistant, built into the user's local notes app Noteon. \
 Use ONLY the `noteon` MCP tools to read and change the workspace (pages, blocks, tables/databases). \
@@ -74,19 +78,64 @@ pub struct ChatMessage {
     pub(crate) outcome: Option<TaskOutcome>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AssistantProvider {
+    #[default]
+    Codex,
+    OpenAiApi,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AssistantSettings {
+    pub provider: AssistantProvider,
     pub model: String,
     pub effort: String,
+    pub api_base_url: String,
+    pub api_key: String,
+    pub api_model: String,
 }
 
 impl Default for AssistantSettings {
     fn default() -> Self {
         Self {
+            provider: AssistantProvider::Codex,
             model: DEFAULT_MODEL.to_string(),
             effort: DEFAULT_EFFORT.to_string(),
+            api_base_url: DEFAULT_API_BASE_URL.to_string(),
+            api_key: String::new(),
+            api_model: DEFAULT_API_MODEL.to_string(),
         }
+    }
+}
+
+impl AssistantSettings {
+    pub fn effective_api_base_url(&self) -> &str {
+        let trimmed = self.api_base_url.trim();
+        if trimmed.is_empty() {
+            DEFAULT_API_BASE_URL
+        } else {
+            trimmed
+        }
+    }
+
+    pub fn effective_api_model(&self) -> &str {
+        let trimmed = self.api_model.trim();
+        if trimmed.is_empty() {
+            DEFAULT_API_MODEL
+        } else {
+            trimmed
+        }
+    }
+
+    pub fn requires_api_key(&self) -> bool {
+        self.provider == AssistantProvider::OpenAiApi
+            && self.api_key.trim().is_empty()
+            && self
+                .effective_api_base_url()
+                .to_ascii_lowercase()
+                .contains("api.openai.com")
     }
 }
 
@@ -162,6 +211,7 @@ pub struct Assistant {
     pub open: bool,
     pub settings_open: bool,
     pub focus_input: bool,
+    pub(crate) show_api_key: bool,
     pub(crate) chats_open: bool,
     pub settings: AssistantSettings,
     pub quota: Option<CodexQuota>,
@@ -189,6 +239,12 @@ impl Assistant {
         }
         if settings.effort.trim().is_empty() {
             settings.effort = DEFAULT_EFFORT.to_string();
+        }
+        if settings.api_base_url.trim().is_empty() {
+            settings.api_base_url = DEFAULT_API_BASE_URL.to_string();
+        }
+        if settings.api_model.trim().is_empty() {
+            settings.api_model = DEFAULT_API_MODEL.to_string();
         }
         Self {
             settings,
@@ -496,6 +552,9 @@ impl Assistant {
         } else {
             &message.text
         };
+        let system_prompt = build_system_prompt(page.as_ref());
+        let conversation = build_conversation(&self.history.chats[chat].messages);
+        let user_message = request_text.to_owned();
         let mut prompt = build_prompt(
             &self.history.chats[chat].messages,
             request_text,
@@ -510,12 +569,22 @@ impl Assistant {
         self.history.chats[chat].messages.push(message);
         self.history_dirty = true;
         self.changed_data = false;
+        let model = match settings.provider {
+            AssistantProvider::Codex => settings.model,
+            AssistantProvider::OpenAiApi => settings.effective_api_model().to_owned(),
+        };
         let handle = start(RunRequest {
+            provider: settings.provider,
             prompt,
+            system_prompt,
+            history: conversation,
+            user_message,
             images,
             data_directory: data_directory.to_path_buf(),
-            model: settings.model,
+            model,
             effort: settings.effort,
+            api_base_url: settings.api_base_url,
+            api_key: settings.api_key,
             context: context.clone(),
         });
         self.running = Some(RunningChat { chat, turn, handle });
@@ -665,7 +734,7 @@ impl Assistant {
     }
 }
 
-fn build_prompt(history: &[ChatMessage], request: &str, page: Option<&PageContext>) -> String {
+fn build_system_prompt(page: Option<&PageContext>) -> String {
     let mut prompt = String::from(SYSTEM_PREAMBLE);
     prompt.push_str("\n\n");
     match page {
@@ -675,6 +744,38 @@ fn build_prompt(history: &[ChatMessage], request: &str, page: Option<&PageContex
         )),
         None => prompt.push_str("Active page: none\n"),
     }
+    prompt
+}
+
+fn build_conversation(history: &[ChatMessage]) -> Vec<runner::ConversationMessage> {
+    let recent: Vec<&ChatMessage> = history
+        .iter()
+        .filter(|message| !message.reverted && matches!(message.role, Role::User | Role::Assistant))
+        .collect();
+    let skip = recent.len().saturating_sub(HISTORY_LIMIT);
+    recent
+        .into_iter()
+        .skip(skip)
+        .map(|message| {
+            let role = if message.role == Role::User {
+                "user"
+            } else {
+                "assistant"
+            };
+            let mut text = message.text.clone();
+            if !message.images.is_empty() {
+                if !text.is_empty() {
+                    text.push(' ');
+                }
+                text.push_str(&format!("[{} image attachment(s)]", message.images.len()));
+            }
+            runner::ConversationMessage { role, text }
+        })
+        .collect()
+}
+
+fn build_prompt(history: &[ChatMessage], request: &str, page: Option<&PageContext>) -> String {
+    let mut prompt = build_system_prompt(page);
     let recent: Vec<&ChatMessage> = history
         .iter()
         .filter(|message| !message.reverted && matches!(message.role, Role::User | Role::Assistant))
@@ -999,5 +1100,34 @@ mod tests {
         assert!(
             !build_prompt(&saved.chats[0].messages, "Next task", None).contains("Rewind point")
         );
+    }
+
+    #[test]
+    fn settings_preserve_both_codex_and_openai_api_options() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(
+            directory.path().join(SETTINGS_FILE),
+            r#"{"model":"gpt-6.1-terra","effort":"medium"}"#,
+        )
+        .unwrap();
+        let mut assistant = Assistant::load(directory.path());
+        assert_eq!(assistant.settings.provider, AssistantProvider::Codex);
+        assert_eq!(assistant.settings.model, "gpt-6.1-terra");
+        assert_eq!(assistant.settings.api_base_url, DEFAULT_API_BASE_URL);
+        assert_eq!(assistant.settings.api_model, DEFAULT_API_MODEL);
+
+        assistant.settings.provider = AssistantProvider::OpenAiApi;
+        assistant.settings.api_base_url = "https://openrouter.ai/api/v1".into();
+        assistant.settings.api_key = "sk-or-test".into();
+        assistant.settings.api_model = "openai/gpt-4o-mini".into();
+        assistant.save_settings(directory.path());
+
+        let reloaded = Assistant::load(directory.path());
+        assert_eq!(reloaded.settings.provider, AssistantProvider::OpenAiApi);
+        assert_eq!(reloaded.settings.model, "gpt-6.1-terra");
+        assert_eq!(reloaded.settings.api_base_url, "https://openrouter.ai/api/v1");
+        assert_eq!(reloaded.settings.api_key, "sk-or-test");
+        assert_eq!(reloaded.settings.api_model, "openai/gpt-4o-mini");
+        assert!(!reloaded.settings.requires_api_key());
     }
 }

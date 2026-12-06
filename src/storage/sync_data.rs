@@ -376,6 +376,7 @@ pub(crate) struct SyncStore {
     directory: PathBuf,
     cache: SyncCache,
     local_write_seq: u64,
+    unchanged_delta: Option<((i64, u64), String, String)>,
 }
 
 impl SyncStore {
@@ -391,6 +392,7 @@ impl SyncStore {
                 .to_path_buf(),
             cache: SyncCache::default(),
             local_write_seq: 0,
+            unchanged_delta: None,
         })
     }
 
@@ -606,6 +608,21 @@ impl SyncStore {
         known_state_hash: Option<&str>,
         known_scope_hash: Option<&str>,
     ) -> Result<DeltaManifest> {
+        let stamp = self.change_stamp()?;
+        if let Some((previous, state, scope)) = &self.unchanged_delta
+            && *previous == stamp
+            && known_state_hash == Some(state)
+            && known_scope_hash == Some(scope)
+        {
+            return Ok(DeltaManifest {
+                state_hash: state.clone(),
+                scope_hash: scope.clone(),
+                generation: self.cache.generation.clone(),
+                versions: Vec::new(),
+                scope_keys: None,
+                offered: HashMap::new(),
+            });
+        }
         self.ensure_sync_seen()?;
         let tx = self.connection.transaction()?;
         self.cache.check_generation(&tx)?;
@@ -657,6 +674,7 @@ impl SyncStore {
             hash_entries.push((raw_key.as_str(), *revision, exists));
         }
         let (state_hash, scope_hash) = compute_scope_hashes(&self.cache.generation, &hash_entries);
+        self.unchanged_delta = Some((stamp, state_hash.clone(), scope_hash.clone()));
         let generation = self.cache.generation.clone();
         if known_state_hash == Some(state_hash.as_str()) {
             let scope_keys = (known_scope_hash != Some(scope_hash.as_str())).then_some(active_keys);
@@ -1690,6 +1708,7 @@ fn transform_special(
             for field in [
                 "gallery_visible_properties",
                 "table_visible_properties",
+                "table_column_order",
                 "board_visible_properties",
             ] {
                 if let Some(values) = settings

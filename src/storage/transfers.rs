@@ -458,6 +458,13 @@ fn remap_cloned_references(
                     *id = properties.get(id).copied().unwrap_or(*id);
                 }
             }
+            for column in &mut settings.table_column_order {
+                if let crate::domain::model::TableColumn::Property(id) = column
+                    && let Some(&new) = properties.get(id)
+                {
+                    *id = new;
+                }
+            }
             settings.table_column_widths = settings
                 .table_column_widths
                 .into_iter()

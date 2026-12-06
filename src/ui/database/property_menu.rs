@@ -20,6 +20,25 @@ pub fn show_property_edit_menu(
     intents: &mut Vec<Intent>,
     drafts: &mut Drafts<'_>,
 ) {
+    show_property_configuration(ui, property, busy, palette, true, intents, drafts);
+    if let Some(direction) = property_move_buttons(ui, !busy, !busy) {
+        intents.push(Intent::Action(Action::MoveDatabaseProperty {
+            property: property.id,
+            direction,
+        }));
+    }
+    show_delete_property(ui, property, busy, palette, intents);
+}
+
+pub(super) fn show_property_configuration(
+    ui: &mut Ui,
+    property: &DatabaseProperty,
+    busy: bool,
+    palette: Palette,
+    edit_name: bool,
+    intents: &mut Vec<Intent>,
+    drafts: &mut Drafts<'_>,
+) {
     let mobile = crate::ui::mobile::is_mobile(ui.ctx());
     let menu_w = if mobile {
         (ui.ctx().screen_rect().width() - 48.0).clamp(200.0, 260.0)
@@ -27,44 +46,46 @@ pub fn show_property_edit_menu(
         245.0
     };
     ui.set_min_width(menu_w);
-    let draft = drafts
-        .properties
-        .entry(property.id)
-        .or_insert_with(|| (property.name.clone(), String::new()));
-
     ui.label(
         RichText::new("EDIT PROPERTY")
             .font(FontId::proportional(10.5))
             .strong()
             .color(palette.muted),
     );
-    ui.horizontal(|ui| {
-        ui.label(
-            RichText::new(property_icon(&property.kind))
-                .font(FontId::proportional(13.0))
-                .color(palette.muted),
-        );
-        let name_changed = !draft.0.trim().is_empty() && draft.0.trim() != property.name;
-        let input_w = if name_changed { 170.0 } else { 205.0 };
-        let name_resp = ui.add_enabled(
-            !busy,
-            egui::TextEdit::singleline(&mut draft.0).desired_width(input_w),
-        );
-        let enter_pressed = name_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-        let apply_clicked = name_changed
-            && ui
-                .small_button(RichText::new("✓").color(palette.accent).strong())
-                .on_hover_text("Save name")
-                .clicked();
-        if (name_resp.lost_focus() || enter_pressed || apply_clicked) && name_changed {
-            intents.push(Intent::Action(Action::RenameDatabaseProperty {
-                property: property.id,
-                name: draft.0.trim().to_owned(),
-            }));
-        }
-    });
+    if edit_name {
+        let draft = drafts
+            .properties
+            .entry(property.id)
+            .or_insert_with(|| (property.name.clone(), String::new()));
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(property_icon(&property.kind))
+                    .font(FontId::proportional(13.0))
+                    .color(palette.muted),
+            );
+            let name_changed = !draft.0.trim().is_empty() && draft.0.trim() != property.name;
+            let input_w = if name_changed { 170.0 } else { 205.0 };
+            let name_resp = ui.add_enabled(
+                !busy,
+                egui::TextEdit::singleline(&mut draft.0).desired_width(input_w),
+            );
+            let enter_pressed =
+                name_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            let apply_clicked = name_changed
+                && ui
+                    .small_button(RichText::new("✓").color(palette.accent).strong())
+                    .on_hover_text("Save name")
+                    .clicked();
+            if (name_resp.lost_focus() || enter_pressed || apply_clicked) && name_changed {
+                intents.push(Intent::Action(Action::RenameDatabaseProperty {
+                    property: property.id,
+                    name: draft.0.trim().to_owned(),
+                }));
+            }
+        });
+        ui.add_space(4.0);
+    }
 
-    ui.add_space(4.0);
     if let Some(new_kind) = crate::ui::page_properties::show_property_type_selector_button(
         ui,
         ("db-prop-kind-picker", property.id),
@@ -253,30 +274,38 @@ pub fn show_property_edit_menu(
             }
         });
     }
+}
 
+pub(super) fn property_move_buttons(
+    ui: &mut Ui,
+    can_move_up: bool,
+    can_move_down: bool,
+) -> Option<i32> {
     ui.separator();
     ui.horizontal(|ui| {
-        if ui
-            .add_enabled(!busy, egui::Button::new("↑ Move up"))
-            .clicked()
-        {
-            intents.push(Intent::Action(Action::MoveDatabaseProperty {
-                property: property.id,
-                direction: -1,
-            }));
-        }
-        if ui
-            .add_enabled(!busy, egui::Button::new("↓ Move down"))
-            .clicked()
-        {
-            intents.push(Intent::Action(Action::MoveDatabaseProperty {
-                property: property.id,
-                direction: 1,
-            }));
-        }
-    });
+        let up = ui
+            .add_enabled(can_move_up, egui::Button::new("↑ Move up"))
+            .clicked();
+        let down = ui
+            .add_enabled(can_move_down, egui::Button::new("↓ Move down"))
+            .clicked();
+        up.then_some(-1).or_else(|| down.then_some(1))
+    })
+    .inner
+}
+
+pub(super) fn show_delete_property(
+    ui: &mut Ui,
+    property: &DatabaseProperty,
+    busy: bool,
+    palette: Palette,
+    intents: &mut Vec<Intent>,
+) {
     if ui
-        .button(RichText::new("🗑  Delete property").color(palette.danger))
+        .add_enabled(
+            !busy,
+            egui::Button::new(RichText::new("🗑  Delete property").color(palette.danger)),
+        )
         .clicked()
     {
         intents.push(Intent::Action(Action::DeleteDatabaseProperty(property.id)));

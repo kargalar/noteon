@@ -194,6 +194,203 @@ fn media_drop_targets_scrolled_blocks_and_the_column_under_the_pointer() {
 }
 
 #[test]
+fn hovered_image_shows_a_thumbnail_before_inserting_a_block() {
+    use noteon::worker::Action;
+    use std::time::{Duration, Instant};
+
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("preview.png");
+    image::RgbaImage::from_pixel(17, 11, image::Rgba([230, 10, 90, 255]))
+        .save(&path)
+        .unwrap();
+    let context = egui::Context::default();
+    let mut editor = editor("Block", 2);
+    frame(&context, &mut editor, Vec::new(), Modifiers::NONE);
+    let pointer = context
+        .read_response(egui::Id::new(("row", 1_i64)))
+        .unwrap()
+        .rect
+        .center();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let mut intents = Vec::new();
+        let output = context.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280.0, 860.0),
+                )),
+                events: vec![Event::PointerMoved(pointer)],
+                hovered_files: vec![egui::HoveredFile {
+                    path: Some(path.clone()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    intents.extend(editor.show(ui, Palette::new(false), &[]));
+                });
+            },
+        );
+        assert!(
+            !intents
+                .iter()
+                .any(|intent| matches!(intent, Intent::Action(Action::ImportMedia { .. })))
+        );
+        let painted = output.textures_delta.set.iter().any(|(id, texture)| {
+            texture.image.size() == [17, 11] && output.shapes.iter().any(|shape| {
+                matches!(&shape.shape, egui::Shape::Mesh(mesh) if mesh.texture_id == *id)
+            })
+        });
+        if painted {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "hovered image did not render a thumbnail"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn block_drag_opens_a_gap_before_release() {
+    use noteon::domain::model::DropPlacement;
+    use noteon::worker::Action;
+
+    let context = egui::Context::default();
+    let mut editor = editor("Block", 5);
+    editor.cache.blocks.get_mut(&2).unwrap().content = "Target block".into();
+    let viewport_size = egui::vec2(1280.0, 860.0);
+    let (_, initial) = frame_with_output(
+        &context,
+        &mut editor,
+        Vec::new(),
+        Modifiers::NONE,
+        viewport_size,
+    );
+    let target_y = |output: &egui::FullOutput| {
+        output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text() == "Target block" => Some(text.pos.y),
+                _ => None,
+            })
+            .unwrap()
+    };
+    let row = |id| {
+        context
+            .read_response(egui::Id::new(("row", id)))
+            .unwrap()
+            .rect
+    };
+    let start = row(1_i64).min + egui::vec2(10.0, 10.0);
+    let third = row(3);
+    let end = egui::pos2(third.center().x, third.top() + 3.0);
+    let button = |pos, pressed| Event::PointerButton {
+        pos,
+        pressed,
+        button: egui::PointerButton::Primary,
+        modifiers: Modifiers::NONE,
+    };
+    frame(
+        &context,
+        &mut editor,
+        vec![Event::PointerMoved(start)],
+        Modifiers::NONE,
+    );
+    frame(
+        &context,
+        &mut editor,
+        vec![button(start, true)],
+        Modifiers::NONE,
+    );
+    frame(
+        &context,
+        &mut editor,
+        vec![Event::PointerMoved(end)],
+        Modifiers::NONE,
+    );
+    let (hovering, preview) = frame_with_output(
+        &context,
+        &mut editor,
+        Vec::new(),
+        Modifiers::NONE,
+        viewport_size,
+    );
+    assert!(target_y(&preview) > target_y(&initial) + 15.0);
+    assert!(
+        !hovering
+            .iter()
+            .any(|intent| matches!(intent, Intent::Action(Action::ArrangeBlocks { .. })))
+    );
+    let released = frame(
+        &context,
+        &mut editor,
+        vec![button(end, false)],
+        Modifiers::NONE,
+    );
+    assert!(released.iter().any(|intent| matches!(intent,
+        Intent::Action(Action::ArrangeBlocks {
+            page: 1, sources, target: 3, placement: DropPlacement::Before,
+        }) if sources == &[1]
+    )));
+}
+
+#[test]
+fn middle_button_scrolls_long_pages_and_stops_at_the_last_block() {
+    let context = egui::Context::default();
+    let mut editor = editor("Block", 44);
+    let mut scroll_id = egui::Id::NULL;
+    let _ = context.run(egui::RawInput::default(), |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            scroll_id = ui.make_persistent_id(egui::Id::new(("document", 1_i64)));
+        });
+    });
+    frame(&context, &mut editor, Vec::new(), Modifiers::NONE);
+    let offset = || {
+        egui::scroll_area::State::load(&context, scroll_id)
+            .unwrap()
+            .offset
+            .y
+    };
+    let anchor = egui::pos2(630.0, 385.0);
+    let button = |pressed| Event::PointerButton {
+        pos: anchor,
+        pressed,
+        button: egui::PointerButton::Middle,
+        modifiers: Modifiers::NONE,
+    };
+    frame(
+        &context,
+        &mut editor,
+        vec![Event::PointerMoved(anchor), button(true), button(false)],
+        Modifiers::NONE,
+    );
+    let below = anchor + egui::vec2(0.0, 120.0);
+    frame(
+        &context,
+        &mut editor,
+        vec![Event::PointerMoved(below)],
+        Modifiers::NONE,
+    );
+    frame(&context, &mut editor, Vec::new(), Modifiers::NONE);
+    assert!(offset() > 0.0);
+
+    for _ in 0..160 {
+        frame(&context, &mut editor, Vec::new(), Modifiers::NONE);
+    }
+    let track = context.read_response(scroll_id.with(1_usize)).unwrap().rect;
+    let remaining_space = track.height() + offset() - editor.layout.total();
+    assert!(
+        (20.0..=55.0).contains(&remaining_space),
+        "{remaining_space}"
+    );
+}
+
+#[test]
 fn embedded_tables_resize_the_containing_row_before_following_blocks_are_drawn() {
     use noteon::domain::model::{DatabaseData, DatabaseView, DatabaseViewSettings};
     use noteon::ui::editor::DatabaseContext;

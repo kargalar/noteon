@@ -2,13 +2,17 @@ use crate::ui::menus::{PersistentContextMenu, PersistentMenuUi};
 
 use eframe::egui::{self, Color32, FontId, RichText, Ui};
 
-use crate::domain::model::{DatabaseData, DatabaseProperty, DatabaseRow};
+use crate::domain::model::{
+    DatabaseData, DatabaseProperty, DatabaseRow, DatabaseViewSettings, TableColumn,
+};
 use crate::ui::page_properties::property_icon;
 use crate::worker::Action;
 
 use crate::ui::{Intent, palette::Palette};
 
-use super::property_menu::show_property_edit_menu;
+use super::property_menu::{
+    property_move_buttons, show_delete_property, show_property_configuration,
+};
 use super::property_value::PropertyEditorStyle;
 use super::shared::{EMPTY_RECORD_NAME, format_date};
 use super::table::{MOBILE_LONG_PRESS_SECS, MOBILE_MOVE_SLOP_PX};
@@ -215,121 +219,47 @@ pub(super) enum ColumnHold {
     Consumed,
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 struct ColumnPress {
-    origin: egui::Pos2,
-    started_at: f64,
-    opened: bool,
-}
-
-pub(super) fn mobile_column_hold(response: &egui::Response) -> ColumnHold {
-    let ctx = &response.ctx;
-    let id = response.id.with("column-press");
-    let (position, pressed, down, released, cancelled, time) = ctx.input(|input| {
-        let pointer = &input.pointer;
-        (
-            pointer.interact_pos(),
-            pointer.primary_pressed(),
-            pointer.primary_down(),
-            pointer.button_released(egui::PointerButton::Primary),
-            input.events.iter().any(|event| {
-                matches!(
-                    event,
-                    egui::Event::Touch {
-                        phase: egui::TouchPhase::Cancel,
-                        ..
-                    }
-                )
-            }) || input.multi_touch().is_some(),
-            input.time,
-        )
-    });
-    let previous = ctx.data_mut(|data| data.remove_temp::<ColumnPress>(id));
-    let Some(origin) = position.filter(|_| !cancelled) else {
-        return ColumnHold::Idle;
-    };
-    let mut press = if pressed {
-        if !down || !response.is_pointer_button_down_on() {
-            return ColumnHold::Idle;
-        }
-        ColumnPress {
-            origin,
-            started_at: time,
-            opened: false,
-        }
-    } else if let Some(press) = previous {
-        press
-    } else {
-        return ColumnHold::Idle;
-    };
-    if press.opened {
-        if down {
-            ctx.data_mut(|data| data.insert_temp(id, press));
-        }
-        return ColumnHold::Consumed;
-    }
-    if origin.distance(press.origin) > MOBILE_MOVE_SLOP_PX || (!down && !released) {
-        return ColumnHold::Idle;
-    }
-    let elapsed = time - press.started_at;
-    if elapsed >= MOBILE_LONG_PRESS_SECS {
-        if down {
-            press.opened = true;
-            ctx.data_mut(|data| data.insert_temp(id, press));
-            // Stop the horizontal scroll area's drag before opening over the header.
-            ctx.stop_dragging();
-        }
-        ColumnHold::OpenPanel
-    } else {
-        if down {
-            ctx.data_mut(|data| data.insert_temp(id, press));
-            ctx.request_repaint_after(std::time::Duration::from_secs_f64(
-                (MOBILE_LONG_PRESS_SECS - elapsed).max(0.016),
-            ));
-        }
-        ColumnHold::Idle
-    }
-}
-
-#[derive(Clone, Copy, Default)]
-struct PropertyPress {
-    property: i64,
+    column: TableColumn,
     origin: egui::Pos2,
     started_at: f64,
     dragging: bool,
 }
 
 #[derive(Clone, Copy)]
-pub(super) enum PropertyGesture {
-    Held(i64),
-    OpenPanel(i64),
+pub(super) enum ColumnGesture {
+    Held(TableColumn),
+    OpenPanel(TableColumn),
     Drag {
-        property: i64,
+        column: TableColumn,
         position: egui::Pos2,
         released: bool,
     },
 }
 
-impl PropertyGesture {
-    pub(super) fn hold_for(self, property: i64) -> ColumnHold {
+impl ColumnGesture {
+    pub(super) fn hold_for(self, column: TableColumn) -> ColumnHold {
         match self {
-            Self::OpenPanel(id) if id == property => ColumnHold::OpenPanel,
-            Self::Held(id) | Self::Drag { property: id, .. } if id == property => {
-                ColumnHold::Consumed
-            }
+            Self::OpenPanel(id) if id == column => ColumnHold::OpenPanel,
+            Self::Held(id) | Self::Drag { column: id, .. } if id == column => ColumnHold::Consumed,
             _ => ColumnHold::Idle,
         }
     }
 }
 
-pub(super) fn update_property_press(
+pub(super) fn update_column_press(
     ctx: &egui::Context,
     press_id: egui::Id,
-    properties: &[&DatabaseProperty],
+    columns: &[TableColumn],
     busy: bool,
     mobile: bool,
-) -> Option<PropertyGesture> {
-    let mut press = ctx.data_mut(|state| state.remove_temp::<PropertyPress>(press_id))?;
+) -> Option<ColumnGesture> {
+    let mut press = ctx.data_mut(|state| {
+        let press = state.get_temp::<ColumnPress>(press_id);
+        state.remove::<ColumnPress>(press_id);
+        press
+    })?;
     let (position, down, released, elapsed) = ctx.input(|input| {
         let pointer = &input.pointer;
         let cancelled = pointer.primary_pressed()
@@ -352,11 +282,7 @@ pub(super) fn update_property_press(
         )
     });
     let position = position?;
-    if (!down && !released)
-        || !properties
-            .iter()
-            .any(|property| property.id == press.property)
-    {
+    if (!down && !released) || !columns.contains(&press.column) {
         return None;
     }
 
@@ -373,7 +299,7 @@ pub(super) fn update_property_press(
         return None;
     }
 
-    let can_reorder = !busy && properties.len() > 1;
+    let can_reorder = !busy && columns.len() > 1;
     if can_reorder && delta.x.abs() >= slop && delta.x.abs() >= delta.y.abs() {
         press.dragging = true;
     }
@@ -389,19 +315,54 @@ pub(super) fn update_property_press(
         ctx.data_mut(|state| state.insert_temp(press_id, press));
     }
     if press.dragging {
-        Some(PropertyGesture::Drag {
-            property: press.property,
+        Some(ColumnGesture::Drag {
+            column: press.column,
             position,
             released,
         })
     } else if mobile {
         Some(if released {
-            PropertyGesture::OpenPanel(press.property)
+            ColumnGesture::OpenPanel(press.column)
         } else {
-            PropertyGesture::Held(press.property)
+            ColumnGesture::Held(press.column)
         })
     } else {
         None
+    }
+}
+
+pub(super) fn track_column_press(
+    response: &egui::Response,
+    press_id: egui::Id,
+    column: TableColumn,
+    busy: bool,
+    mobile: bool,
+) {
+    if busy || !response.is_pointer_button_down_on() {
+        return;
+    }
+    let ctx = &response.ctx;
+    if let Some((origin, started_at)) = ctx.input(|input| {
+        input
+            .pointer
+            .interact_pos()
+            .filter(|_| input.pointer.primary_pressed())
+            .map(|origin| (origin, input.time))
+    }) {
+        ctx.data_mut(|state| {
+            state.insert_temp(
+                press_id,
+                ColumnPress {
+                    column,
+                    origin,
+                    started_at,
+                    dragging: false,
+                },
+            )
+        });
+        if mobile {
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(MOBILE_LONG_PRESS_SECS));
+        }
     }
 }
 
@@ -554,32 +515,13 @@ pub(super) fn show_property_header(
         PropertyHeaderInteraction::Desktop { press_id, hold, .. }
         | PropertyHeaderInteraction::Mobile { press_id, hold } => (press_id, hold),
     };
-    if !busy
-        && resp.is_pointer_button_down_on()
-        && let Some((origin, started_at)) = ui.input(|input| {
-            input
-                .pointer
-                .interact_pos()
-                .filter(|_| input.pointer.primary_pressed())
-                .map(|position| (position, input.time))
-        })
-    {
-        ui.ctx().data_mut(|state| {
-            state.insert_temp(
-                press_id,
-                PropertyPress {
-                    property: property.id,
-                    origin,
-                    started_at,
-                    dragging: false,
-                },
-            );
-        });
-        if mobile {
-            ui.ctx()
-                .request_repaint_after(std::time::Duration::from_secs_f64(MOBILE_LONG_PRESS_SECS));
-        }
-    }
+    track_column_press(
+        &resp,
+        press_id,
+        TableColumn::Property(property.id),
+        busy,
+        mobile,
+    );
     if mobile {
         let popup_id = resp.id.with("column-panel");
         if hold == ColumnHold::OpenPanel || resp.secondary_clicked() {
@@ -590,8 +532,12 @@ pub(super) fn show_property_header(
         return crate::ui::menus::popup_below_widget(ui, popup_id, &resp, |ui| {
             let new_width = show_column_width(ui, column_width, TABLE_PROPERTY_MIN_WIDTH, busy);
             show_column_sort(ui, data, &sort_key, intents);
+            ui.horizontal_wrapped(|ui| {
+                show_property_column_actions(ui, data, property, style, rename_id, intents);
+            });
             ui.separator();
-            show_property_edit_menu(ui, property, busy, palette, intents, drafts);
+            show_property_configuration(ui, property, busy, palette, false, intents, drafts);
+            show_table_property_moves(ui, data, property, busy, intents);
             new_width
         })
         .and_then(|response| response.inner);
@@ -602,17 +548,13 @@ pub(super) fn show_property_header(
         property.name
     ));
     if hold == ColumnHold::Idle && resp.double_clicked() && !busy {
-        ui.ctx().data_mut(|state| {
-            state.insert_temp(rename_id, property.name.clone());
-        });
-        ui.memory_mut(|memory| memory.request_focus(rename_id));
-        ui.ctx().request_repaint();
+        start_property_rename(ui, property, rename_id);
     } else if hold == ColumnHold::Idle && resp.clicked() {
         toggle_sort(data, &sort_key, intents);
     }
 
     resp.persistent_context_menu(|ui| {
-        show_property_column_menu(ui, property, busy, palette, intents, drafts);
+        show_property_column_menu(ui, data, property, style, rename_id, intents, drafts);
     });
 
     if show_more {
@@ -621,7 +563,7 @@ pub(super) fn show_property_header(
             ui.memory_mut(|memory| memory.open_popup(options_id));
         }
         crate::ui::menus::popup_below_widget(ui, options_id, &more, |ui| {
-            show_property_column_menu(ui, property, busy, palette, intents, drafts);
+            show_property_column_menu(ui, data, property, style, rename_id, intents, drafts);
         });
     }
     None
@@ -629,15 +571,122 @@ pub(super) fn show_property_header(
 
 fn show_property_column_menu(
     ui: &mut Ui,
+    data: &DatabaseData,
     property: &DatabaseProperty,
-    busy: bool,
-    palette: Palette,
+    style: PropertyEditorStyle,
+    rename_id: egui::Id,
     intents: &mut Vec<Intent>,
     drafts: &mut Drafts<'_>,
 ) {
     ui.persistent_menu_button("Edit property", |ui| {
-        show_property_edit_menu(ui, property, busy, palette, intents, drafts);
+        show_property_configuration(
+            ui,
+            property,
+            style.busy,
+            style.palette,
+            false,
+            intents,
+            drafts,
+        );
+        show_table_property_moves(ui, data, property, style.busy, intents);
     });
+    show_property_column_actions(ui, data, property, style, rename_id, intents);
+}
+
+fn show_table_property_moves(
+    ui: &mut Ui,
+    data: &DatabaseData,
+    property: &DatabaseProperty,
+    busy: bool,
+    intents: &mut Vec<Intent>,
+) {
+    let column = TableColumn::Property(property.id);
+    let visible: Vec<_> = data
+        .table_column_order()
+        .into_iter()
+        .filter(|&column| data.table_column_visible(column))
+        .collect();
+    let Some(source) = visible.iter().position(|&item| item == column) else {
+        return;
+    };
+    if let Some(direction) =
+        property_move_buttons(ui, !busy && source > 0, !busy && source + 1 < visible.len())
+    {
+        let target = visible[source.checked_add_signed(direction as isize).unwrap()];
+        let mut settings = data.view_settings.clone();
+        if reorder_table_column(data, column, target, direction > 0, &mut settings, intents) {
+            intents.push(Intent::Action(Action::SetDatabaseViewSettings {
+                page: data.page_id,
+                settings,
+            }));
+        }
+    }
+}
+
+pub(super) fn reorder_table_column(
+    data: &DatabaseData,
+    column: TableColumn,
+    target: TableColumn,
+    after: bool,
+    settings: &mut DatabaseViewSettings,
+    intents: &mut Vec<Intent>,
+) -> bool {
+    if data.view_settings.table_column_order.is_empty()
+        && let (TableColumn::Property(property), TableColumn::Property(target)) = (column, target)
+    {
+        intents.push(Intent::Action(Action::ReorderDatabaseProperty {
+            database: data.page_id,
+            property,
+            target,
+            after,
+        }));
+        false
+    } else {
+        let mut order = data.table_column_order();
+        TableColumn::move_relative(&mut order, column, target, after);
+        settings.table_column_order = order;
+        true
+    }
+}
+
+fn show_property_column_actions(
+    ui: &mut Ui,
+    data: &DatabaseData,
+    property: &DatabaseProperty,
+    style: PropertyEditorStyle,
+    rename_id: egui::Id,
+    intents: &mut Vec<Intent>,
+) {
+    if ui
+        .add_enabled(!style.busy, egui::Button::new("Rename"))
+        .clicked()
+    {
+        start_property_rename(ui, property, rename_id);
+        ui.close_menu();
+    }
+    if ui
+        .add_enabled(!style.busy, egui::Button::new("Hide"))
+        .clicked()
+    {
+        let mut settings = data.view_settings.clone();
+        settings
+            .table_visible_properties
+            .get_or_insert_with(|| data.properties.iter().map(|column| column.id).collect())
+            .retain(|id| *id != property.id);
+        intents.push(Intent::Action(Action::SetDatabaseViewSettings {
+            page: data.page_id,
+            settings,
+        }));
+        ui.close_menu();
+    }
+    show_delete_property(ui, property, style.busy, style.palette, intents);
+}
+
+fn start_property_rename(ui: &Ui, property: &DatabaseProperty, rename_id: egui::Id) {
+    ui.ctx()
+        .data_mut(|state| state.insert_temp(rename_id, property.name.clone()));
+    ui.memory_mut(|memory| memory.request_focus(rename_id));
+    ui.ctx().request_repaint();
 }
 
 #[cfg(test)]

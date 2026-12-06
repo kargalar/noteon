@@ -358,10 +358,7 @@ pub(super) fn show_text(
                                             },
                                         );
 
-                                        let clicked = ui.input(|i| {
-                                            i.pointer.primary_clicked()
-                                                || i.pointer.button_clicked(egui::PointerButton::Middle)
-                                        });
+                                        let clicked = ui.input(|i| i.pointer.primary_clicked());
                                         let is_dragging =
                                             ui.input(|i| i.pointer.is_decidedly_dragging());
                                         let allow_mobile_tap = !crate::ui::mobile::is_mobile(ui.ctx()) || !was_focused;

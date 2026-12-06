@@ -1,5 +1,7 @@
 use super::{DatabaseContext, Editor, block, header::Canvas};
-use crate::domain::model::{BlockId, BlockKind, BulkBlockStyleOp, InlineFontFamily, PageId};
+use crate::domain::model::{
+    BlockId, BlockKind, BulkBlockStyleOp, DropPlacement, InlineFontFamily, PageId,
+};
 use crate::domain::virtual_layout::VirtualLayout;
 use crate::ui::menus::PersistentMenuUi;
 use crate::ui::{Intent, palette::Palette};
@@ -15,7 +17,6 @@ struct RowDrawContext<'a, 'database> {
     generation: u64,
     databases: &'a mut DatabaseContext<'database>,
     intents: &'a mut Vec<Intent>,
-    header_offset: f32,
     embedded_db_rects: &'a mut Vec<Rect>,
     mobile_block_interaction: Option<MobileBlockInteraction>,
 }
@@ -23,6 +24,16 @@ struct RowDrawContext<'a, 'database> {
 const DOCUMENT_SCROLL: &str = "document";
 const BLOCK_HOLD_SECS: f64 = 0.35;
 const BLOCK_DRAG_SLOP: f32 = 10.0;
+const BLOCK_DROP_GAP: f32 = 28.0;
+const DOCUMENT_TAIL: f32 = 36.0;
+
+#[derive(Clone, Copy)]
+struct BlockDropTarget {
+    row: usize,
+    column: usize,
+    position: usize,
+    placement: DropPlacement,
+}
 
 #[derive(Clone, Copy)]
 pub(super) struct MobileBlockPress {
@@ -61,7 +72,14 @@ impl Editor {
             let scroll_id = ui.make_persistent_id(egui::Id::new((DOCUMENT_SCROLL, page_id)));
             crate::ui::selection::suppress_marquee_for_scrollbar(ui, scroll_id, 1);
         }
-        let scroll = self.scroll_area(page_id, mobile, outline_len, true);
+        let middle_scroll = (!mobile)
+            .then(|| middle_button_scroll(ui, page_id, canvas, palette))
+            .flatten();
+        let block_dragging =
+            egui::DragAndDrop::has_payload_of_type::<(PageId, Vec<BlockId>)>(ui.ctx());
+        let scroll = self
+            .scroll_area(page_id, mobile, outline_len, true)
+            .animated(middle_scroll.is_none() && !block_dragging);
         let mut intents = Vec::new();
         let mut embedded_db_rects = Vec::new();
         self.rendered_blocks = 0;
@@ -75,11 +93,16 @@ impl Editor {
                     generation,
                     databases: context,
                     intents: &mut intents,
-                    header_offset: 0.0,
                     embedded_db_rects: &mut embedded_db_rects,
                     mobile_block_interaction: None,
                 },
-            )
+            );
+            if let Some(delta) = middle_scroll {
+                ui.scroll_with_delta_animation(
+                    vec2(0.0, delta),
+                    egui::style::ScrollAnimation::none(),
+                );
+            }
         });
         self.scroll_offset = output.state.offset.y;
         handle_editor_undo_redo(ui, &mut intents);
@@ -120,7 +143,8 @@ impl Editor {
                 .data(|data| data.get_temp::<Pos2>(swipe_id).is_some());
         let block_interaction = self.update_mobile_block_press(ui, page_id, widget_scope);
         let drag_to_scroll = block_interaction.is_none()
-            && !crate::ui::database::is_mobile_table_drag_active(ui.ctx());
+            && !crate::ui::database::is_mobile_table_drag_active(ui.ctx())
+            && !crate::ui::page_properties::is_mobile_sheet_open(ui.ctx());
         let dragging_block = matches!(block_interaction, Some(MobileBlockInteraction::Dragging(_)));
         let scroll = self
             .scroll_area(page_id, true, outline_len, drag_to_scroll)
@@ -183,7 +207,6 @@ impl Editor {
                     generation,
                     databases: context,
                     intents: &mut intents,
-                    header_offset: header_height,
                     embedded_db_rects: &mut embedded_db_rects,
                     mobile_block_interaction: block_interaction,
                 },
@@ -443,6 +466,80 @@ impl Editor {
         scroll
     }
 
+    fn block_drop_target(
+        &self,
+        ui: &Ui,
+        databases: &DatabaseContext<'_>,
+        origin: Pos2,
+        width: f32,
+        pointer: Pos2,
+        mobile: bool,
+    ) -> Option<BlockDropTarget> {
+        let document = self.document.as_ref()?;
+        if self.layout.is_empty() || !(origin.x..=origin.x + width).contains(&pointer.x) {
+            return None;
+        }
+        let row = self.layout.row_at((pointer.y - origin.y).max(0.0));
+        let row_top = origin.y + self.layout.top(row);
+        let row_positions = &self.visual_rows[row];
+        let columns = row_columns(row_positions, &document.outline);
+        let widths = row_column_widths(row_positions, &document.outline, width);
+        let mut left = origin.x;
+        for (column, (positions, width)) in columns.iter().zip(widths).enumerate() {
+            let right = left + width;
+            if (left..=right).contains(&pointer.x) {
+                let mut top = row_top;
+                for (index, &position) in positions.iter().enumerate() {
+                    let height = block_height(
+                        ui,
+                        position,
+                        width,
+                        &document.outline,
+                        &self.cache,
+                        databases,
+                    );
+                    let bottom = top + height;
+                    if pointer.y <= bottom || index + 1 == positions.len() {
+                        let after = pointer.y >= top + height * 0.5;
+                        let side_zone = width * 0.22;
+                        let placement = if !mobile
+                            && (top..=bottom).contains(&pointer.y)
+                            && pointer.x <= left + side_zone
+                        {
+                            DropPlacement::Left
+                        } else if !mobile
+                            && (top..=bottom).contains(&pointer.y)
+                            && pointer.x >= right - side_zone
+                        {
+                            DropPlacement::Right
+                        } else if document.outline[position].column_group.is_some()
+                            && !ui.input(|input| input.modifiers.shift)
+                        {
+                            if after {
+                                DropPlacement::AfterInColumn
+                            } else {
+                                DropPlacement::BeforeInColumn
+                            }
+                        } else if after {
+                            DropPlacement::After
+                        } else {
+                            DropPlacement::Before
+                        };
+                        return Some(BlockDropTarget {
+                            row,
+                            column,
+                            position,
+                            placement,
+                        });
+                    }
+                    top = bottom;
+                }
+            }
+            left = right + COLUMN_GAP;
+        }
+        None
+    }
+
     fn draw_rows(&mut self, ui: &mut Ui, context: &mut RowDrawContext<'_, '_>) {
         let viewport = context.viewport;
         let canvas = context.canvas;
@@ -464,10 +561,38 @@ impl Editor {
         let mut touched = Vec::new();
         let origin = ui.cursor().min + vec2(inset, 0.0);
         let mobile = crate::ui::mobile::is_mobile(ui.ctx());
-        let min_content_h =
-            context.header_offset + self.layout.total() + if mobile { 120.0 } else { 65.0 };
-        ui.set_min_height(min_content_h);
         ui.set_min_width(width - 14.0);
+        let visible_content = page_rect.intersect(ui.clip_rect());
+        // Use the document geometry for hit testing so an open gap cannot move its own target.
+        let mut block_drop = None;
+        if let Some(payload) = egui::DragAndDrop::payload::<(PageId, Vec<BlockId>)>(ui.ctx())
+            && payload.0 == page_id
+            && let Some(pointer) = ui.ctx().pointer_interact_pos()
+            && visible_content.contains(pointer)
+            && ui.is_enabled()
+            && ui.ctx().layer_id_at(pointer) == Some(ui.layer_id())
+        {
+            if !mobile {
+                scroll_near_drag_edge(ui, visible_content);
+            }
+            if let Some(target) =
+                self.block_drop_target(ui, databases, origin, document_width, pointer, mobile)
+                && !payload.1.contains(&document.outline[target.position].id)
+            {
+                if ui.input(|input| input.pointer.button_released(egui::PointerButton::Primary)) {
+                    egui::DragAndDrop::clear_payload(ui.ctx());
+                    intents.push(Intent::Action(Action::ArrangeBlocks {
+                        page: page_id,
+                        sources: payload.1.clone(),
+                        target: document.outline[target.position].id,
+                        placement: target.placement,
+                    }));
+                } else {
+                    block_drop = Some(target);
+                }
+            }
+        }
+        let mut vertical_gap = 0.0;
         let start = if self.layout.is_empty() {
             0
         } else {
@@ -527,16 +652,13 @@ impl Editor {
         let mut append_areas = Vec::new();
         for row_index in start..end {
             let row = self.visual_rows[row_index].clone();
-            let top = self.layout.top(row_index);
+            let row_drop = block_drop.filter(|target| target.row == row_index);
+            let top = self.layout.top(row_index) + vertical_gap;
             let rect = Rect::from_min_size(
                 origin + vec2(0.0, top),
                 vec2(document_width, self.layout.height(row_index)),
             );
-            let columns = if mobile {
-                row.iter().map(|&p| vec![p]).collect::<Vec<_>>()
-            } else {
-                row_columns(&row, &document.outline)
-            };
+            let columns = row_columns(&row, &document.outline);
             let mut ratios: Vec<_> = columns
                 .iter()
                 .map(|positions| {
@@ -554,14 +676,55 @@ impl Editor {
                     }
                 }
             }
-            let widths = widths_for_ratios(&ratios, document_width);
+            let side_drop = row_drop.filter(|target| {
+                matches!(target.placement, DropPlacement::Left | DropPlacement::Right)
+            });
+            let side_gap = if side_drop.is_some() {
+                (document_width * 0.14).min(96.0)
+            } else {
+                0.0
+            };
+            let widths = widths_for_ratios(&ratios, document_width - side_gap);
+            let mut content_top = rect.top();
+            if row_drop.is_some_and(|target| target.placement == DropPlacement::Before) {
+                paint_block_drop_gap(ui, rect.min, vec2(document_width, BLOCK_DROP_GAP), palette);
+                content_top += BLOCK_DROP_GAP;
+                vertical_gap += BLOCK_DROP_GAP;
+            }
             let mut rendered_height: f32 = 0.0;
+            let mut base_height: f32 = 0.0;
             let mut x = rect.left();
             let first_column_tail = append_areas.len();
             for (column, positions) in columns.iter().enumerate() {
                 let block_width = widths[column];
                 let mut column_height = 0.0;
+                let column_drop = row_drop.filter(|target| target.column == column);
+                let mut in_column_gap = 0.0;
+                if side_drop.is_some_and(|target| {
+                    target.column + usize::from(target.placement == DropPlacement::Right) == column
+                }) {
+                    paint_block_drop_gap(
+                        ui,
+                        pos2(x, content_top),
+                        vec2(side_gap, rect.height()),
+                        palette,
+                    );
+                    x += side_gap;
+                }
                 for position in positions.iter().copied() {
+                    let target_placement = column_drop
+                        .filter(|target| target.position == position)
+                        .map(|target| target.placement);
+                    if target_placement == Some(DropPlacement::BeforeInColumn) {
+                        paint_block_drop_gap(
+                            ui,
+                            pos2(x, content_top + column_height),
+                            vec2(block_width, BLOCK_DROP_GAP),
+                            palette,
+                        );
+                        column_height += BLOCK_DROP_GAP;
+                        in_column_gap = BLOCK_DROP_GAP;
+                    }
                     let height = block_height(
                         ui,
                         position,
@@ -571,7 +734,7 @@ impl Editor {
                         databases,
                     );
                     let block_rect = Rect::from_min_size(
-                        pos2(x, rect.top() + column_height),
+                        pos2(x, content_top + column_height),
                         vec2(block_width, height),
                     );
                     let mut rendered_block_height = height;
@@ -783,13 +946,24 @@ impl Editor {
                         );
                     }
                     column_height += rendered_block_height;
+                    if target_placement == Some(DropPlacement::AfterInColumn) {
+                        paint_block_drop_gap(
+                            ui,
+                            pos2(x, content_top + column_height),
+                            vec2(block_width, BLOCK_DROP_GAP),
+                            palette,
+                        );
+                        column_height += BLOCK_DROP_GAP;
+                        in_column_gap = BLOCK_DROP_GAP;
+                    }
                 }
                 rendered_height = rendered_height.max(column_height);
+                base_height = base_height.max(column_height - in_column_gap);
                 if columns.len() > 1 {
                     append_areas.push((
                         append_id.with((row_index, column)),
                         Rect::from_min_size(
-                            pos2(x, rect.top() + column_height),
+                            pos2(x, content_top + column_height),
                             vec2(block_width, 0.0),
                         ),
                     ));
@@ -798,7 +972,7 @@ impl Editor {
                 let position = positions[0];
                 if !mobile && column + 1 < columns.len() {
                     let separator =
-                        Rect::from_min_size(pos2(x, rect.top()), vec2(COLUMN_GAP, rect.height()));
+                        Rect::from_min_size(pos2(x, content_top), vec2(COLUMN_GAP, rect.height()));
                     let response = ui
                         .interact(
                             separator,
@@ -843,16 +1017,41 @@ impl Editor {
                     x += COLUMN_GAP;
                 }
             }
-            for (_, tail) in &mut append_areas[first_column_tail..] {
-                tail.max.y = rect.top() + rendered_height;
+            if side_drop.is_some_and(|target| {
+                target.placement == DropPlacement::Right && target.column + 1 == columns.len()
+            }) {
+                paint_block_drop_gap(
+                    ui,
+                    pos2(x, content_top),
+                    vec2(side_gap, rendered_height),
+                    palette,
+                );
             }
-            self.layout.set(row_index, rendered_height);
+            for (_, tail) in &mut append_areas[first_column_tail..] {
+                tail.max.y = content_top + rendered_height;
+            }
+            vertical_gap += rendered_height - base_height;
+            if row_drop.is_some_and(|target| target.placement == DropPlacement::After) {
+                paint_block_drop_gap(
+                    ui,
+                    pos2(rect.left(), content_top + rendered_height),
+                    vec2(document_width, BLOCK_DROP_GAP),
+                    palette,
+                );
+                vertical_gap += BLOCK_DROP_GAP;
+            }
+            if side_drop.is_none() {
+                self.layout.set(row_index, base_height);
+            } else {
+                vertical_gap += rendered_height - rect.height();
+            }
         }
-        ui.set_min_height(
-            context.header_offset + self.layout.total() + if mobile { 120.0 } else { 65.0 },
-        );
-        let visible_content = page_rect.intersect(ui.clip_rect());
-        let block_bottom = origin.y + self.layout.total();
+        let block_bottom = origin.y + self.layout.total() + vertical_gap;
+        // set_min_height measures from the current cursor, which has already advanced past rows.
+        ui.expand_to_include_rect(Rect::from_min_size(
+            pos2(origin.x, block_bottom + DOCUMENT_TAIL),
+            egui::Vec2::ZERO,
+        ));
         let document_right = origin.x + document_width;
         let (content_left, content_right) = if document.page.full_width {
             append_areas.extend([
@@ -972,19 +1171,28 @@ impl Editor {
                     line_y = if after { rect.bottom() } else { rect.top() };
                 }
             }
-            if ui.input(|input| {
-                input.raw.hovered_files.iter().any(|file| {
-                    file.path
-                        .as_deref()
-                        .and_then(BlockKind::from_media_path)
-                        .is_some()
-                })
-            }) {
+            let previews = ui.input(|input| {
+                input
+                    .raw
+                    .hovered_files
+                    .iter()
+                    .filter_map(|file| {
+                        let path = file.path.as_deref()?;
+                        let kind = BlockKind::from_media_path(path)?;
+                        Some(super::media::MediaGalleryItem {
+                            path: path.to_path_buf(),
+                            is_video: kind == BlockKind::Video,
+                        })
+                    })
+                    .collect::<Vec<_>>()
+            });
+            if !previews.is_empty() && dropped.is_empty() {
                 let line_y = line_y.clamp(ui.clip_rect().top(), ui.clip_rect().bottom());
                 ui.painter().line_segment(
                     [pos2(line_left, line_y), pos2(line_right, line_y)],
                     Stroke::new(2.0_f32, palette.accent),
                 );
+                super::media::paint_drop_previews(ui, pointer, page_rect, palette, &previews);
             }
             for path in dropped.into_iter().filter_map(|file| file.path) {
                 if BlockKind::from_media_path(&path).is_some() {
@@ -1900,6 +2108,74 @@ impl Editor {
 const COLUMN_GAP: f32 = 10.0;
 const MIN_COLUMN_RATIO: f32 = 0.08;
 
+fn paint_block_drop_gap(ui: &Ui, start: Pos2, size: egui::Vec2, palette: Palette) {
+    let rect = Rect::from_min_size(start, size).shrink(3.0);
+    if rect.is_positive() {
+        ui.painter().rect_filled(rect, 5.0, palette.accent_soft);
+        ui.painter().rect_stroke(
+            rect,
+            5.0,
+            Stroke::new(1.0_f32, palette.accent),
+            egui::StrokeKind::Inside,
+        );
+    }
+}
+
+fn middle_button_scroll(ui: &Ui, page: PageId, canvas: Canvas, palette: Palette) -> Option<f32> {
+    let key = ui.id().with(("middle-scroll", page, canvas.widget_scope));
+    let previous = ui.ctx().data_mut(|data| data.remove_temp::<Pos2>(key));
+    let (position, toggle, cancel, dt) = ui.input(|input| {
+        let pointer = &input.pointer;
+        (
+            pointer.latest_pos(),
+            pointer.button_pressed(egui::PointerButton::Middle),
+            pointer.primary_pressed()
+                || pointer.secondary_pressed()
+                || input.key_pressed(Key::Escape)
+                || input.raw_scroll_delta != egui::Vec2::ZERO
+                || !input.focused,
+            input.stable_dt,
+        )
+    });
+    let position = position.filter(|_| !cancel && ui.is_enabled())?;
+    let anchor = if toggle {
+        if previous.is_some()
+            || !canvas.page_rect.contains(position)
+            || ui.ctx().layer_id_at(position) != Some(ui.layer_id())
+            || crate::ui::menus::pointer_in_menu(ui.ctx())
+        {
+            return None;
+        }
+        position
+    } else {
+        previous?
+    };
+    ui.ctx().data_mut(|data| data.insert_temp(key, anchor));
+    let delta = position.y - anchor.y;
+    let speed = (delta.abs() - 9.0).clamp(0.0, 360.0) * delta.signum() * 5.0;
+    if speed != 0.0 {
+        ui.ctx().request_repaint();
+    }
+    let painter = ui
+        .ctx()
+        .layer_painter(egui::LayerId::new(egui::Order::Foreground, key))
+        .with_clip_rect(canvas.page_rect);
+    let stroke = Stroke::new(1.2_f32, palette.muted);
+    painter.circle(anchor, 11.0, palette.background, stroke);
+    for direction in [-1.0, 1.0] {
+        painter.line(
+            vec![
+                anchor + vec2(-3.0, direction * 3.0),
+                anchor + vec2(0.0, direction * 6.0),
+                anchor + vec2(3.0, direction * 3.0),
+            ],
+            stroke,
+        );
+    }
+    ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+    Some(-speed * dt.min(0.05))
+}
+
 fn selection_bar_id(page: PageId, widget_scope: Option<u64>) -> egui::Id {
     egui::Id::new(("block-selection-bar", page, widget_scope))
 }
@@ -1935,7 +2211,8 @@ fn route_mobile_vertical_swipe(
 ) {
     let any_popup = ui.ctx().memory(|m| m.any_popup_open())
         || crate::ui::menus::pointer_in_menu(ui.ctx())
-        || super::media::is_fullscreen_open();
+        || super::media::is_fullscreen_open()
+        || crate::ui::page_properties::is_mobile_sheet_open(ui.ctx());
     let (primary_pressed, position) = ui.input(|input| {
         let pointer = &input.pointer;
         (

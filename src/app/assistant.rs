@@ -34,13 +34,16 @@ impl NoteonApp {
                 }
                 return;
             }
-            let start = if cfg!(target_os = "android") {
-                crate::sync::Controller::start_assistant
-            } else {
-                runner::start
-            };
             self.assistant
-                .start_next(context, &self.data_directory, start);
+                .start_next(context, &self.data_directory, |request| {
+                    if cfg!(target_os = "android")
+                        && request.provider == crate::assistant::AssistantProvider::Codex
+                    {
+                        crate::sync::Controller::start_assistant(request)
+                    } else {
+                        runner::start(request)
+                    }
+                });
         }
     }
 

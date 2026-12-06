@@ -371,7 +371,27 @@ mod tests {
                 }
             }
         }
-        String::from_utf8_lossy(&buffer).into_owned()
+        let end = header_end.unwrap_or(buffer.len());
+        let headers = String::from_utf8_lossy(&buffer[..end]).into_owned();
+        if !chunked {
+            return format!("{headers}{}", String::from_utf8_lossy(&buffer[end..]));
+        }
+        let mut decoded = Vec::new();
+        let mut rest = &buffer[end..];
+        while let Some(pos) = rest.windows(2).position(|w| w == b"\r\n") {
+            let size_str = String::from_utf8_lossy(&rest[..pos]);
+            let size = usize::from_str_radix(size_str.trim(), 16).unwrap_or(0);
+            rest = &rest[pos + 2..];
+            if size == 0 || rest.len() < size {
+                break;
+            }
+            decoded.extend_from_slice(&rest[..size]);
+            rest = &rest[size..];
+            if rest.starts_with(b"\r\n") {
+                rest = &rest[2..];
+            }
+        }
+        format!("{headers}{}", String::from_utf8_lossy(&decoded))
     }
 
     fn write_http_json(stream: &mut std::net::TcpStream, status: &str, body: &str) {
@@ -449,8 +469,14 @@ mod tests {
 
             let (mut second_stream, _) = listener.accept().unwrap();
             let second_req = read_http_request(&mut second_stream);
-            assert!(second_req.contains("\"role\":\"tool\""));
-            assert!(second_req.contains("call_1"));
+            let (_, body) = second_req.split_once("\r\n\r\n").unwrap();
+            let parsed: Value = serde_json::from_str(body).unwrap();
+            let messages = parsed["messages"].as_array().unwrap();
+            assert!(
+                messages
+                    .iter()
+                    .any(|msg| msg["role"] == "tool" && msg["tool_call_id"] == "call_1")
+            );
             let second_reply = json!({
                 "choices": [{
                     "message": {

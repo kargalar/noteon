@@ -468,26 +468,36 @@ fn show_settings(
                 }
                 AssistantProvider::OpenAiApi => {
                     small_label(ui, "Base URL (OpenAI-compatible)", palette.muted);
-                    changed |= ui
-                        .add(
-                            TextEdit::singleline(&mut assistant.settings.api_base_url)
-                                .hint_text(DEFAULT_API_BASE_URL)
-                                .desired_width(f32::INFINITY),
-                        )
-                        .changed();
+                    let url_resp = ui.add(
+                        TextEdit::singleline(&mut assistant.settings.api_base_url)
+                            .hint_text(DEFAULT_API_BASE_URL)
+                            .desired_width(f32::INFINITY),
+                    );
+                    crate::platform::ime::report_focused_text(
+                        ui.ctx(),
+                        url_resp.id,
+                        &assistant.settings.api_base_url,
+                        0,
+                    );
+                    changed |= url_resp.changed();
                     ui.add_space(2.0);
                     small_label(ui, "API Key", palette.muted);
                     ui.horizontal(|ui| {
                         let toggle_width = 50.0;
                         let field_width = (ui.available_width() - toggle_width - 6.0).max(80.0);
-                        changed |= ui
-                            .add(
-                                TextEdit::singleline(&mut assistant.settings.api_key)
-                                    .password(!assistant.show_api_key)
-                                    .hint_text("sk-...")
-                                    .desired_width(field_width),
-                            )
-                            .changed();
+                        let key_resp = ui.add(
+                            TextEdit::singleline(&mut assistant.settings.api_key)
+                                .password(!assistant.show_api_key)
+                                .hint_text("sk-...")
+                                .desired_width(field_width),
+                        );
+                        crate::platform::ime::report_focused_text(
+                            ui.ctx(),
+                            key_resp.id,
+                            &assistant.settings.api_key,
+                            crate::platform::ime::EDITOR_FLAG_PASSWORD,
+                        );
+                        changed |= key_resp.changed();
                         let toggle_label = if assistant.show_api_key {
                             "Hide"
                         } else {
@@ -502,13 +512,18 @@ fn show_settings(
                     });
                     ui.add_space(2.0);
                     small_label(ui, "Model", palette.muted);
-                    changed |= ui
-                        .add(
-                            TextEdit::singleline(&mut assistant.settings.api_model)
-                                .hint_text(DEFAULT_API_MODEL)
-                                .desired_width(f32::INFINITY),
-                        )
-                        .changed();
+                    let model_resp = ui.add(
+                        TextEdit::singleline(&mut assistant.settings.api_model)
+                            .hint_text(DEFAULT_API_MODEL)
+                            .desired_width(f32::INFINITY),
+                    );
+                    crate::platform::ime::report_focused_text(
+                        ui.ctx(),
+                        model_resp.id,
+                        &assistant.settings.api_model,
+                        0,
+                    );
+                    changed |= model_resp.changed();
                     ui.horizontal_wrapped(|ui| {
                         for preset in API_MODEL_PRESETS {
                             let selected = assistant.settings.api_model.trim() == preset;
@@ -1102,6 +1117,12 @@ fn show_input(
             .desired_width(f32::INFINITY)
             .text_color(palette.text)
             .hint_text(RichText::new("Message the assistant…").color(palette.muted)),
+    );
+    crate::platform::ime::report_focused_text(
+        ui.ctx(),
+        response.id,
+        &assistant.chat().input,
+        crate::platform::ime::DEFAULT_EDITOR_FLAGS,
     );
     if std::mem::take(&mut assistant.focus_input) || send {
         response.request_focus();

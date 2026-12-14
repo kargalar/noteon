@@ -201,6 +201,7 @@ impl NoteonApp {
                     egui::TextEdit::singleline(&mut self.sync_code)
                         .hint_text("Paste a pairing code"),
                 );
+                crate::platform::ime::report_focused_text(ui.ctx(), input.id, &self.sync_code, 0);
                 if ui
                     .add_enabled_ui(!self.sync_code.trim().is_empty(), |ui| {
                         ui.add_sized(
@@ -290,10 +291,16 @@ impl NoteonApp {
         } else {
             "Marked pages include their subpages."
         });
-        ui.add(
+        let sync_query_resp = ui.add(
             egui::TextEdit::singleline(&mut self.sync_query)
                 .desired_width(f32::INFINITY)
                 .hint_text("Find a page"),
+        );
+        crate::platform::ime::report_focused_text(
+            ui.ctx(),
+            sync_query_resp.id,
+            &self.sync_query,
+            crate::platform::ime::EDITOR_FLAG_AUTO_CORRECT,
         );
         let query = self.sync_query.trim().to_lowercase();
         let pages = self

@@ -359,7 +359,13 @@ pub fn show_record_property_rows(
     let label_w = crate::ui::page_properties::LABEL_COLUMN_WIDTH;
     let value_w = (section_width - label_w - 28.0).max(120.0);
 
-    for property in &data.properties {
+    let split_after_four = section_width >= 620.0 && data.properties.len() > 4;
+    let full_width_count = if split_after_four {
+        4
+    } else {
+        data.properties.len()
+    };
+    for property in data.properties.iter().take(full_width_count) {
         let row_id = ui.id().with(("rec-prop-row", page_id, property.id));
         let is_hovered = ui
             .ctx()
@@ -475,6 +481,78 @@ pub fn show_record_property_rows(
         }
         ui.ctx().data_mut(|d| d.insert_temp(row_id, hovered_now));
     }
+
+    if split_after_four {
+        let remaining = &data.properties[4..];
+        let gap = 12.0;
+        let column_width = ((section_width - 12.0 - gap) / 2.0).max(180.0);
+        for pair in remaining.chunks(2) {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                for property in pair {
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(column_width, 54.0),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            show_record_property_compact(
+                                ui,
+                                row,
+                                property,
+                                column_width,
+                                busy,
+                                palette,
+                                intents,
+                                drafts,
+                            );
+                        },
+                    );
+                }
+            });
+            ui.add_space(3.0);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn show_record_property_compact(
+    ui: &mut Ui,
+    row: &DatabaseRow,
+    property: &DatabaseProperty,
+    width: f32,
+    busy: bool,
+    palette: Palette,
+    intents: &mut Vec<Intent>,
+    drafts: &mut Drafts<'_>,
+) {
+    let icon = property_icon(&property.kind);
+    ui.scope(|ui| {
+        ui.style_mut().visuals.widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
+        ui.style_mut().visuals.widgets.inactive.bg_fill = Color32::TRANSPARENT;
+        ui.style_mut().visuals.widgets.inactive.bg_stroke = egui::Stroke::NONE;
+        ui.spacing_mut().button_padding = egui::vec2(2.0, 1.0);
+        ui.persistent_menu_button(
+            RichText::new(format!("{icon}  {}", property.name))
+                .font(FontId::proportional(12.5))
+                .color(palette.muted),
+            |ui| show_property_edit_menu(ui, property, busy, palette, intents, drafts),
+        );
+    });
+    ui.allocate_ui_with_layout(
+        egui::vec2(width, 28.0),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            let style = PropertyEditorStyle {
+                width,
+                busy,
+                palette,
+            };
+            if property.kind == "multi-select" {
+                render_record_multi_select_chips(ui, row, property, style, intents);
+            } else {
+                property_editor(ui, row, property, style, intents, drafts.values);
+            }
+        },
+    );
 }
 
 #[allow(dead_code)]

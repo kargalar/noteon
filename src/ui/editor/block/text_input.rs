@@ -7,7 +7,9 @@ use crate::worker::Action;
 use crate::ui::{Intent, ThemeSection, palette::Palette};
 
 use super::clipboard::handle_paste;
-use super::commands::{SlashCommandTarget, handle_enter, show_command_suggestions};
+use super::commands::{
+    SlashCommandTarget, handle_enter, matching_commands, show_command_suggestions,
+};
 use super::text_format::{adjust_text_styles, show_text_format_toolbar};
 use super::text_layout::layout_styled_text;
 use super::text_selection::update_multi_click_selection;
@@ -152,6 +154,41 @@ pub(super) fn show_text(
                     };
                     let format_selection_id = block_widget_id("format-selection", block.id, widget_scope);
                     let prev_edit_state = egui::text_edit::TextEditState::load(ui.ctx(), editor_id);
+                    if was_focused
+                        && matching_commands(&block.content).is_empty()
+                        && let Some(range) = prev_edit_state
+                            .as_ref()
+                            .and_then(|state| state.cursor.char_range())
+                        && range.primary.index == range.secondary.index
+                    {
+                        let cursor = range.primary.index;
+                        let char_count = block.content.chars().count();
+                        let direction = ui.input_mut(|input| {
+                            if cursor == char_count
+                                && input.consume_key(Modifiers::NONE, Key::ArrowDown)
+                            {
+                                Some(1_i8)
+                            } else if cursor == 0
+                                && input.consume_key(Modifiers::NONE, Key::ArrowUp)
+                            {
+                                Some(-1_i8)
+                            } else {
+                                None
+                            }
+                        });
+                        if let Some(direction) = direction {
+                            ui.ctx().data_mut(|data| {
+                                data.insert_temp(
+                                    egui::Id::new((
+                                        "block-vertical-navigation",
+                                        block.page_id,
+                                        widget_scope,
+                                    )),
+                                    (block.position, direction),
+                                );
+                            });
+                        }
+                    }
                     let selected_char_range_before = prev_edit_state
                         .as_ref()
                         .and_then(|s| s.cursor.char_range())
@@ -633,6 +670,17 @@ pub(super) fn show_text(
                         block.content.clear();
                         block.text_styles.clear();
                     }
+                    let ime_flags = if block.kind == BlockKind::Code {
+                        crate::platform::ime::EDITOR_FLAG_MULTILINE
+                    } else {
+                        crate::platform::ime::DEFAULT_EDITOR_FLAGS
+                    };
+                    crate::platform::ime::report_focused_text(
+                        ui.ctx(),
+                        editor_id,
+                        &block.content,
+                        ime_flags,
+                    );
                 });
         },
     );

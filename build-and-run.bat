@@ -6,6 +6,12 @@ pushd "%~dp0" || exit /b 1
 set "windows_exe=%dist%\Noteon\Noteon.exe"
 set "android_apk=%dist%\Noteon-Android-release.apk"
 
+powershell.exe -NoProfile -Command "$procs = @(Get-Process -Name noteon -ErrorAction SilentlyContinue); if ($procs.Count -gt 0) { Write-Output 'Acik Noteon uygulamasi kapatiliyor...'; $windowed = @($procs | Where-Object { $_.MainWindowHandle -ne 0 }); foreach ($p in $windowed) { $null = $p.CloseMainWindow() }; if ($windowed.Count -gt 0) { Wait-Process -Id ($windowed | ForEach-Object { $_.Id }) -Timeout 2 -ErrorAction SilentlyContinue }; $remaining = @(Get-Process -Name noteon -ErrorAction SilentlyContinue); if ($remaining.Count -gt 0) { $remaining | Stop-Process -Force -ErrorAction SilentlyContinue; Wait-Process -Id ($remaining | ForEach-Object { $_.Id }) -Timeout 5 -ErrorAction SilentlyContinue }; if (Get-Process -Name noteon -ErrorAction SilentlyContinue) { exit 1 } }; exit 0"
+if errorlevel 1 (
+    echo Acik Noteon uygulamasi kapatilamadi. 1>&2
+    goto failed
+)
+
 echo Windows release derleniyor...
 cargo build --release --locked --bin noteon --target-dir target
 if errorlevel 1 goto failed

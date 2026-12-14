@@ -38,7 +38,8 @@ struct Bridge {
 
 static BRIDGE: Mutex<Option<Bridge>> = Mutex::new(None);
 static CONTEXT: Mutex<Option<egui::Context>> = Mutex::new(None);
-static EVENTS: Mutex<Vec<egui::Event>> = Mutex::new(Vec::new());
+static IME: LazyLock<Mutex<crate::platform::ime::ImeBridgeState>> =
+    LazyLock::new(|| Mutex::new(crate::platform::ime::ImeBridgeState::default()));
 static SCAN: Mutex<Option<String>> = Mutex::new(None);
 static CLIPBOARD_MEDIA: Mutex<Vec<(u64, PathBuf, Instant)>> = Mutex::new(Vec::new());
 static PICKER: Mutex<Option<mpsc::SyncSender<Option<PathBuf>>>> = Mutex::new(None);
@@ -317,6 +318,26 @@ fn activity_text(method: &str, text: &str) -> bool {
 }
 
 pub fn update_keyboard(context: &egui::Context, had_text_focus: bool) -> bool {
+    let sync_cmd = IME.lock().unwrap().reconcile_after_frame(context);
+    if let Some(cmd) = sync_cmd {
+        call(|env, activity| {
+            let text = env.new_string(&cmd.text)?;
+            env.call_method(
+                activity,
+                "syncEditorState",
+                "(JJLjava/lang/String;III)V",
+                &[
+                    JValue::Long(cmd.widget_id as jlong),
+                    JValue::Long(cmd.acked_revision as jlong),
+                    JValue::Object(&text),
+                    JValue::Int(cmd.sel_start_utf16 as jint),
+                    JValue::Int(cmd.sel_end_utf16 as jint),
+                    JValue::Int(cmd.flags as jint),
+                ],
+            )
+            .map(|_| ())
+        });
+    }
     let allow = context.output(|out| out.ime.is_some());
     if !allow || !had_text_focus {
         KEYBOARD_HIDDEN.store(false, Ordering::Relaxed);
@@ -350,7 +371,6 @@ pub fn update_keyboard(context: &egui::Context, had_text_focus: bool) -> bool {
 }
 
 pub fn raw_input(context: &egui::Context, input: &mut egui::RawInput) {
-    let mut events = EVENTS.lock().unwrap();
     if KEYBOARD_HIDDEN.load(Ordering::Relaxed)
         && input
             .events
@@ -359,8 +379,7 @@ pub fn raw_input(context: &egui::Context, input: &mut egui::RawInput) {
     {
         KEYBOARD_HIDDEN.store(false, Ordering::Relaxed);
     }
-    input.events.append(&mut events);
-    drop(events);
+    IME.lock().unwrap().apply_to_raw_input(context, input);
     let focused = clipboard_target(context);
     let mut stale = Vec::new();
     CLIPBOARD_MEDIA
@@ -678,10 +697,10 @@ extern "system" fn Java_com_kargalar_noteon_NoteonActivity_nativeInput(
         .then(|| env.get_string(&value).ok().map(String::from))
         .flatten()
         .unwrap_or_default();
-    let mut events = EVENTS.lock().unwrap();
-    let key = |events: &mut Vec<_>, key| {
+    let mut ime = IME.lock().unwrap();
+    let push_key = |ime: &mut crate::platform::ime::ImeBridgeState, key| {
         for pressed in [true, false] {
-            events.push(egui::Event::Key {
+            ime.push_event(egui::Event::Key {
                 key,
                 physical_key: None,
                 pressed,
@@ -691,20 +710,85 @@ extern "system" fn Java_com_kargalar_noteon_NoteonActivity_nativeInput(
         }
     };
     match kind {
-        0 => events.push(egui::Event::Text(text)),
-        1 => events.push(egui::Event::Ime(egui::ImeEvent::Preedit(text))),
-        2 => events.push(egui::Event::Ime(egui::ImeEvent::Commit(text))),
-        3 => key(&mut events, egui::Key::Backspace),
-        4 => key(&mut events, egui::Key::Enter),
-        5 => key(&mut events, egui::Key::Escape),
-        6 => events.push(egui::Event::Paste(text)),
-        7 => events.push(egui::Event::Copy),
-        8 => events.push(egui::Event::Cut),
-        9 => events.push(egui::Event::Ime(egui::ImeEvent::Enabled)),
-        10 => events.push(egui::Event::Ime(egui::ImeEvent::Disabled)),
-        11 => key(&mut events, egui::Key::Delete),
+        0 => ime.push_event(egui::Event::Text(text)),
+        1 => ime.push_event(egui::Event::Ime(egui::ImeEvent::Preedit(text))),
+        2 => ime.push_event(egui::Event::Ime(egui::ImeEvent::Commit(text))),
+        3 => push_key(&mut ime, egui::Key::Backspace),
+        4 => push_key(&mut ime, egui::Key::Enter),
+        5 => push_key(&mut ime, egui::Key::Escape),
+        6 => ime.push_event(egui::Event::Paste(text)),
+        7 => ime.push_event(egui::Event::Copy),
+        8 => ime.push_event(egui::Event::Cut),
+        9 => ime.push_event(egui::Event::Ime(egui::ImeEvent::Enabled)),
+        10 => ime.push_event(egui::Event::Ime(egui::ImeEvent::Disabled)),
+        11 => push_key(&mut ime, egui::Key::Delete),
         _ => {}
     }
-    drop(events);
+    drop(ime);
+    wake();
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_com_kargalar_noteon_NoteonActivity_nativeImeSync(
+    mut env: JNIEnv,
+    _: JObject,
+    widget_id: jlong,
+    revision: jlong,
+    value: JString,
+    sel_start_utf16: jint,
+    sel_end_utf16: jint,
+) {
+    let text = (!value.is_null())
+        .then(|| env.get_string(&value).ok().map(String::from))
+        .flatten()
+        .unwrap_or_default();
+    IME.lock()
+        .unwrap()
+        .push_sync(crate::platform::ime::ImeSyncUpdate {
+            widget_id: widget_id as u64,
+            revision,
+            text,
+            sel_start_utf16: sel_start_utf16.max(0) as usize,
+            sel_end_utf16: sel_end_utf16.max(0) as usize,
+        });
+    wake();
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_com_kargalar_noteon_NoteonActivity_nativeKey(
+    _: JNIEnv,
+    _: JObject,
+    code: jint,
+    shift: jboolean,
+    ctrl: jboolean,
+) {
+    let key = match code {
+        1 => egui::Key::ArrowLeft,
+        2 => egui::Key::ArrowRight,
+        3 => egui::Key::ArrowUp,
+        4 => egui::Key::ArrowDown,
+        5 => egui::Key::Home,
+        6 => egui::Key::End,
+        7 => egui::Key::Backspace,
+        8 => egui::Key::Delete,
+        _ => return,
+    };
+    let modifiers = egui::Modifiers {
+        shift: shift != 0,
+        ctrl: ctrl != 0,
+        command: ctrl != 0,
+        ..Default::default()
+    };
+    let mut ime = IME.lock().unwrap();
+    for pressed in [true, false] {
+        ime.push_event(egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers,
+        });
+    }
+    drop(ime);
     wake();
 }

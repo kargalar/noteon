@@ -72,6 +72,12 @@ impl Search {
                         .font(egui::FontId::proportional(14.0))
                         .margin(egui::Margin::symmetric(12, 8)),
                 );
+                crate::platform::ime::report_focused_text(
+                    ui.ctx(),
+                    input.id,
+                    &self.query,
+                    crate::platform::ime::EDITOR_FLAG_AUTO_CORRECT,
+                );
                 if self.focus {
                     input.request_focus();
                     self.focus = false;
@@ -183,6 +189,12 @@ impl Search {
                     .hint_text(RichText::new(text::SEARCH_PLACEHOLDER).color(palette.muted))
                     .font(egui::FontId::proportional(15.0))
                     .margin(egui::Margin::symmetric(12, 10)),
+            );
+            crate::platform::ime::report_focused_text(
+                ui.ctx(),
+                input.id,
+                &self.query,
+                crate::platform::ime::EDITOR_FLAG_AUTO_CORRECT,
             );
             if self.focus {
                 input.request_focus();

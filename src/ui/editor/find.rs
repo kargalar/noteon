@@ -180,6 +180,12 @@ impl PageFind {
                                     .desired_width(input_w)
                                     .margin(egui::Margin::symmetric(4, 3)),
                             );
+                            crate::platform::ime::report_focused_text(
+                                ui.ctx(),
+                                input_resp.id,
+                                &self.query,
+                                crate::platform::ime::EDITOR_FLAG_AUTO_CORRECT,
+                            );
 
                             if self.focus_input {
                                 input_resp.request_focus();

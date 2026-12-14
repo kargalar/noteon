@@ -837,6 +837,12 @@ fn title(
                 .layouter(&mut layouter);
             ui.add_sized([title_w, 51.0], title_edit)
         };
+        crate::platform::ime::report_focused_text(
+            ui.ctx(),
+            title_id,
+            &page.title,
+            crate::platform::ime::DEFAULT_EDITOR_FLAGS,
+        );
         title_resp_hovered = title_resp.hovered();
         changed |= title_resp.changed();
         if *title_focus {

@@ -13,15 +13,21 @@ import android.os.Build;
 import android.os.Bundle;
 import android.provider.MediaStore;
 import android.provider.OpenableColumns;
+import android.text.Editable;
 import android.text.InputType;
+import android.text.Selection;
+import android.text.SpannableStringBuilder;
 import android.view.KeyEvent;
 import android.view.View;
 import android.view.WindowInsets;
 import android.view.inputmethod.BaseInputConnection;
 import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.ExtractedText;
+import android.view.inputmethod.ExtractedTextRequest;
 import android.view.inputmethod.InputConnection;
 import android.view.inputmethod.InputContentInfo;
 import android.view.inputmethod.InputMethodManager;
+import android.view.inputmethod.TextAttribute;
 import android.webkit.MimeTypeMap;
 import android.widget.FrameLayout;
 import android.widget.Toast;
@@ -72,6 +78,8 @@ public final class NoteonActivity extends NativeActivity {
     private native void nativeState(boolean active);
     private native void nativeInsets(int left, int top, int right, int bottom, boolean dismissed);
     private native void nativeInput(int kind, String text);
+    private native void nativeImeSync(long widgetId, long revision, String text, int selStart, int selEnd);
+    private native void nativeKey(int code, boolean shift, boolean ctrl);
     private native void nativeQr(String code);
     private native void nativeFile(String path);
     private native long nativeMediaTarget();
@@ -160,6 +168,17 @@ public final class NoteonActivity extends NativeActivity {
         }
     }
 
+    public void syncEditorState(long widgetId, long ackedRevision, String text, int selStart, int selEnd, int editorFlags) {
+        runOnUiThread(() -> keyboard.syncFromNative(
+            widgetId,
+            ackedRevision,
+            text == null ? "" : text,
+            selStart,
+            selEnd,
+            editorFlags
+        ));
+    }
+
     public void setKeyboard(boolean visible) {
         runOnUiThread(() -> {
             InputMethodManager manager = getSystemService(InputMethodManager.class);
@@ -167,6 +186,7 @@ public final class NoteonActivity extends NativeActivity {
                 keyboard.requestFocus();
                 manager.showSoftInput(keyboard, InputMethodManager.SHOW_IMPLICIT);
             } else {
+                keyboard.clearSession();
                 manager.hideSoftInputFromWindow(keyboard.getWindowToken(), 0);
                 keyboard.clearFocus();
             }
@@ -588,118 +608,548 @@ public final class NoteonActivity extends NativeActivity {
         handler.post(() -> Toast.makeText(context, message, Toast.LENGTH_LONG).show());
     }
 
+    private static int clamp(int value, int min, int max) {
+        return Math.max(min, Math.min(max, value));
+    }
+
     private final class KeyboardView extends View {
+        private static final int EDITOR_FLAG_MULTILINE = 1 << 0;
+        private static final int EDITOR_FLAG_AUTO_CORRECT = 1 << 1;
+        private static final int EDITOR_FLAG_CAP_SENTENCES = 1 << 2;
+        private static final int EDITOR_FLAG_PASSWORD = 1 << 3;
+        private static final int DEFAULT_EDITOR_FLAGS =
+            EDITOR_FLAG_MULTILINE | EDITOR_FLAG_AUTO_CORRECT | EDITOR_FLAG_CAP_SENTENCES;
+
+        private final SpannableStringBuilder editable = new SpannableStringBuilder();
+        private long focusedWidgetId;
+        private long widgetRevision;
+        private int editorFlags = DEFAULT_EDITOR_FLAGS;
+        private ExtractedTextRequest extractedTextRequest;
+        private int lastImmSelStart = -1;
+        private int lastImmSelEnd = -1;
+        private int lastImmCompStart = -1;
+        private int lastImmCompEnd = -1;
+
         KeyboardView() {
             super(NoteonActivity.this);
             setFocusable(true);
             setFocusableInTouchMode(true);
         }
 
+        void clearSession() {
+            focusedWidgetId = 0;
+            widgetRevision = 0;
+            editorFlags = DEFAULT_EDITOR_FLAGS;
+            extractedTextRequest = null;
+            resetImmCache();
+            BaseInputConnection.removeComposingSpans(editable);
+            editable.clear();
+            Selection.setSelection(editable, 0);
+        }
+
+        private void resetImmCache() {
+            lastImmSelStart = -1;
+            lastImmSelEnd = -1;
+            lastImmCompStart = -1;
+            lastImmCompEnd = -1;
+        }
+
+        void syncFromNative(long widgetId, long ackedRevision, String text, int selStart, int selEnd, int flags) {
+            int len = text.length();
+            int clampedStart = clamp(selStart, 0, len);
+            int clampedEnd = clamp(selEnd, 0, len);
+            InputMethodManager imm = getSystemService(InputMethodManager.class);
+
+            if (widgetId != focusedWidgetId) {
+                focusedWidgetId = widgetId;
+                widgetRevision = 0;
+                editorFlags = flags;
+                extractedTextRequest = null;
+                BaseInputConnection.removeComposingSpans(editable);
+                editable.replace(0, editable.length(), text);
+                Selection.setSelection(editable, clampedStart, clampedEnd);
+                resetImmCache();
+                if (imm != null && (hasFocus() || imeVisible)) {
+                    imm.restartInput(this);
+                }
+                return;
+            }
+
+            if (ackedRevision < widgetRevision) {
+                return;
+            }
+
+            boolean textChanged = !text.equals(editable.toString());
+            boolean flagsChanged = flags != editorFlags;
+            if (textChanged || flagsChanged) {
+                editorFlags = flags;
+                BaseInputConnection.removeComposingSpans(editable);
+                editable.replace(0, editable.length(), text);
+                Selection.setSelection(editable, clampedStart, clampedEnd);
+                resetImmCache();
+                if (imm != null && (hasFocus() || imeVisible)) {
+                    imm.restartInput(this);
+                }
+                return;
+            }
+
+            int curLen = editable.length();
+            int curStart = clamp(Selection.getSelectionStart(editable), 0, curLen);
+            int curEnd = clamp(Selection.getSelectionEnd(editable), 0, curLen);
+            if (curStart != clampedStart || curEnd != clampedEnd) {
+                int compStart = BaseInputConnection.getComposingSpanStart(editable);
+                int compEnd = BaseInputConnection.getComposingSpanEnd(editable);
+                if (compStart >= 0 && compEnd >= 0) {
+                    int compMin = Math.min(compStart, compEnd);
+                    int compMax = Math.max(compStart, compEnd);
+                    if (clampedStart != clampedEnd || clampedStart < compMin || clampedStart > compMax) {
+                        BaseInputConnection.removeComposingSpans(editable);
+                    }
+                }
+                Selection.setSelection(editable, clampedStart, clampedEnd);
+                notifyImmSelection(false);
+            }
+        }
+
+        private ExtractedText buildExtractedText() {
+            int len = editable.length();
+            int selStart = clamp(Selection.getSelectionStart(editable), 0, len);
+            int selEnd = clamp(Selection.getSelectionEnd(editable), 0, len);
+            ExtractedText out = new ExtractedText();
+            out.text = editable.toString();
+            out.startOffset = 0;
+            out.partialStartOffset = -1;
+            out.partialEndOffset = len;
+            out.selectionStart = selStart;
+            out.selectionEnd = selEnd;
+            if ((editorFlags & EDITOR_FLAG_MULTILINE) == 0) {
+                out.flags = ExtractedText.FLAG_SINGLE_LINE;
+            }
+            return out;
+        }
+
+        private void notifyImmSelection(boolean textChanged) {
+            InputMethodManager imm = getSystemService(InputMethodManager.class);
+            if (imm == null) return;
+            int len = editable.length();
+            int selStart = clamp(Selection.getSelectionStart(editable), 0, len);
+            int selEnd = clamp(Selection.getSelectionEnd(editable), 0, len);
+            int compStart = BaseInputConnection.getComposingSpanStart(editable);
+            int compEnd = BaseInputConnection.getComposingSpanEnd(editable);
+            if (compStart >= 0) compStart = clamp(compStart, 0, len);
+            if (compEnd >= 0) compEnd = clamp(compEnd, 0, len);
+
+            if (selStart != lastImmSelStart || selEnd != lastImmSelEnd
+                || compStart != lastImmCompStart || compEnd != lastImmCompEnd) {
+                lastImmSelStart = selStart;
+                lastImmSelEnd = selEnd;
+                lastImmCompStart = compStart;
+                lastImmCompEnd = compEnd;
+                imm.updateSelection(this, selStart, selEnd, compStart, compEnd);
+            }
+            if (textChanged && extractedTextRequest != null) {
+                imm.updateExtractedText(this, extractedTextRequest.token, buildExtractedText());
+            }
+        }
+
         @Override public boolean onCheckIsTextEditor() { return true; }
 
         @Override public InputConnection onCreateInputConnection(EditorInfo info) {
-            info.inputType = InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE
-                | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES;
+            boolean multiline = (editorFlags & EDITOR_FLAG_MULTILINE) != 0;
+            boolean autoCorrect = (editorFlags & EDITOR_FLAG_AUTO_CORRECT) != 0;
+            boolean capSentences = (editorFlags & EDITOR_FLAG_CAP_SENTENCES) != 0;
+            boolean password = (editorFlags & EDITOR_FLAG_PASSWORD) != 0;
+
+            int inputType = InputType.TYPE_CLASS_TEXT;
+            if (password) {
+                inputType |= InputType.TYPE_TEXT_VARIATION_PASSWORD | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS;
+            } else {
+                if (multiline) inputType |= InputType.TYPE_TEXT_FLAG_MULTI_LINE;
+                if (autoCorrect) {
+                    inputType |= InputType.TYPE_TEXT_FLAG_AUTO_CORRECT;
+                } else {
+                    inputType |= InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS;
+                }
+                if (capSentences) inputType |= InputType.TYPE_TEXT_FLAG_CAP_SENTENCES;
+            }
+            info.inputType = inputType;
             info.imeOptions = EditorInfo.IME_FLAG_NO_EXTRACT_UI | EditorInfo.IME_ACTION_NONE;
             if (Build.VERSION.SDK_INT >= 25) info.contentMimeTypes = new String[]{"image/*", "video/*"};
-            info.initialSelStart = 0;
-            info.initialSelEnd = 0;
-            return new BaseInputConnection(this, false) {
-                private boolean composing;
 
-                @Override public boolean setComposingText(CharSequence text, int position) {
-                    if (!composing) nativeInput(9, null);
-                    composing = true;
-                    nativeInput(1, text.toString());
-                    return super.setComposingText(text, position);
+            int len = editable.length();
+            int selStart = clamp(Selection.getSelectionStart(editable), 0, len);
+            int selEnd = clamp(Selection.getSelectionEnd(editable), 0, len);
+            info.initialSelStart = selStart;
+            info.initialSelEnd = selEnd;
+            if (Build.VERSION.SDK_INT >= 30) {
+                if (len <= 4096) {
+                    info.setInitialSurroundingText(editable);
+                } else {
+                    int minSel = Math.min(selStart, selEnd);
+                    int maxSel = Math.max(selStart, selEnd);
+                    int windowStart = Math.max(0, minSel - 1024);
+                    int windowEnd = Math.min(len, maxSel + 1024);
+                    info.setInitialSurroundingSubText(editable.subSequence(windowStart, windowEnd), windowStart);
                 }
+            }
+            return Build.VERSION.SDK_INT >= 34
+                ? new Api34NoteonInputConnection(this)
+                : new NoteonInputConnection(this);
+        }
 
-                @Override public boolean commitText(CharSequence text, int position) {
-                    if (text.toString().equals("\n")) {
-                        finishComposingText();
-                        nativeInput(4, null);
+        private class NoteonInputConnection extends BaseInputConnection {
+            private int batchDepth;
+            private boolean batchDirty;
+            private boolean batchTextChanged;
+
+            NoteonInputConnection(View targetView) {
+                super(targetView, true);
+            }
+
+            @Override public Editable getEditable() {
+                return KeyboardView.this.editable;
+            }
+
+            @Override public boolean beginBatchEdit() {
+                batchDepth++;
+                return true;
+            }
+
+            @Override public boolean endBatchEdit() {
+                if (batchDepth > 0) {
+                    batchDepth--;
+                }
+                if (batchDepth == 0 && batchDirty) {
+                    boolean textChanged = batchTextChanged;
+                    batchDirty = false;
+                    batchTextChanged = false;
+                    flushToNative(textChanged);
+                }
+                return batchDepth > 0;
+            }
+
+            protected void markDirtyOrFlush(boolean textChanged) {
+                if (batchDepth > 0) {
+                    batchDirty = true;
+                    batchTextChanged |= textChanged;
+                } else {
+                    flushToNative(textChanged);
+                }
+            }
+
+            protected void flushPendingBatch() {
+                if (batchDirty) {
+                    boolean textChanged = batchTextChanged;
+                    batchDirty = false;
+                    batchTextChanged = false;
+                    flushToNative(textChanged);
+                }
+            }
+
+            protected void flushToNative(boolean textChanged) {
+                batchDirty = false;
+                batchTextChanged = false;
+                int len = editable.length();
+                int selStart = clamp(Selection.getSelectionStart(editable), 0, len);
+                int selEnd = clamp(Selection.getSelectionEnd(editable), 0, len);
+                widgetRevision++;
+                nativeImeSync(focusedWidgetId, widgetRevision, editable.toString(), selStart, selEnd);
+                notifyImmSelection(textChanged);
+            }
+
+            protected void commitTextWithNewlines(String rawText) {
+                String normalized = rawText.replace("\r\n", "\n").replace('\r', '\n');
+                int pos = 0;
+                int len = normalized.length();
+                while (pos <= len) {
+                    int nl = normalized.indexOf('\n', pos);
+                    String chunk = nl < 0 ? normalized.substring(pos) : normalized.substring(pos, nl);
+                    if (!chunk.isEmpty()) {
+                        super.commitText(chunk, 1);
+                        flushToNative(true);
+                    } else if (nl >= 0) {
+                        super.finishComposingText();
+                        if (batchDirty) {
+                            flushPendingBatch();
+                        } else {
+                            notifyImmSelection(false);
+                        }
+                    }
+                    if (nl < 0) break;
+                    nativeInput(4, null);
+                    pos = nl + 1;
+                }
+            }
+
+            @Override public boolean setComposingText(CharSequence text, int newCursorPosition) {
+                if (text != null && text.toString().indexOf('\n') >= 0) {
+                    commitTextWithNewlines(text.toString());
+                    return true;
+                }
+                boolean ok = super.setComposingText(text, newCursorPosition);
+                if (ok) markDirtyOrFlush(true);
+                return ok;
+            }
+
+            @Override public boolean setComposingRegion(int start, int end) {
+                int len = editable.length();
+                int s = clamp(start, 0, len);
+                int e = clamp(end, 0, len);
+                boolean ok = super.setComposingRegion(s, e);
+                if (ok && batchDepth == 0) notifyImmSelection(false);
+                return ok;
+            }
+
+            @Override public boolean finishComposingText() {
+                boolean ok = super.finishComposingText();
+                if (batchDepth == 0) {
+                    if (batchDirty) {
+                        flushPendingBatch();
                     } else {
-                        nativeInput(composing ? 2 : 0, text.toString());
-                        composing = false;
+                        notifyImmSelection(false);
                     }
-                    getEditable().clear();
+                }
+                return ok;
+            }
+
+            @Override public boolean commitText(CharSequence text, int newCursorPosition) {
+                if (text != null && text.toString().indexOf('\n') >= 0) {
+                    commitTextWithNewlines(text.toString());
                     return true;
                 }
+                boolean ok = super.commitText(text, newCursorPosition);
+                if (ok) markDirtyOrFlush(true);
+                return ok;
+            }
 
-                @Override public boolean finishComposingText() {
-                    if (composing) {
-                        nativeInput(2, getEditable().toString());
-                        composing = false;
-                    }
-                    getEditable().clear();
+            @Override public boolean deleteSurroundingText(int beforeLength, int afterLength) {
+                int len = editable.length();
+                int selStart = clamp(Selection.getSelectionStart(editable), 0, len);
+                int selEnd = clamp(Selection.getSelectionEnd(editable), 0, len);
+                if (beforeLength > 0 && afterLength == 0 && selStart == 0 && selEnd == 0) {
+                    flushPendingBatch();
+                    nativeInput(3, null);
                     return true;
                 }
+                boolean ok = super.deleteSurroundingText(beforeLength, afterLength);
+                if (ok) markDirtyOrFlush(true);
+                return ok;
+            }
 
-                @Override public boolean deleteSurroundingText(int before, int after) {
-                    if (composing) return super.deleteSurroundingText(before, after);
-                    for (int index = 0; index < Math.min(before, 256); index++) nativeInput(3, null);
-                    for (int index = 0; index < Math.min(after, 256); index++) nativeInput(11, null);
+            @Override public boolean deleteSurroundingTextInCodePoints(int beforeLength, int afterLength) {
+                int len = editable.length();
+                int selStart = clamp(Selection.getSelectionStart(editable), 0, len);
+                int selEnd = clamp(Selection.getSelectionEnd(editable), 0, len);
+                if (beforeLength > 0 && afterLength == 0 && selStart == 0 && selEnd == 0) {
+                    flushPendingBatch();
+                    nativeInput(3, null);
                     return true;
                 }
+                boolean ok = super.deleteSurroundingTextInCodePoints(beforeLength, afterLength);
+                if (ok) markDirtyOrFlush(true);
+                return ok;
+            }
 
-                @Override public boolean deleteSurroundingTextInCodePoints(int before, int after) {
-                    return deleteSurroundingText(before, after);
+            @Override public boolean setSelection(int start, int end) {
+                int len = editable.length();
+                boolean ok = super.setSelection(clamp(start, 0, len), clamp(end, 0, len));
+                if (ok) markDirtyOrFlush(false);
+                return ok;
+            }
+
+            @Override public ExtractedText getExtractedText(ExtractedTextRequest request, int flags) {
+                if ((flags & InputConnection.GET_EXTRACTED_TEXT_MONITOR) != 0) {
+                    extractedTextRequest = request;
+                } else {
+                    extractedTextRequest = null;
                 }
+                return buildExtractedText();
+            }
 
-                @Override public boolean sendKeyEvent(KeyEvent event) {
-                    if (event.getAction() == KeyEvent.ACTION_DOWN) {
-                        switch (event.getKeyCode()) {
-                            case KeyEvent.KEYCODE_DEL -> nativeInput(3, null);
-                            case KeyEvent.KEYCODE_FORWARD_DEL -> nativeInput(11, null);
-                            case KeyEvent.KEYCODE_ENTER -> { finishComposingText(); nativeInput(4, null); }
-                            default -> {
-                                int character = event.getUnicodeChar();
-                                if (character != 0) nativeInput(0, new String(Character.toChars(character)));
+            @Override public boolean sendKeyEvent(KeyEvent event) {
+                if (event.getAction() == KeyEvent.ACTION_DOWN) {
+                    int len = editable.length();
+                    int selStart = clamp(Selection.getSelectionStart(editable), 0, len);
+                    int selEnd = clamp(Selection.getSelectionEnd(editable), 0, len);
+                    int minSel = Math.min(selStart, selEnd);
+                    int maxSel = Math.max(selStart, selEnd);
+                    boolean shift = event.isShiftPressed();
+                    boolean ctrl = event.isCtrlPressed() || event.isMetaPressed();
+
+                    switch (event.getKeyCode()) {
+                        case KeyEvent.KEYCODE_DEL -> {
+                            BaseInputConnection.removeComposingSpans(editable);
+                            if (minSel != maxSel) {
+                                editable.delete(minSel, maxSel);
+                                Selection.setSelection(editable, minSel);
+                                markDirtyOrFlush(true);
+                            } else if (selStart > 0) {
+                                int prev = Character.offsetByCodePoints(editable, selStart, -1);
+                                editable.delete(prev, selStart);
+                                Selection.setSelection(editable, prev);
+                                markDirtyOrFlush(true);
+                            } else {
+                                flushPendingBatch();
+                                nativeInput(3, null);
                             }
+                        }
+                        case KeyEvent.KEYCODE_FORWARD_DEL -> {
+                            BaseInputConnection.removeComposingSpans(editable);
+                            if (minSel != maxSel) {
+                                editable.delete(minSel, maxSel);
+                                Selection.setSelection(editable, minSel);
+                                markDirtyOrFlush(true);
+                            } else if (selStart < len) {
+                                int next = Character.offsetByCodePoints(editable, selStart, 1);
+                                editable.delete(selStart, next);
+                                Selection.setSelection(editable, selStart);
+                                markDirtyOrFlush(true);
+                            } else {
+                                flushPendingBatch();
+                                nativeInput(11, null);
+                            }
+                        }
+                        case KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> {
+                            finishComposingText();
+                            flushPendingBatch();
+                            nativeInput(4, null);
+                        }
+                        case KeyEvent.KEYCODE_DPAD_LEFT -> {
+                            if (!shift && !ctrl) {
+                                BaseInputConnection.removeComposingSpans(editable);
+                                int target = minSel != maxSel
+                                    ? minSel
+                                    : (selStart > 0 ? Character.offsetByCodePoints(editable, selStart, -1) : 0);
+                                Selection.setSelection(editable, target);
+                                markDirtyOrFlush(false);
+                            } else {
+                                finishComposingText();
+                                flushPendingBatch();
+                                nativeKey(1, shift, ctrl);
+                            }
+                        }
+                        case KeyEvent.KEYCODE_DPAD_RIGHT -> {
+                            if (!shift && !ctrl) {
+                                BaseInputConnection.removeComposingSpans(editable);
+                                int target = minSel != maxSel
+                                    ? maxSel
+                                    : (selStart < len ? Character.offsetByCodePoints(editable, selStart, 1) : len);
+                                Selection.setSelection(editable, target);
+                                markDirtyOrFlush(false);
+                            } else {
+                                finishComposingText();
+                                flushPendingBatch();
+                                nativeKey(2, shift, ctrl);
+                            }
+                        }
+                        case KeyEvent.KEYCODE_DPAD_UP -> {
+                            finishComposingText();
+                            flushPendingBatch();
+                            nativeKey(3, shift, ctrl);
+                        }
+                        case KeyEvent.KEYCODE_DPAD_DOWN -> {
+                            finishComposingText();
+                            flushPendingBatch();
+                            nativeKey(4, shift, ctrl);
+                        }
+                        case KeyEvent.KEYCODE_MOVE_HOME -> {
+                            finishComposingText();
+                            flushPendingBatch();
+                            nativeKey(5, shift, ctrl);
+                        }
+                        case KeyEvent.KEYCODE_MOVE_END -> {
+                            finishComposingText();
+                            flushPendingBatch();
+                            nativeKey(6, shift, ctrl);
+                        }
+                        default -> {
+                            int character = event.getUnicodeChar();
+                            if (character != 0 && !Character.isISOControl(character)) {
+                                commitText(new String(Character.toChars(character)), 1);
+                            }
+                        }
+                    }
+                }
+                return true;
+            }
+
+            @Override public boolean performContextMenuAction(int id) {
+                if (id == android.R.id.selectAll) {
+                    setSelection(0, editable.length());
+                    return true;
+                }
+                if (id == android.R.id.paste || id == android.R.id.pasteAsPlainText) {
+                    finishComposingText();
+                    flushPendingBatch();
+                    ClipData clipboard = getSystemService(ClipboardManager.class).getPrimaryClip();
+                    if (clipboard != null && clipboard.getItemCount() != 0) {
+                        ClipData.Item item = clipboard.getItemAt(0);
+                        Uri uri = item.getUri();
+                        String type = uri == null ? null : getContentResolver().getType(uri);
+                        if (id == android.R.id.pasteAsPlainText || item.getText() != null
+                            || !pasteMedia(uri, type, () -> {})) {
+                            CharSequence text = item.coerceToText(NoteonActivity.this);
+                            if (text != null) nativeInput(6, text.toString());
                         }
                     }
                     return true;
                 }
-
-                @Override public boolean performContextMenuAction(int id) {
-                    if (id == android.R.id.paste || id == android.R.id.pasteAsPlainText) {
-                        ClipData clipboard = getSystemService(ClipboardManager.class).getPrimaryClip();
-                        if (clipboard != null && clipboard.getItemCount() != 0) {
-                            ClipData.Item item = clipboard.getItemAt(0);
-                            Uri uri = item.getUri();
-                            String type = uri == null ? null : getContentResolver().getType(uri);
-                            if (id == android.R.id.pasteAsPlainText || item.getText() != null
-                                || !pasteMedia(uri, type, () -> {})) {
-                                CharSequence text = item.coerceToText(NoteonActivity.this);
-                                if (text != null) nativeInput(6, text.toString());
-                            }
-                        }
-                        return true;
-                    }
-                    if (id == android.R.id.copy || id == android.R.id.cut) {
-                        nativeInput(id == android.R.id.copy ? 7 : 8, null);
-                        return true;
-                    }
-                    return false;
+                if (id == android.R.id.copy || id == android.R.id.cut) {
+                    finishComposingText();
+                    flushPendingBatch();
+                    nativeInput(id == android.R.id.copy ? 7 : 8, null);
+                    return true;
                 }
+                return false;
+            }
 
-                @Override public boolean commitContent(InputContentInfo content, int flags, Bundle options) {
-                    if (Build.VERSION.SDK_INT < 25 || content == null) return false;
-                    var description = content.getDescription();
-                    String type = description.getMimeTypeCount() == 0 ? null : description.getMimeType(0);
-                    boolean grant = (flags & InputConnection.INPUT_CONTENT_GRANT_READ_URI_PERMISSION) != 0;
-                    try {
-                        if (grant) content.requestPermission();
-                        if (pasteMedia(content.getContentUri(), type, () -> {
-                            if (grant) content.releasePermission();
-                        })) return true;
+            @Override public boolean commitContent(InputContentInfo content, int flags, Bundle options) {
+                if (Build.VERSION.SDK_INT < 25 || content == null) return false;
+                var description = content.getDescription();
+                String type = description.getMimeTypeCount() == 0 ? null : description.getMimeType(0);
+                boolean grant = (flags & InputConnection.INPUT_CONTENT_GRANT_READ_URI_PERMISSION) != 0;
+                try {
+                    if (grant) content.requestPermission();
+                    if (pasteMedia(content.getContentUri(), type, () -> {
                         if (grant) content.releasePermission();
-                    } catch (RuntimeException ignored) {
-                        return false;
-                    }
+                    })) return true;
+                    if (grant) content.releasePermission();
+                } catch (RuntimeException ignored) {
                     return false;
                 }
-            };
+                return false;
+            }
+        }
+
+        private final class Api34NoteonInputConnection extends NoteonInputConnection {
+            Api34NoteonInputConnection(View targetView) {
+                super(targetView);
+            }
+
+            @Override public boolean replaceText(
+                int start,
+                int end,
+                CharSequence text,
+                int newCursorPosition,
+                TextAttribute textAttribute
+            ) {
+                beginBatchEdit();
+                try {
+                    if (text != null && text.toString().indexOf('\n') >= 0) {
+                        int len = editable.length();
+                        int s = clamp(Math.min(start, end), 0, len);
+                        int e = clamp(Math.max(start, end), 0, len);
+                        Selection.setSelection(editable, s, e);
+                        commitTextWithNewlines(text.toString());
+                        return true;
+                    }
+                    boolean ok = super.replaceText(start, end, text, newCursorPosition, textAttribute);
+                    if (ok) markDirtyOrFlush(true);
+                    return ok;
+                } finally {
+                    endBatchEdit();
+                }
+            }
         }
     }
 }

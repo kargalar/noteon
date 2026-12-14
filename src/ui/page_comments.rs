@@ -202,7 +202,7 @@ fn show_panel(
         .max_height(80.0)
         .drag_to_scroll(false)
         .show(ui, |ui| {
-            ui.add_enabled(
+            let resp = ui.add_enabled(
                 editable,
                 egui::TextEdit::multiline(body)
                     .id_salt(("page-comment-composer", page))
@@ -210,7 +210,14 @@ fn show_panel(
                     .char_limit(MAX_PAGE_COMMENT_CHARS)
                     .desired_width(f32::INFINITY)
                     .desired_rows(2),
-            )
+            );
+            crate::platform::ime::report_focused_text(
+                ui.ctx(),
+                resp.id,
+                body,
+                crate::platform::ime::DEFAULT_EDITOR_FLAGS,
+            );
+            resp
         })
         .inner;
     if focus_edit {

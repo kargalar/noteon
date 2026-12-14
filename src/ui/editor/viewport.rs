@@ -97,6 +97,7 @@ impl Editor {
                     mobile_block_interaction: None,
                 },
             );
+            self.apply_vertical_navigation(ui, page_id, canvas.widget_scope);
             if let Some(delta) = middle_scroll {
                 ui.scroll_with_delta_animation(
                     vec2(0.0, delta),
@@ -211,6 +212,7 @@ impl Editor {
                     mobile_block_interaction: block_interaction,
                 },
             );
+            self.apply_vertical_navigation(ui, page_id, widget_scope);
             if block_interaction.is_none() {
                 route_mobile_vertical_swipe(
                     ui,
@@ -229,6 +231,41 @@ impl Editor {
         self.scroll_offset = output.state.offset.y;
         handle_editor_undo_redo(ui, &mut intents);
         intents
+    }
+
+    fn apply_vertical_navigation(&mut self, ui: &Ui, page: PageId, widget_scope: Option<u64>) {
+        let navigation_id = egui::Id::new((
+            "block-vertical-navigation",
+            page,
+            widget_scope,
+        ));
+        let navigation = ui
+            .ctx()
+            .data_mut(|data| data.remove_temp::<(usize, i8)>(navigation_id));
+        let Some((position, direction)) = navigation else {
+            return;
+        };
+        let Some(document) = self.document.as_ref() else {
+            return;
+        };
+        let target = if direction > 0 {
+            position
+                .checked_add(1)
+                .filter(|next| *next < document.outline.len())
+        } else {
+            position.checked_sub(1)
+        };
+        let Some(target) = target else {
+            return;
+        };
+        self.focus_position = Some(target);
+        self.focus_at_end = false;
+        self.focus_cursor = Some(if direction > 0 {
+            0
+        } else {
+            document.outline[target].chars
+        });
+        self.jump_to = Some(target);
     }
 
     fn update_mobile_block_press(

@@ -51,6 +51,14 @@ impl NoteonApp {
             self.show_help(context, palette);
         }
         intents.extend(self.show_page_dialog(context, palette));
+        if let Some(preview) = self.history_preview.as_mut() {
+            let (keep_open, preview_intents) =
+                crate::ui::history_preview::show(preview, context, palette);
+            intents.extend(preview_intents);
+            if !keep_open {
+                self.history_preview = None;
+            }
+        }
         self.handle_intents(intents, context);
         self.handle_assistant_actions(assistant_actions);
     }
@@ -1669,13 +1677,19 @@ impl NoteonApp {
                     crate::platform::login_startup::enabled().unwrap_or(false)
                 });
                 let mut requested = *enabled;
-                if ui.checkbox(&mut requested, "Start in the background when I sign in to Windows")
+                if ui
+                    .checkbox(
+                        &mut requested,
+                        "Start in the background when I sign in to Windows",
+                    )
                     .on_hover_text("Open Noteon from the notification area.")
                     .changed()
                 {
                     match crate::platform::login_startup::set_enabled(requested) {
                         Ok(()) => *enabled = requested,
-                        Err(error) => self.error = Some(format!("Could not update Windows startup: {error}")),
+                        Err(error) => {
+                            self.error = Some(format!("Could not update Windows startup: {error}"))
+                        }
                     }
                 }
                 ui.separator();

@@ -195,6 +195,7 @@ fn parse_source(
     let mut blocks: Vec<MarkdownBlock> = Vec::new();
     let mut code: Option<(usize, Vec<String>)> = None;
     let mut in_paragraph = false;
+    let mut in_list_kind: Option<BlockKind> = None;
     for line in normalized.lines() {
         let fence_len = line.chars().take_while(|c| *c == '`').count();
         if let Some((opening_len, lines)) = &mut code {
@@ -208,6 +209,7 @@ fn parse_source(
         }
         if fence_len >= 3 {
             in_paragraph = false;
+            in_list_kind = None;
             code = Some((fence_len, Vec::new()));
             continue;
         }
@@ -221,6 +223,7 @@ fn parse_source(
         }
         if line.trim().is_empty() {
             in_paragraph = false;
+            in_list_kind = None;
             continue;
         }
         let (kind, content, checked) = if let Some(value) = line
@@ -252,7 +255,14 @@ fn parse_source(
         } else {
             (BlockKind::Text, line, false)
         };
-        if in_paragraph
+        let is_list_kind = matches!(kind, BlockKind::Bullet | BlockKind::Numbered);
+        if is_list_kind
+            && in_list_kind == Some(kind)
+            && let Some((_, list_content, _)) = blocks.last_mut()
+        {
+            list_content.push('\n');
+            list_content.push_str(content);
+        } else if in_paragraph
             && kind == BlockKind::Text
             && let Some((_, paragraph, _)) = blocks.last_mut()
         {
@@ -261,6 +271,7 @@ fn parse_source(
         } else {
             blocks.push((kind, content.to_owned(), checked));
         }
+        in_list_kind = is_list_kind.then_some(kind);
         in_paragraph = keep_paragraphs && kind == BlockKind::Text;
     }
     if let Some((_, lines)) = code {
@@ -299,7 +310,34 @@ pub fn render_block(block: &Block, numbered_index: usize) -> String {
         }
         BlockKind::Divider => "---\n\n".into(),
         BlockKind::PageLink => format!("[Page]({})\n\n", super::page_link::url(&block.content)),
-        BlockKind::Numbered => format!("{numbered_index}. {}\n\n", block.content),
+        BlockKind::Bullet => {
+            let lines = block
+                .content
+                .split('\n')
+                .map(|line| format!("- {line}"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            format!("{lines}\n\n")
+        }
+        BlockKind::Numbered => {
+            let lines = block
+                .content
+                .split('\n')
+                .enumerate()
+                .map(|(index, line)| {
+                    let number = if index == 0 && block.content.contains('\n') {
+                        1
+                    } else if index == 0 {
+                        numbered_index
+                    } else {
+                        index + 1
+                    };
+                    format!("{number}. {line}")
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            format!("{lines}\n\n")
+        }
         BlockKind::Quote | BlockKind::Callout => {
             let continuation = block.content.replace('\n', "\n> ");
             format!("{prefix}{continuation}\n\n")

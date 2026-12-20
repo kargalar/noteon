@@ -8,6 +8,9 @@ use noteon::{app::NoteonApp, config};
 #[cfg(windows)]
 mod sync_tray;
 
+#[cfg(windows)]
+const HANDOFF_FLAG: &str = "--handoff";
+
 fn load_app_icon() -> Option<Arc<egui::IconData>> {
     let icon_bytes = include_bytes!("../assets/icon.png");
     let image = image::load_from_memory(icon_bytes).ok()?.to_rgba8();
@@ -40,9 +43,15 @@ fn main() -> eframe::Result {
             return show_window();
         };
         let workspace = directory.join(config::DATABASE_FILE);
-        let mut background =
+        let background =
             std::env::args_os().any(|argument| argument == noteon::platform::login_startup::FLAG);
-        let _instance = match sync_tray::Instance::acquire(&workspace) {
+        let handoff = std::env::args_os().any(|argument| argument == HANDOFF_FLAG);
+        let wait = if handoff {
+            std::time::Duration::from_secs(3)
+        } else {
+            std::time::Duration::ZERO
+        };
+        let instance = match sync_tray::Instance::acquire_with_wait(&workspace, wait) {
             Ok(Some(instance)) => instance,
             Ok(None) => {
                 if !background {
@@ -55,26 +64,42 @@ fn main() -> eframe::Result {
                 return Ok(());
             }
         };
-        loop {
-            if !background {
-                show_window()?;
-            }
+        if !background {
+            show_window()?;
             let paired = noteon::sync::Controller::has_background_peer(&workspace).unwrap_or(false);
-            if !paired && !background {
-                return Ok(());
+            if paired {
+                drop(instance);
+                spawn_self(&[noteon::platform::login_startup::FLAG, HANDOFF_FLAG]);
             }
-            match sync_tray::run(&workspace, paired) {
-                Ok(true) => background = false,
-                Ok(false) => return Ok(()),
-                Err(error) => {
-                    eprintln!("Noteon background sync: {error}");
-                    return Ok(());
-                }
+            return Ok(());
+        }
+        let paired = noteon::sync::Controller::has_background_peer(&workspace).unwrap_or(false);
+        match sync_tray::run(&workspace, paired) {
+            Ok(true) => {
+                drop(instance);
+                spawn_self(&[HANDOFF_FLAG]);
+                Ok(())
+            }
+            Ok(false) => Ok(()),
+            Err(error) => {
+                eprintln!("Noteon background sync: {error}");
+                Ok(())
             }
         }
     }
     #[cfg(not(windows))]
     show_window()
+}
+
+#[cfg(windows)]
+fn spawn_self(args: &[&str]) {
+    let Ok(executable) = std::env::current_exe() else {
+        eprintln!("Noteon handoff: could not determine executable path.");
+        return;
+    };
+    if let Err(error) = std::process::Command::new(executable).args(args).spawn() {
+        eprintln!("Noteon handoff: {error}");
+    }
 }
 
 fn show_window() -> eframe::Result {

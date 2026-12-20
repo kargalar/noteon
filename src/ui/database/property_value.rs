@@ -4,7 +4,9 @@ use eframe::egui::{self, Color32, FontId, RichText, Ui};
 
 use crate::domain::model::{DatabaseProperty, DatabaseRow, PropertyOption};
 use crate::ui::page_properties::{
-    option_base_color, option_pill_colors, resolve_option_color, show_color_palette_grid,
+    clear_option_search_query, filter_options, option_base_color, option_pill_colors,
+    reset_option_search_state, resolve_option_color, show_color_palette_grid,
+    show_option_search_input,
 };
 use crate::worker::Action;
 
@@ -52,6 +54,7 @@ pub(super) fn property_editor(
             };
             let display_text = if value.is_empty() { "—" } else { &value };
             let mobile = crate::ui::mobile::is_mobile(ui.ctx());
+            let search_id = ui.id().with(("cell-sel-search", row.page.id, property.id));
             ui.scope(|ui| {
                 ui.spacing_mut().button_padding = if mobile {
                     egui::vec2(8.0, 4.0)
@@ -61,7 +64,7 @@ pub(super) fn property_editor(
                 ui.style_mut().visuals.widgets.inactive.weak_bg_fill = pill_fill;
                 ui.style_mut().visuals.widgets.inactive.bg_fill = pill_fill;
                 ui.style_mut().visuals.widgets.inactive.bg_stroke = pill_stroke;
-                ui.persistent_menu_button(
+                let menu_resp = ui.persistent_menu_button(
                     RichText::new(display_text)
                         .font(FontId::proportional(if mobile { 13.5 } else { 12.0 }))
                         .color(text_color),
@@ -72,17 +75,64 @@ pub(super) fn property_editor(
                             190.0
                         };
                         ui.set_min_width(min_w);
-                        if ui.selectable_label(value.is_empty(), "None").clicked()
+
+                        let search =
+                            show_option_search_input(ui, search_id, (min_w - 16.0).max(120.0));
+                        if search.escape_pressed {
+                            reset_option_search_state(ui.ctx(), search_id);
+                            ui.close_menu();
+                            return;
+                        }
+                        let trimmed = search.query.trim();
+                        let (matching, exact) = filter_options(&property.options, trimmed);
+
+                        let create_and_select = |intents: &mut Vec<Intent>, name: String| {
+                            let mut opts = property.options.clone();
+                            if !opts.iter().any(|o| o.name == name) {
+                                opts.push(PropertyOption::new(&name));
+                                intents.push(Intent::Action(Action::SetDatabasePropertyOptions {
+                                    property: property.id,
+                                    options: opts,
+                                }));
+                            }
+                            intents.push(action(name));
+                        };
+
+                        if search.enter_pressed && !trimmed.is_empty() {
+                            if let Some(target) = exact.or_else(|| matching.first().copied()) {
+                                if value != target.name {
+                                    intents.push(action(target.name.clone()));
+                                }
+                            } else {
+                                create_and_select(intents, trimmed.to_owned());
+                            }
+                            reset_option_search_state(ui.ctx(), search_id);
+                            ui.close_menu();
+                            return;
+                        }
+
+                        ui.add_space(2.0);
+                        if trimmed.is_empty()
+                            && ui.selectable_label(value.is_empty(), "None").clicked()
                             && !value.is_empty()
                         {
                             intents.push(action(String::new()));
+                            reset_option_search_state(ui.ctx(), search_id);
                             ui.close_menu();
+                        }
+                        if property.options.is_empty() && trimmed.is_empty() {
+                            ui.label(
+                                RichText::new("No options yet. Type to create one.")
+                                    .small()
+                                    .italics()
+                                    .color(palette.muted),
+                            );
                         }
                         egui::ScrollArea::vertical()
                             .max_height(220.0)
                             .auto_shrink([false, true])
                             .show(ui, |ui| {
-                                for (opt_idx, option) in property.options.iter().enumerate() {
+                                for (opt_idx, option) in matching.iter().enumerate() {
                                     ui.push_id(
                                         (
                                             "cell-sel-opt",
@@ -138,9 +188,11 @@ pub(super) fn property_editor(
                                                         &option.name,
                                                     )
                                                     .clicked()
-                                                    && value != option.name
                                                 {
-                                                    intents.push(action(option.name.clone()));
+                                                    if value != option.name {
+                                                        intents.push(action(option.name.clone()));
+                                                    }
+                                                    reset_option_search_state(ui.ctx(), search_id);
                                                     ui.close_menu();
                                                 }
 
@@ -176,47 +228,29 @@ pub(super) fn property_editor(
                                     );
                                 }
                             });
-                        ui.separator();
-                        let quick_opt_id =
-                            egui::Id::new(("cell-new-opt", row.page.id, property.id));
-                        let mut new_opt = ui
-                            .ctx()
-                            .data(|d| d.get_temp::<String>(quick_opt_id))
-                            .unwrap_or_default();
-                        ui.horizontal(|ui| {
-                            let resp = ui.add(
-                                egui::TextEdit::singleline(&mut new_opt)
-                                    .hint_text("New option…")
-                                    .desired_width(115.0),
-                            );
-                            if resp.changed() {
-                                ui.ctx()
-                                    .data_mut(|d| d.insert_temp(quick_opt_id, new_opt.clone()));
+                        if !trimmed.is_empty() && exact.is_none() {
+                            if !matching.is_empty() {
+                                ui.separator();
                             }
-                            let enter =
-                                resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                            if (enter || ui.small_button("+").clicked())
-                                && !new_opt.trim().is_empty()
+                            if ui
+                                .selectable_label(
+                                    false,
+                                    RichText::new(format!("+ Create \"{trimmed}\""))
+                                        .color(palette.accent),
+                                )
+                                .clicked()
                             {
-                                let trimmed = new_opt.trim().to_owned();
-                                let mut opts = property.options.clone();
-                                if !opts.iter().any(|o| o.name == trimmed) {
-                                    opts.push(PropertyOption::new(&trimmed));
-                                    intents.push(Intent::Action(
-                                        Action::SetDatabasePropertyOptions {
-                                            property: property.id,
-                                            options: opts,
-                                        },
-                                    ));
-                                }
-                                intents.push(action(trimmed));
-                                ui.ctx().data_mut(|d| d.remove::<String>(quick_opt_id));
+                                create_and_select(intents, trimmed.to_owned());
+                                reset_option_search_state(ui.ctx(), search_id);
                                 ui.close_menu();
                             }
-                        });
+                        }
                     },
-                )
-                .response
+                );
+                if menu_resp.inner.is_none() {
+                    reset_option_search_state(ui.ctx(), search_id);
+                }
+                menu_resp.response
             })
             .inner
         }
@@ -270,6 +304,9 @@ pub(super) fn property_editor(
                 )
             };
             let mobile = crate::ui::mobile::is_mobile(ui.ctx());
+            let search_id = ui
+                .id()
+                .with(("cell-multi-search", row.page.id, property.id));
             ui.scope(|ui| {
                 ui.spacing_mut().button_padding = if mobile {
                     egui::vec2(8.0, 4.0)
@@ -279,7 +316,7 @@ pub(super) fn property_editor(
                 ui.style_mut().visuals.widgets.inactive.weak_bg_fill = pill_fill;
                 ui.style_mut().visuals.widgets.inactive.bg_fill = pill_fill;
                 ui.style_mut().visuals.widgets.inactive.bg_stroke = pill_stroke;
-                ui.persistent_menu_button(
+                let menu_resp = ui.persistent_menu_button(
                     RichText::new(selected_label)
                         .font(FontId::proportional(if mobile { 13.5 } else { 12.0 }))
                         .color(text_color),
@@ -290,9 +327,54 @@ pub(super) fn property_editor(
                             195.0
                         };
                         ui.set_min_width(min_w);
-                        if property.options.is_empty() {
+
+                        let search =
+                            show_option_search_input(ui, search_id, (min_w - 16.0).max(120.0));
+                        if search.escape_pressed {
+                            reset_option_search_state(ui.ctx(), search_id);
+                            ui.close_menu();
+                            return;
+                        }
+                        let trimmed = search.query.trim();
+                        let (matching, exact) = filter_options(&property.options, trimmed);
+
+                        let create_and_add = |intents: &mut Vec<Intent>, name: String| {
+                            let mut opts = property.options.clone();
+                            if !opts.iter().any(|o| o.name == name) {
+                                opts.push(PropertyOption::new(&name));
+                                intents.push(Intent::Action(Action::SetDatabasePropertyOptions {
+                                    property: property.id,
+                                    options: opts,
+                                }));
+                            }
+                            let mut next = selected.clone();
+                            if !next.contains(&name) {
+                                next.push(name);
+                            }
+                            intents.push(action(next.join("|")));
+                        };
+
+                        if search.enter_pressed && !trimmed.is_empty() {
+                            if let Some(target) = exact.or_else(|| matching.first().copied()) {
+                                let mut next = selected.clone();
+                                if next.contains(&target.name) {
+                                    next.retain(|item| item != &target.name);
+                                } else {
+                                    next.push(target.name.clone());
+                                }
+                                intents.push(action(next.join("|")));
+                            } else {
+                                create_and_add(intents, trimmed.to_owned());
+                            }
+                            clear_option_search_query(ui.ctx(), search_id);
+                            search.response.request_focus();
+                            return;
+                        }
+
+                        ui.add_space(2.0);
+                        if property.options.is_empty() && trimmed.is_empty() {
                             ui.label(
-                                RichText::new("No options yet.")
+                                RichText::new("No options yet. Type to create one.")
                                     .small()
                                     .italics()
                                     .color(palette.muted),
@@ -302,7 +384,7 @@ pub(super) fn property_editor(
                             .max_height(220.0)
                             .auto_shrink([false, true])
                             .show(ui, |ui| {
-                                for (opt_idx, option) in property.options.iter().enumerate() {
+                                for (opt_idx, option) in matching.iter().enumerate() {
                                     ui.push_id(
                                         (
                                             "cell-multi-opt",
@@ -396,50 +478,29 @@ pub(super) fn property_editor(
                                     );
                                 }
                             });
-                        ui.separator();
-                        let quick_opt_id =
-                            egui::Id::new(("cell-multi-new-opt", row.page.id, property.id));
-                        let mut new_opt = ui
-                            .ctx()
-                            .data(|d| d.get_temp::<String>(quick_opt_id))
-                            .unwrap_or_default();
-                        ui.horizontal(|ui| {
-                            let resp = ui.add(
-                                egui::TextEdit::singleline(&mut new_opt)
-                                    .hint_text("New option…")
-                                    .desired_width(120.0),
-                            );
-                            if resp.changed() {
-                                ui.ctx()
-                                    .data_mut(|d| d.insert_temp(quick_opt_id, new_opt.clone()));
+                        if !trimmed.is_empty() && exact.is_none() {
+                            if !matching.is_empty() {
+                                ui.separator();
                             }
-                            let enter =
-                                resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                            if (enter || ui.small_button("+").clicked())
-                                && !new_opt.trim().is_empty()
+                            if ui
+                                .selectable_label(
+                                    false,
+                                    RichText::new(format!("+ Create \"{trimmed}\""))
+                                        .color(palette.accent),
+                                )
+                                .clicked()
                             {
-                                let trimmed = new_opt.trim().to_owned();
-                                let mut opts = property.options.clone();
-                                if !opts.iter().any(|o| o.name == trimmed) {
-                                    opts.push(PropertyOption::new(&trimmed));
-                                    intents.push(Intent::Action(
-                                        Action::SetDatabasePropertyOptions {
-                                            property: property.id,
-                                            options: opts,
-                                        },
-                                    ));
-                                }
-                                let mut next = selected.clone();
-                                if !next.contains(&trimmed) {
-                                    next.push(trimmed);
-                                }
-                                intents.push(action(next.join("|")));
-                                ui.ctx().data_mut(|d| d.remove::<String>(quick_opt_id));
+                                create_and_add(intents, trimmed.to_owned());
+                                clear_option_search_query(ui.ctx(), search_id);
+                                search.response.request_focus();
                             }
-                        });
+                        }
                     },
-                )
-                .response
+                );
+                if menu_resp.inner.is_none() {
+                    reset_option_search_state(ui.ctx(), search_id);
+                }
+                menu_resp.response
             })
             .inner
         }
@@ -458,30 +519,39 @@ pub(super) fn property_editor(
             } else {
                 palette.text
             };
+            let cal_salt = ("db-cell-cal", row.page.id, property.id);
             ui.scope(|ui| {
                 ui.style_mut().visuals.widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
                 ui.style_mut().visuals.widgets.inactive.bg_fill = Color32::TRANSPARENT;
                 ui.style_mut().visuals.widgets.inactive.bg_stroke = egui::Stroke::NONE;
                 ui.spacing_mut().button_padding = egui::vec2(6.0, 2.0);
-                ui.persistent_menu_button(
+                let menu_resp = ui.persistent_menu_button(
                     RichText::new(display_label)
                         .font(FontId::proportional(12.5))
                         .color(label_color),
                     |ui| {
                         if let Some(chosen) = crate::ui::page_properties::show_date_picker_popup(
                             ui,
-                            ("db-cell-cal", row.page.id, property.id),
+                            cal_salt,
                             &value,
                             palette,
                         ) {
                             value_drafts.remove(&(row.page.id, property.id));
                             intents.push(action(chosen));
+                            crate::ui::page_properties::reset_date_picker_state(
+                                ui.ctx(),
+                                cal_salt,
+                            );
                             ui.close_menu();
                         }
                     },
-                )
-                .response
-                .on_hover_text("Select date from calendar")
+                );
+                if menu_resp.inner.is_none() {
+                    crate::ui::page_properties::reset_date_picker_state(ui.ctx(), cal_salt);
+                }
+                menu_resp
+                    .response
+                    .on_hover_text("Click to select or type a date")
             })
             .inner
         }
@@ -834,6 +904,209 @@ mod property_value_tests {
                 reopened.database(database).unwrap().rows[0].values[&property.id],
                 value
             );
+        }
+    }
+
+    #[test]
+    fn select_status_and_multi_select_auto_focus_search_and_create_on_enter() {
+        for kind in ["select", "status", "multi-select"] {
+            let directory = tempfile::tempdir().unwrap();
+            let mut repository =
+                crate::storage::Repository::open(&directory.path().join("test.sqlite")).unwrap();
+            let database = repository.create_database(None).unwrap();
+            let _page = repository.create_database_record(database).unwrap();
+            repository
+                .add_database_property(
+                    database,
+                    "Tag",
+                    kind,
+                    &[PropertyOption::new("Todo"), PropertyOption::new("In Progress")],
+                )
+                .unwrap();
+            let data = repository.database(database).unwrap();
+            let property = data
+                .properties
+                .iter()
+                .find(|property| property.kind == kind && property.name == "Tag")
+                .unwrap();
+            let row = &data.rows[0];
+            let context = egui::Context::default();
+            let mut drafts = HashMap::new();
+            let mut frame = |events| {
+                let mut intents = Vec::new();
+                let mut trigger_rect = egui::Rect::NOTHING;
+                let _ = context.run(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(500.0, 400.0),
+                        )),
+                        events,
+                        ..Default::default()
+                    },
+                    |context| {
+                        egui::CentralPanel::default().show(context, |ui| {
+                            trigger_rect = property_editor(
+                                ui,
+                                row,
+                                property,
+                                PropertyEditorStyle {
+                                    width: TABLE_PROPERTY_WIDTH,
+                                    busy: false,
+                                    palette: Palette::new(false),
+                                },
+                                &mut intents,
+                                &mut drafts,
+                            )
+                            .rect;
+                        });
+                    },
+                );
+                (intents, trigger_rect)
+            };
+
+            let (_, trigger_rect) = frame(Vec::new());
+            let click_pos = trigger_rect.center();
+            for pressed in [true, false] {
+                frame(vec![
+                    egui::Event::PointerMoved(click_pos),
+                    egui::Event::PointerButton {
+                        pos: click_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ]);
+            }
+            // Opening the menu must immediately focus the search TextEdit.
+            assert!(
+                context.memory(|m| m.focused()).is_some(),
+                "{kind}: search input must auto-focus on click"
+            );
+
+            // Type a brand-new option name that doesn't match existing options.
+            let (intents_typing, _) = frame(vec![egui::Event::Text("Urgent".into())]);
+            assert!(intents_typing.is_empty(), "{kind}: typing should not emit actions");
+
+            // Press Enter -> creates "Urgent" and selects/adds it directly.
+            let (intents_enter, _) = frame(vec![egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: Some(egui::Key::Enter),
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }]);
+
+            let created_opt = intents_enter.iter().any(|intent| {
+                matches!(
+                    intent,
+                    Intent::Action(Action::SetDatabasePropertyOptions { options, .. })
+                        if options.iter().any(|o| o.name == "Urgent")
+                )
+            });
+            let set_val = intents_enter.iter().any(|intent| {
+                matches!(
+                    intent,
+                    Intent::Action(Action::SetDatabaseProperty { value, .. }) if value == "Urgent"
+                )
+            });
+            assert!(created_opt, "{kind}: Enter with no match must create new option");
+            assert!(set_val, "{kind}: Enter with no match must select/add the new option");
+        }
+    }
+
+    #[test]
+    fn select_and_multi_select_enter_selects_matching_option_without_creating_duplicate() {
+        for kind in ["select", "multi-select"] {
+            let directory = tempfile::tempdir().unwrap();
+            let mut repository =
+                crate::storage::Repository::open(&directory.path().join("test.sqlite")).unwrap();
+            let database = repository.create_database(None).unwrap();
+            let _page = repository.create_database_record(database).unwrap();
+            repository
+                .add_database_property(
+                    database,
+                    "Tag",
+                    kind,
+                    &[PropertyOption::new("Todo"), PropertyOption::new("In Progress")],
+                )
+                .unwrap();
+            let data = repository.database(database).unwrap();
+            let property = data
+                .properties
+                .iter()
+                .find(|property| property.kind == kind && property.name == "Tag")
+                .unwrap();
+            let row = &data.rows[0];
+            let context = egui::Context::default();
+            let mut drafts = HashMap::new();
+            let mut frame = |events| {
+                let mut intents = Vec::new();
+                let mut trigger_rect = egui::Rect::NOTHING;
+                let _ = context.run(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(500.0, 400.0),
+                        )),
+                        events,
+                        ..Default::default()
+                    },
+                    |context| {
+                        egui::CentralPanel::default().show(context, |ui| {
+                            trigger_rect = property_editor(
+                                ui,
+                                row,
+                                property,
+                                PropertyEditorStyle {
+                                    width: TABLE_PROPERTY_WIDTH,
+                                    busy: false,
+                                    palette: Palette::new(false),
+                                },
+                                &mut intents,
+                                &mut drafts,
+                            )
+                            .rect;
+                        });
+                    },
+                );
+                (intents, trigger_rect)
+            };
+
+            let (_, trigger_rect) = frame(Vec::new());
+            let click_pos = trigger_rect.center();
+            for pressed in [true, false] {
+                frame(vec![
+                    egui::Event::PointerMoved(click_pos),
+                    egui::Event::PointerButton {
+                        pos: click_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ]);
+            }
+            frame(vec![egui::Event::Text("prog".into())]);
+            let (intents_enter, _) = frame(vec![egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: Some(egui::Key::Enter),
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }]);
+
+            let added_opt = intents_enter.iter().any(|intent| {
+                matches!(intent, Intent::Action(Action::SetDatabasePropertyOptions { .. }))
+            });
+            let set_val = intents_enter.iter().any(|intent| {
+                matches!(
+                    intent,
+                    Intent::Action(Action::SetDatabaseProperty { value, .. })
+                        if value == "In Progress"
+                )
+            });
+            assert!(!added_opt, "{kind}: matching query must not create a new option");
+            assert!(set_val, "{kind}: Enter must select the matching option");
         }
     }
 }

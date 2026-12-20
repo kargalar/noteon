@@ -498,12 +498,19 @@ impl Repository {
             .collect::<rusqlite::Result<_>>()?)
     }
 
-    pub(crate) fn page_image_block_path(&self, page: PageId, id: BlockId) -> Result<Option<String>> {
-        Ok(self.connection.query_row(
-            "SELECT content FROM blocks WHERE page_id=?1 AND id=?2 AND kind='image'",
-            params![page, id],
-            |row| row.get(0),
-        ).optional()?)
+    pub(crate) fn page_image_block_path(
+        &self,
+        page: PageId,
+        id: BlockId,
+    ) -> Result<Option<String>> {
+        Ok(self
+            .connection
+            .query_row(
+                "SELECT content FROM blocks WHERE page_id=?1 AND id=?2 AND kind='image'",
+                params![page, id],
+                |row| row.get(0),
+            )
+            .optional()?)
     }
 
     pub(crate) fn references_page_image(&self, path: &str) -> Result<bool> {

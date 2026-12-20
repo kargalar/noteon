@@ -20,9 +20,14 @@ pub(super) fn run(
     sender: &Sender<RunEvent>,
     cancellation: &AtomicBool,
 ) -> Result<()> {
+    let repaint = || {
+        if let Some(context) = &request.context {
+            context.request_repaint();
+        }
+    };
     let snapshot = runner::create_snapshot(&request.data_directory)?;
     let _ = sender.send(RunEvent::SnapshotReady(snapshot));
-    request.context.request_repaint();
+    repaint();
 
     if cancellation.load(Ordering::Acquire) {
         return Err(Error::Invalid("Assistant stopped.".into()));
@@ -58,7 +63,7 @@ pub(super) fn run(
             return Err(Error::Invalid("Assistant stopped.".into()));
         }
         let _ = sender.send(RunEvent::Thinking);
-        request.context.request_repaint();
+        repaint();
 
         let payload = json!({
             "model": model,
@@ -86,14 +91,14 @@ pub(super) fn run(
         if tool_calls.is_empty() {
             if let Some(reply) = text {
                 let _ = sender.send(RunEvent::Message(reply));
-                request.context.request_repaint();
+                repaint();
             }
             return Ok(());
         }
 
         if let Some(interim) = text.as_ref() {
             let _ = sender.send(RunEvent::Message(interim.clone()));
-            request.context.request_repaint();
+            repaint();
         }
 
         messages.push(json!({
@@ -119,7 +124,7 @@ pub(super) fn run(
 
             if !name.is_empty() {
                 let _ = sender.send(RunEvent::ToolCall(name.to_owned()));
-                request.context.request_repaint();
+                repaint();
             }
 
             let content = if name == "view_page_image" {
@@ -326,8 +331,6 @@ mod tests {
     use std::net::{Ipv4Addr, TcpListener};
     use std::sync::mpsc;
 
-    use eframe::egui;
-
     use super::*;
     use crate::assistant::AssistantProvider;
     use crate::storage::Repository;
@@ -501,7 +504,7 @@ mod tests {
             effort: "high".into(),
             api_base_url: format!("http://{address}/v1"),
             api_key: "sk-test-123".into(),
-            context: egui::Context::default(),
+            context: None,
         };
 
         let (sender, receiver) = mpsc::channel();
@@ -510,7 +513,11 @@ mod tests {
         server.join().unwrap();
 
         let events: Vec<RunEvent> = receiver.try_iter().collect();
-        assert!(events.iter().any(|e| matches!(e, RunEvent::SnapshotReady(_))));
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, RunEvent::SnapshotReady(_)))
+        );
         assert!(
             events
                 .iter()

@@ -203,6 +203,25 @@ impl NoteonApp {
                         editor.receive_find_matches(revision, matches);
                     }
                 }
+                Event::PageHistoryPreview {
+                    page,
+                    entry_id,
+                    description,
+                    timestamp,
+                    snapshot,
+                    current,
+                } => {
+                    self.history_preview = Some(
+                        crate::ui::history_preview::HistoryPreviewState::new(
+                            page,
+                            entry_id,
+                            description,
+                            timestamp,
+                            snapshot,
+                            current,
+                        ),
+                    );
+                }
                 Event::Saved { id, histories } => {
                     self.saves.acknowledge(id);
                     for (page_id, history) in histories {

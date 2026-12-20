@@ -85,6 +85,60 @@ impl Sidebar {
         self.by_id.get(&id).map(|index| &self.pages[*index])
     }
 
+    fn ordered_selected_pages(&self) -> Vec<PageId> {
+        let mut seen = HashSet::new();
+        let mut pages = Vec::new();
+        for row in &self.rows {
+            if let TreeRow::Page { id, .. } = row
+                && self.selected_pages.contains(id)
+                && seen.insert(*id)
+            {
+                pages.push(*id);
+            }
+        }
+        pages
+    }
+
+    fn is_descendant_of(&self, mut candidate: PageId, ancestor: PageId) -> bool {
+        let mut steps = 0;
+        while let Some(page) = self.page(candidate) {
+            if page.id == ancestor {
+                return true;
+            }
+            let Some(parent) = page.parent_id else {
+                break;
+            };
+            candidate = parent;
+            steps += 1;
+            if steps > self.pages.len() {
+                break;
+            }
+        }
+        false
+    }
+
+    fn bulk_move_targets(&self, sources: &[PageId]) -> Vec<usize> {
+        let mut children = HashMap::<PageId, Vec<PageId>>::new();
+        for page in &self.pages {
+            if let Some(parent) = page.parent_id {
+                children.entry(parent).or_default().push(page.id);
+            }
+        }
+        let mut excluded: HashSet<PageId> = sources.iter().copied().collect();
+        let mut pending = sources.to_vec();
+        while let Some(id) = pending.pop() {
+            if let Some(children) = children.get(&id) {
+                pending.extend(children.iter().copied().filter(|id| excluded.insert(*id)));
+            }
+        }
+        self.pages
+            .iter()
+            .enumerate()
+            .filter(|(_, page)| page.trashed_by.is_none() && !excluded.contains(&page.id))
+            .map(|(index, _)| index)
+            .collect()
+    }
+
     fn move_targets(&self, source: &Page) -> MoveTargets {
         // Include the full hierarchy when ruling out moves into a descendant.
         let mut children = HashMap::<PageId, Vec<PageId>>::new();
@@ -135,28 +189,81 @@ impl Sidebar {
         }
     }
 
+    pub fn find_direct_child_by_title(
+        &self,
+        parent: PageId,
+        query: &str,
+        excluded: &HashSet<PageId>,
+    ) -> Option<PageId> {
+        let clean = query.trim_start_matches('↗').trim();
+        if clean.is_empty() {
+            return None;
+        }
+        let children = self.children.get(&Some(parent))?;
+        for &child_id in children {
+            if excluded.contains(&child_id) {
+                continue;
+            }
+            if let Some(page) = self.page(child_id)
+                && page.trashed_by.is_none()
+                && page.display_title().trim() == clean
+            {
+                return Some(child_id);
+            }
+        }
+        let clean_lower = clean.to_lowercase();
+        for &child_id in children {
+            if excluded.contains(&child_id) {
+                continue;
+            }
+            if let Some(page) = self.page(child_id)
+                && page.trashed_by.is_none()
+                && page.display_title().trim().to_lowercase() == clean_lower
+            {
+                return Some(child_id);
+            }
+        }
+        None
+    }
+
     pub fn find_by_title(&self, query: &str, current_page: Option<PageId>) -> Option<PageId> {
         let clean = query.trim_start_matches('↗').trim();
         if clean.is_empty() {
             return None;
         }
+        let clean_lower = clean.to_lowercase();
         if let Some(curr) = current_page
             && let Some(children) = self.children.get(&Some(curr))
         {
             for &child_id in children {
                 if let Some(page) = self.page(child_id)
-                    && page.display_title().trim().eq_ignore_ascii_case(clean)
+                    && page.trashed_by.is_none()
+                    && page.display_title().trim() == clean
+                {
+                    return Some(child_id);
+                }
+            }
+            for &child_id in children {
+                if let Some(page) = self.page(child_id)
+                    && page.trashed_by.is_none()
+                    && page.display_title().trim().to_lowercase() == clean_lower
                 {
                     return Some(child_id);
                 }
             }
         }
+        if let Some(page) = self
+            .pages
+            .iter()
+            .find(|p| p.trashed_by.is_none() && p.display_title().trim() == clean)
+        {
+            return Some(page.id);
+        }
         if let Some(page) = self.pages.iter().find(|p| {
-            p.trashed_by.is_none() && p.display_title().trim().eq_ignore_ascii_case(clean)
+            p.trashed_by.is_none() && p.display_title().trim().to_lowercase() == clean_lower
         }) {
             return Some(page.id);
         }
-        let clean_lower = clean.to_lowercase();
         self.pages
             .iter()
             .find(|p| {
@@ -292,6 +399,27 @@ impl Sidebar {
         let mut move_targets = self.move_targets.take();
 
         if !trash && !self.selected_pages.is_empty() && !ui.ctx().wants_keyboard_input() {
+            if let Some(cut) = crate::ui::page_transfer::clipboard_shortcut(ui) {
+                let pages = self.ordered_selected_pages();
+                let titles: Vec<_> = pages
+                    .iter()
+                    .map(|id| {
+                        self.page(*id)
+                            .map_or_else(|| "Untitled".to_owned(), |p| p.display_title().to_owned())
+                    })
+                    .collect();
+                crate::ui::page_transfer::copy_pages(ui.ctx(), pages, &titles, cut);
+            }
+            let paste_target = if self.selected_pages.len() == 1 {
+                self.selected_pages.iter().copied().next()
+            } else {
+                self.anchor_page
+            };
+            if let Some(action) =
+                crate::ui::page_transfer::take_paste_into(ui, paste_target, None, None)
+            {
+                intents.push(Intent::Action(action));
+            }
             let delete_pressed = ui.input_mut(|i| {
                 i.consume_key(egui::Modifiers::NONE, egui::Key::Delete)
                     || i.consume_key(egui::Modifiers::NONE, egui::Key::Backspace)
@@ -322,7 +450,7 @@ impl Sidebar {
                 for index in range {
                     match &self.rows[index] {
                         TreeRow::Section(title) => {
-                            let (rect, _) = ui.allocate_exact_size(
+                            let (rect, header_response) = ui.allocate_exact_size(
                                 vec2(ui.available_width(), row_h),
                                 Sense::hover(),
                             );
@@ -342,11 +470,57 @@ impl Sidebar {
                                 label,
                                 palette.muted,
                             );
-                            if *title == "WORKSPACE"
-                                && !trash
-                                && egui::DragAndDrop::payload::<crate::ui::page_transfer::PageDragPayload>(ui.ctx()).is_some()
-                            {
-                                crate::ui::page_transfer::drop_target(ui, rect, None, None, palette, intents);
+                            if *title == "WORKSPACE" && !trash {
+                                if let Some(payload) = header_response
+                                    .dnd_hover_payload::<crate::ui::page_transfer::PageDragPayload>(
+                                    )
+                                    && payload.pages.iter().any(|id| {
+                                        self.page(*id).is_some_and(|p| p.parent_id.is_some())
+                                    })
+                                {
+                                    ui.painter().rect_stroke(
+                                        rect.shrink(1.0),
+                                        4.0,
+                                        Stroke::new(2.0_f32, palette.accent),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                    if let Some(payload) = header_response
+                                        .dnd_release_payload::<crate::ui::page_transfer::PageDragPayload>()
+                                    {
+                                        intents.push(Intent::Action(Action::TransferPages {
+                                            pages: payload.pages.clone(),
+                                            parent: None,
+                                            position: None,
+                                            replace_block: None,
+                                            selected_blocks: Vec::new(),
+                                            copy: false,
+                                        }));
+                                    }
+                                }
+                                if crate::ui::page_transfer::has_clipboard(ui.ctx()) {
+                                    header_response.persistent_context_menu(|ui| {
+                                        let count =
+                                            crate::ui::page_transfer::clipboard_page_count(ui.ctx());
+                                        let label = if count == 1 {
+                                            "Paste page to top level".to_owned()
+                                        } else {
+                                            format!("Paste {count} pages to top level")
+                                        };
+                                        if ui.button(label).clicked() {
+                                            if let Some(action) =
+                                                crate::ui::page_transfer::paste_action(
+                                                    ui.ctx(),
+                                                    None,
+                                                    None,
+                                                    None,
+                                                )
+                                            {
+                                                intents.push(Intent::Action(action));
+                                            }
+                                            ui.close_menu();
+                                        }
+                                    });
+                                }
                             }
                         }
                         TreeRow::Page {
@@ -511,7 +685,7 @@ fn show_mobile_header(
                 ui.persistent_menu_button(
                     RichText::new(format!("Actions ({})", sidebar.selected_pages.len())),
                     |ui| {
-                        show_bulk_page_menu(ui, &sidebar.selected_pages, palette, intents);
+                        show_bulk_page_menu(ui, sidebar, palette, intents);
                     },
                 );
             });
@@ -690,7 +864,16 @@ impl PageRow<'_> {
             }
             egui::Rect::from_min_max(rect.min, egui::pos2(handle.left(), rect.bottom()))
         } else {
-            response.dnd_set_drag_payload(self.page.id);
+            let drag_pages = if sidebar.selected_pages.len() > 1
+                && sidebar.selected_pages.contains(&self.page.id)
+            {
+                sidebar.ordered_selected_pages()
+            } else {
+                vec![self.page.id]
+            };
+            response.dnd_set_drag_payload(crate::ui::page_transfer::PageDragPayload {
+                pages: drag_pages,
+            });
             rect
         };
         if self.active || response.hovered() {
@@ -715,47 +898,71 @@ impl PageRow<'_> {
                 egui::StrokeKind::Inside,
             );
         }
-        if response
-            .dnd_hover_payload::<crate::ui::page_transfer::PageDragPayload>()
-            .is_some()
+        if let Some(payload) =
+            response.dnd_hover_payload::<crate::ui::page_transfer::PageDragPayload>()
+            && !payload
+                .pages
+                .iter()
+                .any(|&source| sidebar.is_descendant_of(self.page.id, source))
         {
-            crate::ui::page_transfer::drop_target(
-                ui,
-                rect,
-                Some(self.page.id),
-                None,
-                palette,
-                intents,
-            );
-        }
-        if let Some(source) = response.dnd_hover_payload::<PageId>()
-            && *source != self.page.id
-            && sidebar.page(*source).map(|page| page.parent_id) == Some(self.page.parent_id)
-        {
+            let single_sibling = payload.pages.len() == 1
+                && sidebar
+                    .page(payload.pages[0])
+                    .is_some_and(|source| source.parent_id == self.page.parent_id);
             let pointer_y = ui
                 .ctx()
                 .pointer_interact_pos()
                 .map(|point| point.y)
                 .unwrap_or(rect.center().y);
-            let after = pointer_y >= rect.center().y;
-            let y = if after {
-                rect.bottom() - 1.0
+            let edge_band = rect.height() * 0.25;
+            let reorder_side = if single_sibling && pointer_y < rect.top() + edge_band {
+                Some(false)
+            } else if single_sibling && pointer_y > rect.bottom() - edge_band {
+                Some(true)
             } else {
-                rect.top() + 1.0
+                None
             };
-            ui.painter().line_segment(
-                [
-                    egui::pos2(rect.left() + 4.0, y),
-                    egui::pos2(rect.right() - 4.0, y),
-                ],
-                Stroke::new(2.0_f32, palette.accent),
-            );
-            if let Some(source) = response.dnd_release_payload::<PageId>() {
-                intents.push(Intent::Action(Action::ReorderPage {
-                    source: *source,
-                    target: self.page.id,
-                    after,
-                }));
+            if let Some(after) = reorder_side {
+                let y = if after {
+                    rect.bottom() - 1.0
+                } else {
+                    rect.top() + 1.0
+                };
+                ui.painter().line_segment(
+                    [
+                        egui::pos2(rect.left() + 4.0, y),
+                        egui::pos2(rect.right() - 4.0, y),
+                    ],
+                    Stroke::new(2.0_f32, palette.accent),
+                );
+                if let Some(payload) =
+                    response.dnd_release_payload::<crate::ui::page_transfer::PageDragPayload>()
+                {
+                    intents.push(Intent::Action(Action::ReorderPage {
+                        source: payload.pages[0],
+                        target: self.page.id,
+                        after,
+                    }));
+                }
+            } else {
+                ui.painter().rect_stroke(
+                    rect.shrink(1.0),
+                    6.0,
+                    Stroke::new(2.0_f32, palette.accent),
+                    egui::StrokeKind::Inside,
+                );
+                if let Some(payload) =
+                    response.dnd_release_payload::<crate::ui::page_transfer::PageDragPayload>()
+                {
+                    intents.push(Intent::Action(Action::TransferPages {
+                        pages: payload.pages.clone(),
+                        parent: Some(self.page.id),
+                        position: None,
+                        replace_block: None,
+                        selected_blocks: Vec::new(),
+                        copy: false,
+                    }));
+                }
             }
         }
         let x = if mobile {
@@ -775,7 +982,7 @@ impl PageRow<'_> {
                 if sidebar.selected_pages.len() > 1
                     && sidebar.selected_pages.contains(&self.page.id)
                 {
-                    show_bulk_page_menu(ui, &sidebar.selected_pages, palette, intents);
+                    show_bulk_page_menu(ui, sidebar, palette, intents);
                 } else {
                     if move_targets
                         .as_ref()
@@ -864,10 +1071,15 @@ impl PageRow<'_> {
             }
         }
         let text_x = icon_x + if mobile { 18.0 } else { 16.0 };
+        let text_color = if crate::ui::page_transfer::is_cut(ui.ctx(), self.page.id) {
+            palette.muted
+        } else {
+            palette.text
+        };
         let mut job = egui::text::LayoutJob::simple_singleline(
             self.page.display_title().into(),
             FontId::proportional(if mobile { 14.5 } else { 13.0 }),
-            palette.text,
+            text_color,
         );
         job.wrap.max_width = (rect.right() - text_x - 7.0).max(1.0);
         job.wrap.max_rows = 1;
@@ -876,7 +1088,7 @@ impl PageRow<'_> {
         let y = rect.center().y - galley.size().y * 0.5;
         ui.painter()
             .with_clip_rect(rect)
-            .galley(egui::pos2(text_x, y), galley, palette.text);
+            .galley(egui::pos2(text_x, y), galley, text_color);
     }
 }
 
@@ -910,6 +1122,71 @@ fn show_page_menu(
     if ui.button(text::DUPLICATE).clicked() {
         intents.push(Intent::Action(Action::Duplicate(page.id)));
         ui.close_menu();
+    }
+    if super::mobile::is_mobile(ui.ctx()) {
+        ui.horizontal(|ui| {
+            if ui.button("Copy").clicked() {
+                crate::ui::page_transfer::copy_pages(
+                    ui.ctx(),
+                    vec![page.id],
+                    &[page.display_title().to_owned()],
+                    false,
+                );
+                ui.close_menu();
+            }
+            if ui.button("Cut").clicked() {
+                crate::ui::page_transfer::copy_pages(
+                    ui.ctx(),
+                    vec![page.id],
+                    &[page.display_title().to_owned()],
+                    true,
+                );
+                ui.close_menu();
+            }
+            if crate::ui::page_transfer::has_clipboard(ui.ctx()) && ui.button("Paste").clicked() {
+                if let Some(action) =
+                    crate::ui::page_transfer::paste_action(ui.ctx(), Some(page.id), None, None)
+                {
+                    intents.push(Intent::Action(action));
+                }
+                ui.close_menu();
+            }
+        });
+    } else {
+        if ui.button("Copy page  Ctrl+C").clicked() {
+            crate::ui::page_transfer::copy_pages(
+                ui.ctx(),
+                vec![page.id],
+                &[page.display_title().to_owned()],
+                false,
+            );
+            ui.close_menu();
+        }
+        if ui.button("Cut page  Ctrl+X").clicked() {
+            crate::ui::page_transfer::copy_pages(
+                ui.ctx(),
+                vec![page.id],
+                &[page.display_title().to_owned()],
+                true,
+            );
+            ui.close_menu();
+        }
+        if crate::ui::page_transfer::has_clipboard(ui.ctx()) {
+            let count = crate::ui::page_transfer::clipboard_page_count(ui.ctx());
+            let label = if count == 1 {
+                "Paste page inside  Ctrl+V".to_owned()
+            } else {
+                format!("Paste {count} pages inside  Ctrl+V")
+            };
+            if ui.button(label).clicked() {
+                if let Some(action) =
+                    crate::ui::page_transfer::paste_action(ui.ctx(), Some(page.id), None, None)
+                {
+                    intents.push(Intent::Action(action));
+                }
+                ui.close_menu();
+            }
+        }
     }
     crate::ui::page_transfer::show_page_file_actions(ui, page.id, intents);
     let siblings = sidebar
@@ -1002,19 +1279,36 @@ fn show_move_targets(
 
 fn show_bulk_page_menu(
     ui: &mut Ui,
-    selected_pages: &HashSet<PageId>,
+    sidebar: &Sidebar,
     palette: Palette,
     intents: &mut Vec<Intent>,
 ) {
+    let selected_pages = sidebar.ordered_selected_pages();
     let count = selected_pages.len();
+    let titles: Vec<_> = selected_pages
+        .iter()
+        .map(|id| {
+            sidebar
+                .page(*id)
+                .map_or_else(|| "Untitled".to_owned(), |p| p.display_title().to_owned())
+        })
+        .collect();
     ui.label(
         RichText::new(format!("{count} pages selected"))
             .small()
             .color(palette.muted),
     );
     ui.separator();
+    if ui.button(format!("Copy {count} pages  Ctrl+C")).clicked() {
+        crate::ui::page_transfer::copy_pages(ui.ctx(), selected_pages.clone(), &titles, false);
+        ui.close_menu();
+    }
+    if ui.button(format!("Cut {count} pages  Ctrl+X")).clicked() {
+        crate::ui::page_transfer::copy_pages(ui.ctx(), selected_pages.clone(), &titles, true);
+        ui.close_menu();
+    }
     if ui.button(format!("Duplicate {count} pages")).clicked() {
-        for id in selected_pages {
+        for id in &selected_pages {
             intents.push(Intent::Action(Action::Duplicate(*id)));
         }
         ui.close_menu();
@@ -1023,19 +1317,76 @@ fn show_bulk_page_menu(
         .button(format!("Add {count} pages to favorites"))
         .clicked()
     {
-        for id in selected_pages {
+        for id in &selected_pages {
             intents.push(Intent::Action(Action::Favorite(*id)));
         }
         ui.close_menu();
+    }
+    if selected_pages
+        .iter()
+        .any(|id| sidebar.page(*id).is_some_and(|p| p.parent_id.is_some()))
+        && ui.button(format!("Move {count} pages to top level")).clicked()
+    {
+        intents.push(Intent::Action(Action::TransferPages {
+            pages: selected_pages.clone(),
+            parent: None,
+            position: None,
+            replace_block: None,
+            selected_blocks: Vec::new(),
+            copy: false,
+        }));
+        ui.close_menu();
+    }
+    let targets = sidebar.bulk_move_targets(&selected_pages);
+    if !targets.is_empty() {
+        ui.persistent_menu_button(format!("📁  Move {count} pages into page…"), |ui| {
+            let screen = ui.ctx().screen_rect();
+            let row_height = ui.spacing().interact_size.y.max(24.0);
+            let height = (screen.height() * 0.5)
+                .min(ui.available_height())
+                .max(row_height);
+            let width = (screen.width() - 32.0).clamp(120.0, 220.0);
+            ui.set_width(width);
+            egui::ScrollArea::vertical()
+                .id_salt("bulk-move-destinations")
+                .max_height(height)
+                .min_scrolled_height(row_height)
+                .show_rows(ui, row_height, targets.len(), |ui, visible| {
+                    for index in visible {
+                        let target = &sidebar.pages[targets[index]];
+                        let label = if target.icon.is_empty() {
+                            target.display_title().to_owned()
+                        } else {
+                            format!(
+                                "{}  {}",
+                                crate::ui::page_icon_text(&target.icon),
+                                target.display_title()
+                            )
+                        };
+                        if ui
+                            .add_sized([width, row_height], egui::Button::new(label).truncate())
+                            .clicked()
+                        {
+                            intents.push(Intent::Action(Action::TransferPages {
+                                pages: selected_pages.clone(),
+                                parent: Some(target.id),
+                                position: None,
+                                replace_block: None,
+                                selected_blocks: Vec::new(),
+                                copy: false,
+                            }));
+                            ui.close_menu();
+                        }
+                    }
+                });
+        });
     }
     ui.separator();
     if ui
         .button(RichText::new(format!("Move {count} pages to trash")).color(palette.danger))
         .clicked()
     {
-        for id in selected_pages {
-            intents.push(Intent::Action(Action::Trash(*id)));
-        }
+        intents.push(Intent::Action(Action::TrashPages(selected_pages)));
         ui.close_menu();
     }
     ui.separator();

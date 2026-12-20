@@ -212,7 +212,7 @@ pub fn serve_stdio() -> Result<()> {
 pub(super) fn host(
     channel: &mut Channel,
     request: AssistantRequest,
-    context: egui::Context,
+    context: Option<egui::Context>,
     allowed: impl FnMut() -> Result<bool>,
 ) -> Result<()> {
     let mut images = Vec::with_capacity(request.image_sizes.len());
@@ -295,7 +295,7 @@ pub(super) fn mobile(
     tool_host: &mut ToolHost,
     sender: &mpsc::Sender<RunEvent>,
     cancel: &AtomicBool,
-    context: &egui::Context,
+    context: &Option<egui::Context>,
 ) -> Result<()> {
     let result = loop {
         let packet = channel.receive()?;
@@ -323,7 +323,9 @@ pub(super) fn mobile(
         } else if matches!(packet, Packet::Finished(_)) {
             break Ok(());
         }
-        context.request_repaint();
+        if let Some(context) = context {
+            context.request_repaint();
+        }
         channel.send(&Reply {
             canceled,
             tool: response,
@@ -382,7 +384,7 @@ mod tests {
                 let loopback: std::net::SocketAddr = broker.address.parse().unwrap();
                 let local_key = broker.key.clone();
                 let local_secret = broker.secret;
-                let run = runner::start_remote_task(context, move |events, _| {
+                let run = runner::start_remote_task(Some(context), move |events, _| {
                     let mut codex_mcp =
                         Channel::connect(TcpStream::connect(loopback)?, &local_key, &local_secret)?;
                     codex_mcp.send(&json!({
@@ -418,7 +420,7 @@ mod tests {
             &mut tools,
             &sender,
             &AtomicBool::new(false),
-            &context,
+            &Some(context),
         )
         .unwrap();
         server.join().unwrap();
@@ -475,7 +477,7 @@ mod tests {
         let server = std::thread::spawn(move || {
             let stream = listener.accept().unwrap().0;
             let (mut channel, ()) = Channel::accept(stream, |_| Ok((secret, ()))).unwrap();
-            host(&mut channel, request, egui::Context::default(), || Ok(true)).unwrap();
+            host(&mut channel, request, None, || Ok(true)).unwrap();
         });
         let mut client =
             Channel::connect(TcpStream::connect(address).unwrap(), &id, &secret).unwrap();

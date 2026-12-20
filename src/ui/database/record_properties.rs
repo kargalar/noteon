@@ -4,8 +4,9 @@ use eframe::egui::{self, Color32, FontId, RichText, Ui};
 
 use crate::domain::model::{DatabaseData, DatabaseProperty, DatabaseRow, PropertyOption};
 use crate::ui::page_properties::{
-    option_base_color, option_pill_colors, property_icon, resolve_option_color,
-    show_color_palette_grid,
+    clear_option_search_query, filter_options, option_base_color, option_pill_colors,
+    property_icon, reset_option_search_state, resolve_option_color, show_color_palette_grid,
+    show_option_search_input,
 };
 use crate::worker::Action;
 
@@ -96,18 +97,76 @@ fn render_record_multi_select_chips(
         } else {
             "+ Add"
         };
+        let search_id = ui
+            .id()
+            .with(("db-prop-multi-search", record_id, prop_id));
         ui.scope(|ui| {
             ui.style_mut().visuals.widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
             ui.style_mut().visuals.widgets.inactive.bg_fill = Color32::TRANSPARENT;
             ui.style_mut().visuals.widgets.inactive.bg_stroke = egui::Stroke::NONE;
             ui.spacing_mut().button_padding = egui::vec2(6.0, 2.0);
-            ui.persistent_menu_button(
+            let menu_resp = ui.persistent_menu_button(
                 RichText::new(trigger_label)
                     .font(FontId::proportional(12.0))
                     .color(palette.muted),
                 |ui| {
-                    ui.set_min_width(230.0);
-                    if !selected.is_empty()
+                    let min_w = 230.0;
+                    ui.set_min_width(min_w);
+
+                    let search =
+                        show_option_search_input(ui, search_id, (min_w - 16.0).max(120.0));
+                    if search.escape_pressed {
+                        reset_option_search_state(ui.ctx(), search_id);
+                        ui.close_menu();
+                        return;
+                    }
+                    let trimmed = search.query.trim();
+                    let (matching, exact) = filter_options(&property.options, trimmed);
+
+                    let create_and_add = |intents: &mut Vec<Intent>, name: String| {
+                        let mut opts = property.options.clone();
+                        if !opts.iter().any(|o| o.name == name) {
+                            opts.push(PropertyOption::new(&name));
+                            intents.push(Intent::Action(Action::SetDatabasePropertyOptions {
+                                property: prop_id,
+                                options: opts,
+                            }));
+                        }
+                        let mut updated = selected.clone();
+                        if !updated.contains(&name) {
+                            updated.push(name);
+                        }
+                        intents.push(Intent::Action(Action::SetDatabaseProperty {
+                            page: record_id,
+                            property: prop_id,
+                            value: updated.join("|"),
+                        }));
+                    };
+
+                    if search.enter_pressed && !trimmed.is_empty() {
+                        if let Some(target) = exact.or_else(|| matching.first().copied()) {
+                            let mut updated = selected.clone();
+                            if updated.contains(&target.name) {
+                                updated.retain(|value| value != &target.name);
+                            } else {
+                                updated.push(target.name.clone());
+                            }
+                            intents.push(Intent::Action(Action::SetDatabaseProperty {
+                                page: record_id,
+                                property: prop_id,
+                                value: updated.join("|"),
+                            }));
+                        } else {
+                            create_and_add(intents, trimmed.to_owned());
+                        }
+                        clear_option_search_query(ui.ctx(), search_id);
+                        search.response.request_focus();
+                        return;
+                    }
+
+                    ui.add_space(2.0);
+                    if trimmed.is_empty()
+                        && !selected.is_empty()
                         && ui
                             .button(RichText::new("Clear all").small().color(palette.muted))
                             .clicked()
@@ -117,18 +176,19 @@ fn render_record_multi_select_chips(
                             property: prop_id,
                             value: String::new(),
                         }));
+                        reset_option_search_state(ui.ctx(), search_id);
                         ui.close_menu();
                     }
-                    if property.options.is_empty() {
+                    if property.options.is_empty() && trimmed.is_empty() {
                         ui.label(
-                            RichText::new("No options yet. Create one below.")
+                            RichText::new("No options yet. Type to create one.")
                                 .small()
                                 .italics()
                                 .color(palette.muted),
                         );
                     }
-                    for (idx, option) in property.options.iter().enumerate() {
-                        ui.push_id(("rec-multi-opt-item", idx), |ui| {
+                    for (idx, option) in matching.iter().enumerate() {
+                        ui.push_id(("rec-multi-opt-item", idx, &option.name), |ui| {
                             let mut checked = selected.contains(&option.name);
                             let opt_color = resolve_option_color(option.color.as_deref());
                             let dot_color =
@@ -209,49 +269,28 @@ fn render_record_multi_select_chips(
                             });
                         });
                     }
-                    ui.separator();
-                    let quick_id = egui::Id::new(("db-prop-multi-quick-opt", record_id, prop_id));
-                    let mut new_opt = ui
-                        .ctx()
-                        .data(|d| d.get_temp::<String>(quick_id))
-                        .unwrap_or_default();
-                    ui.horizontal(|ui| {
-                        let resp = ui.add(
-                            egui::TextEdit::singleline(&mut new_opt)
-                                .hint_text("Create option…")
-                                .desired_width(145.0),
-                        );
-                        if resp.changed() {
-                            ui.ctx()
-                                .data_mut(|d| d.insert_temp(quick_id, new_opt.clone()));
+                    if !trimmed.is_empty() && exact.is_none() {
+                        if !matching.is_empty() {
+                            ui.separator();
                         }
-                        let enter =
-                            resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                        if (ui.small_button("+").clicked() || enter) && !new_opt.trim().is_empty() {
-                            let trimmed = new_opt.trim().to_owned();
-                            let mut opts = property.options.clone();
-                            if !opts.iter().any(|o| o.name == trimmed) {
-                                opts.push(PropertyOption::new(&trimmed));
-                                intents.push(Intent::Action(Action::SetDatabasePropertyOptions {
-                                    property: prop_id,
-                                    options: opts,
-                                }));
-                            }
-                            let mut updated = selected.clone();
-                            if !updated.contains(&trimmed) {
-                                updated.push(trimmed);
-                            }
-                            intents.push(Intent::Action(Action::SetDatabaseProperty {
-                                page: record_id,
-                                property: prop_id,
-                                value: updated.join("|"),
-                            }));
-                            new_opt.clear();
-                            ui.ctx().data_mut(|d| d.remove::<String>(quick_id));
+                        if ui
+                            .selectable_label(
+                                false,
+                                RichText::new(format!("+ Create \"{trimmed}\""))
+                                    .color(palette.accent),
+                            )
+                            .clicked()
+                        {
+                            create_and_add(intents, trimmed.to_owned());
+                            clear_option_search_query(ui.ctx(), search_id);
+                            search.response.request_focus();
                         }
-                    });
+                    }
                 },
             );
+            if menu_resp.inner.is_none() {
+                reset_option_search_state(ui.ctx(), search_id);
+            }
         });
     });
 }
@@ -359,13 +398,7 @@ pub fn show_record_property_rows(
     let label_w = crate::ui::page_properties::LABEL_COLUMN_WIDTH;
     let value_w = (section_width - label_w - 28.0).max(120.0);
 
-    let split_after_four = section_width >= 620.0 && data.properties.len() > 4;
-    let full_width_count = if split_after_four {
-        4
-    } else {
-        data.properties.len()
-    };
-    for property in data.properties.iter().take(full_width_count) {
+    for property in &data.properties {
         let row_id = ui.id().with(("rec-prop-row", page_id, property.id));
         let is_hovered = ui
             .ctx()
@@ -481,78 +514,6 @@ pub fn show_record_property_rows(
         }
         ui.ctx().data_mut(|d| d.insert_temp(row_id, hovered_now));
     }
-
-    if split_after_four {
-        let remaining = &data.properties[4..];
-        let gap = 12.0;
-        let column_width = ((section_width - 12.0 - gap) / 2.0).max(180.0);
-        for pair in remaining.chunks(2) {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = gap;
-                for property in pair {
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(column_width, 54.0),
-                        egui::Layout::top_down(egui::Align::Min),
-                        |ui| {
-                            show_record_property_compact(
-                                ui,
-                                row,
-                                property,
-                                column_width,
-                                busy,
-                                palette,
-                                intents,
-                                drafts,
-                            );
-                        },
-                    );
-                }
-            });
-            ui.add_space(3.0);
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn show_record_property_compact(
-    ui: &mut Ui,
-    row: &DatabaseRow,
-    property: &DatabaseProperty,
-    width: f32,
-    busy: bool,
-    palette: Palette,
-    intents: &mut Vec<Intent>,
-    drafts: &mut Drafts<'_>,
-) {
-    let icon = property_icon(&property.kind);
-    ui.scope(|ui| {
-        ui.style_mut().visuals.widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
-        ui.style_mut().visuals.widgets.inactive.bg_fill = Color32::TRANSPARENT;
-        ui.style_mut().visuals.widgets.inactive.bg_stroke = egui::Stroke::NONE;
-        ui.spacing_mut().button_padding = egui::vec2(2.0, 1.0);
-        ui.persistent_menu_button(
-            RichText::new(format!("{icon}  {}", property.name))
-                .font(FontId::proportional(12.5))
-                .color(palette.muted),
-            |ui| show_property_edit_menu(ui, property, busy, palette, intents, drafts),
-        );
-    });
-    ui.allocate_ui_with_layout(
-        egui::vec2(width, 28.0),
-        egui::Layout::left_to_right(egui::Align::Center),
-        |ui| {
-            let style = PropertyEditorStyle {
-                width,
-                busy,
-                palette,
-            };
-            if property.kind == "multi-select" {
-                render_record_multi_select_chips(ui, row, property, style, intents);
-            } else {
-                property_editor(ui, row, property, style, intents, drafts.values);
-            }
-        },
-    );
 }
 
 #[allow(dead_code)]

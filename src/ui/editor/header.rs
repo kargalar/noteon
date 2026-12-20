@@ -1089,10 +1089,10 @@ fn show_history_menu(
     intents: &mut Vec<Intent>,
 ) {
     if crate::ui::mobile::is_mobile(ui.ctx()) {
-        let w = (ui.ctx().screen_rect().width() - 48.0).clamp(200.0, 320.0);
+        let w = (ui.ctx().screen_rect().width() - 48.0).clamp(200.0, 340.0);
         ui.set_min_width(w);
     } else {
-        ui.set_min_width(300.0);
+        ui.set_min_width(350.0);
     }
     ui.label(
         RichText::new("🕒  DEĞİŞİKLİK GEÇMİŞİ")
@@ -1155,16 +1155,28 @@ fn show_history_menu(
                             );
                         });
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let btn = egui::Button::new(
+                            let restore_btn = egui::Button::new(
                                 RichText::new("Geri yükle")
                                     .font(FontId::proportional(11.0))
                                     .color(palette.accent),
                             );
-                            if ui.add(btn).clicked() {
+                            if ui.add(restore_btn).clicked() {
                                 intents.push(Intent::Action(Action::RestorePageHistory {
                                     page: page_id,
                                     entry_id: entry.id,
                                 }));
+                                ui.close_menu();
+                            }
+                            let preview_btn = egui::Button::new(
+                                RichText::new("Önizle")
+                                    .font(FontId::proportional(11.0))
+                                    .color(palette.text),
+                            );
+                            if ui.add(preview_btn).clicked() {
+                                intents.push(Intent::PreviewPageHistory {
+                                    page: page_id,
+                                    entry_id: entry.id,
+                                });
                                 ui.close_menu();
                             }
                         });

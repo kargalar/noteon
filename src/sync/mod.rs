@@ -8,9 +8,9 @@ mod controller;
 pub(crate) mod wire;
 
 pub use assistant::{FLAG as ASSISTANT_RELAY_FLAG, serve_stdio as serve_assistant_relay};
-pub use controller::{ApplyJob, Controller, Role, Status};
 #[cfg(target_os = "android")]
 pub(crate) use controller::run_background_mobile;
+pub use controller::{ApplyJob, Controller, Role, Status};
 
 pub(crate) fn invalid(message: impl Into<String>) -> Error {
     Error::Invalid(message.into())

@@ -3,6 +3,7 @@ pub mod assistant_panel;
 mod block_clipboard;
 pub mod database;
 pub mod editor;
+pub mod history_preview;
 pub mod menus;
 pub mod mobile;
 mod monochrome_icons;
@@ -78,6 +79,10 @@ pub enum Intent {
     Forward,
     Undo,
     Redo,
+    PreviewPageHistory {
+        page: PageId,
+        entry_id: u64,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

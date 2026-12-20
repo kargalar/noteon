@@ -151,6 +151,26 @@ impl Worker {
                                 result,
                             )
                         }
+                        Request::PreviewPageHistory { page, entry_id } => {
+                            let result = page_histories
+                                .get(&page)
+                                .and_then(|history| history.preview(entry_id))
+                                .ok_or_else(|| {
+                                    Error::Invalid("Seçilen geçmiş sürümü bulunamadı.".into())
+                                })
+                                .and_then(|(description, timestamp, snapshot)| {
+                                    let current = repository.page_snapshot(page)?;
+                                    Ok(Event::PageHistoryPreview {
+                                        page,
+                                        entry_id,
+                                        description,
+                                        timestamp,
+                                        snapshot,
+                                        current,
+                                    })
+                                });
+                            (FailedOperation::Action, result)
+                        }
                         Request::Save { id, batch } => (
                             FailedOperation::Save(id),
                             saves.save(
@@ -195,7 +215,9 @@ impl Worker {
                         }
                         Request::Sync(job) => {
                             #[cfg(target_os = "android")]
-                            if job.background_token.is_some_and(|token| !crate::platform::android::background_apply_ready(token)) {
+                            if job.background_token.is_some_and(|token| {
+                                !crate::platform::android::background_apply_ready(token)
+                            }) {
                                 let _ = job.reply.send(Err(Error::WorkerUnavailable));
                                 continue;
                             }

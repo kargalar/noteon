@@ -936,3 +936,249 @@ fn dragging_a_record_moves_it_to_a_page_or_another_table() {
         assert!(intents.iter().any(|intent| matches!(intent, Intent::Action(Action::TransferPages { pages, parent: Some(parent), copy: false, .. }) if pages == &[record] && *parent == destination)));
     }
 }
+
+#[test]
+fn cutting_subpage_links_in_editor_moves_pages_without_trashing() {
+    let (_directory, mut repository) = repository();
+    let source = repository.create_page(None, "Notebook").unwrap();
+    let diary_upper = repository.create_page(Some(source), "Diary").unwrap();
+    let diary_lower = repository.create_page(Some(source), "diary").unwrap();
+    let other_first = repository.create_page(Some(source), "other").unwrap();
+    let other_second = repository.create_page(Some(source), "other").unwrap();
+    let destination = repository.create_page(Some(source), "Arşiv").unwrap();
+    repository.ensure_subpage_blocks(source).unwrap();
+
+    // Ensure duplicate "↗ other" links exist on source (legacy workspace layout).
+    let mut source_blocks = repository.blocks(source, 0, 20).unwrap();
+    if source_blocks
+        .iter()
+        .filter(|b| b.content == "↗ other")
+        .count()
+        < 2
+    {
+        repository
+            .append_blocks(
+                source,
+                source_blocks.len(),
+                &[(BlockKind::Text, "↗ other".into(), false)],
+            )
+            .unwrap();
+        source_blocks = repository.blocks(source, 0, 20).unwrap();
+    }
+
+    let mut sidebar = noteon::ui::sidebar::Sidebar::default();
+    sidebar.set_pages(repository.list_pages().unwrap());
+
+    // Exact case-sensitive match must distinguish Diary vs diary.
+    assert_eq!(sidebar.find_by_title("Diary", Some(source)), Some(diary_upper));
+    assert_eq!(sidebar.find_by_title("diary", Some(source)), Some(diary_lower));
+
+    let context = egui::Context::default();
+    noteon::ui::theme::configure(&context);
+    let mut editor = Editor::default();
+    editor.bind(repository.document(source).unwrap(), 1, None);
+    editor.cache.insert(0, source_blocks.clone());
+
+    // Select Diary, diary, and the first "other" link.
+    let mut selected_other = false;
+    for block in &source_blocks {
+        if matches!(block.content.as_str(), "↗ Diary" | "↗ diary") {
+            editor.selected_blocks.insert(block.id);
+        } else if block.content == "↗ other" && !selected_other {
+            editor.selected_blocks.insert(block.id);
+            selected_other = true;
+        }
+    }
+
+    let mut cut_intents = Vec::new();
+    let mut databases = HashMap::new();
+    let mut loading = HashSet::new();
+    let mut visible = HashSet::new();
+    let mut property_drafts = HashMap::new();
+    let mut title_drafts = HashMap::new();
+    let mut value_drafts = HashMap::new();
+    let output = context.run(input(vec![Event::Cut]), |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            let mut db_ctx = noteon::ui::editor::DatabaseContext {
+                record_database_id: None,
+                databases: &mut databases,
+                loading: &mut loading,
+                property_drafts: &mut property_drafts,
+                title_drafts: &mut title_drafts,
+                value_drafts: &mut value_drafts,
+                visible: &mut visible,
+                sidebar: Some(&sidebar),
+            };
+            cut_intents.extend(editor.show_with_database_context_in_tab(
+                ui,
+                Palette::new(false),
+                &[],
+                1,
+                &mut db_ctx,
+            ));
+        });
+    });
+
+    // Cutting subpage links must NOT emit DeleteBlocks (which would trash the pages).
+    assert!(
+        !cut_intents
+            .iter()
+            .any(|intent| matches!(intent, Intent::Action(Action::DeleteBlocks { .. }))),
+        "cutting subpage links must not delete/trash them before paste"
+    );
+    assert!(noteon::ui::page_transfer::is_cut(&context, diary_upper));
+    assert!(noteon::ui::page_transfer::is_cut(&context, diary_lower));
+    assert!(noteon::ui::page_transfer::is_cut(&context, other_first));
+    assert!(!noteon::ui::page_transfer::is_cut(&context, other_second));
+
+    let copied = output
+        .platform_output
+        .commands
+        .iter()
+        .find_map(|command| {
+            if let egui::OutputCommand::CopyText(text) = command {
+                Some(text.clone())
+            } else {
+                None
+            }
+        })
+        .expect("cutting subpage links must populate clipboard text");
+
+    // Paste into Arşiv.
+    editor.bind(repository.document(destination).unwrap(), 2, None);
+    let dest_blocks = repository.blocks(destination, 0, 10).unwrap();
+    let empty = dest_blocks[0].id;
+    editor.cache.insert(0, dest_blocks);
+    let _ = context.run(input(Vec::new()), |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            editor.show(ui, Palette::new(false), &[]);
+        });
+    });
+    editor.selected_blocks.insert(empty);
+    let mut paste_intents = Vec::new();
+    let _ = context.run(input(vec![Event::Paste(copied)]), |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            paste_intents.extend(editor.show(ui, Palette::new(false), &[]));
+        });
+    });
+
+    let (pages, parent, position, replace_block, copy) = paste_intents
+        .into_iter()
+        .find_map(|intent| {
+            if let Intent::Action(Action::TransferPages {
+                pages,
+                parent,
+                position,
+                replace_block,
+                copy,
+                ..
+            }) = intent
+            {
+                Some((pages, parent, position, replace_block, copy))
+            } else {
+                None
+            }
+        })
+        .expect("pasting cut subpages must emit TransferPages");
+    assert!(!copy);
+    assert_eq!(pages, vec![diary_upper, diary_lower, other_first]);
+    assert_eq!(parent, Some(destination));
+
+    let moved = repository
+        .transfer_pages(&pages, parent, position, replace_block, copy)
+        .unwrap();
+    assert_eq!(moved, vec![diary_upper, diary_lower, other_first]);
+
+    // All moved pages remain active and reparented under Arşiv.
+    for id in [diary_upper, diary_lower, other_first] {
+        let page = repository.page(id).unwrap();
+        assert_eq!(page.trashed_by, None);
+        assert_eq!(page.parent_id, Some(destination));
+    }
+    // Unmoved sibling stays under source with its link intact.
+    assert_eq!(repository.page(other_second).unwrap().parent_id, Some(source));
+    let remaining_source: Vec<_> = repository
+        .blocks(source, 0, 20)
+        .unwrap()
+        .into_iter()
+        .map(|b| b.content)
+        .collect();
+    assert!(!remaining_source.iter().any(|c| c == "↗ Diary"));
+    assert!(!remaining_source.iter().any(|c| c == "↗ diary"));
+    assert_eq!(
+        remaining_source.iter().filter(|c| c.as_str() == "↗ other").count(),
+        1
+    );
+
+    // Destination has exact PageLink blocks pointing to the moved page IDs.
+    let dest_after = repository.blocks(destination, 0, 10).unwrap();
+    assert_eq!(dest_after.len(), 3);
+    for (block, expected_id) in dest_after.iter().zip([diary_upper, diary_lower, other_first]) {
+        assert_eq!(block.kind, BlockKind::PageLink);
+        assert_eq!(block.content, expected_id.to_string());
+    }
+}
+
+#[test]
+fn moving_embedded_database_removes_database_block_from_old_parent() {
+    let (_directory, mut repository) = repository();
+    let source = repository.create_page(None, "Source").unwrap();
+    let destination = repository.create_page(None, "Destination").unwrap();
+    let database = repository.create_database_block(source, 1).unwrap();
+
+    repository
+        .transfer_pages(&[database], Some(destination), None, None, false)
+        .unwrap();
+
+    assert_eq!(
+        repository.page(database).unwrap().parent_id,
+        Some(destination)
+    );
+    assert!(
+        !repository
+            .blocks(source, 0, 10)
+            .unwrap()
+            .iter()
+            .any(|b| b.kind == BlockKind::Database && b.content == database.to_string())
+    );
+    assert!(
+        repository
+            .blocks(destination, 0, 10)
+            .unwrap()
+            .iter()
+            .any(|b| b.kind == BlockKind::PageLink && b.content == database.to_string())
+    );
+}
+
+#[test]
+fn moving_subpage_within_same_parent_keeps_expected_position() {
+    let (_directory, mut repository) = repository();
+    let parent = repository.create_page(None, "Parent").unwrap();
+    let child = repository.create_page(None, "Child").unwrap();
+    repository
+        .append_blocks(
+            parent,
+            1,
+            &[
+                (BlockKind::Text, "First".into(), false),
+                (BlockKind::Text, "Second".into(), false),
+            ],
+        )
+        .unwrap();
+    // Place child at position 0: [PageLink(child), "", "First", "Second"]
+    repository
+        .transfer_pages(&[child], Some(parent), Some(0), None, false)
+        .unwrap();
+    let before = repository.blocks(parent, 0, 10).unwrap();
+    assert_eq!(before[0].kind, BlockKind::PageLink);
+    assert_eq!(before[0].content, child.to_string());
+
+    // Move child forward to position 3 (between "First" and "Second")
+    repository
+        .transfer_pages(&[child], Some(parent), Some(3), None, false)
+        .unwrap();
+    let after = repository.blocks(parent, 0, 10).unwrap();
+    assert_eq!(after[2].kind, BlockKind::PageLink);
+    assert_eq!(after[2].content, child.to_string());
+    assert_eq!(after[3].content, "Second");
+}

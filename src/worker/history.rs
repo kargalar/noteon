@@ -299,6 +299,19 @@ impl PageHistory {
         Ok(true)
     }
 
+    pub(super) fn preview(&self, entry_id: u64) -> Option<(String, i64, PageSnapshot)> {
+        self.undo_stack
+            .iter()
+            .find(|entry| entry.id == entry_id)
+            .map(|entry| {
+                (
+                    entry.description.clone(),
+                    entry.timestamp,
+                    entry.snapshot.clone(),
+                )
+            })
+    }
+
     pub(super) fn summaries(&self) -> Vec<PageHistorySummary> {
         self.undo_stack
             .iter()

@@ -303,9 +303,7 @@ pub(super) fn update_column_press(
     if can_reorder && delta.x.abs() >= slop && delta.x.abs() >= delta.y.abs() {
         press.dragging = true;
     }
-    if (press.dragging && !can_reorder)
-        || (!press.dragging && (moved || (!mobile && !down)))
-    {
+    if (press.dragging && !can_reorder) || (!press.dragging && (moved || (!mobile && !down))) {
         return None;
     }
     if down {

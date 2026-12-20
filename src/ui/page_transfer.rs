@@ -78,9 +78,50 @@ pub fn finish_cut(context: &Context, pages: &[PageId]) {
     });
 }
 
+pub fn has_clipboard(context: &Context) -> bool {
+    context.data(|data| data.get_temp::<PageClipboard>(clipboard_id()).is_some())
+}
+
+pub fn clipboard_page_count(context: &Context) -> usize {
+    context.data(|data| {
+        data.get_temp::<PageClipboard>(clipboard_id())
+            .map_or(0, |clipboard| clipboard.pages.len())
+    })
+}
+
+pub fn paste_action(
+    context: &Context,
+    parent: Option<PageId>,
+    position: Option<usize>,
+    replace_block: Option<i64>,
+) -> Option<Action> {
+    let clipboard = context.data(|data| data.get_temp::<PageClipboard>(clipboard_id()))?;
+    Some(Action::TransferPages {
+        pages: clipboard.pages,
+        parent,
+        position,
+        replace_block,
+        selected_blocks: Vec::new(),
+        copy: !clipboard.cut,
+    })
+}
+
+fn clipboard_text_matches(pasted: &str, expected: &str) -> bool {
+    pasted == expected || pasted.replace("\r\n", "\n") == expected
+}
+
 pub fn take_paste(
     ui: &Ui,
     parent: PageId,
+    position: Option<usize>,
+    replace_block: Option<i64>,
+) -> Option<Action> {
+    take_paste_into(ui, Some(parent), position, replace_block)
+}
+
+pub fn take_paste_into(
+    ui: &Ui,
+    parent: Option<PageId>,
     position: Option<usize>,
     replace_block: Option<i64>,
 ) -> Option<Action> {
@@ -88,16 +129,18 @@ pub fn take_paste(
         .ctx()
         .data(|data| data.get_temp::<PageClipboard>(clipboard_id()))?;
     let pasted = ui.input_mut(|input| {
-        let index = input.events.iter().position(
-            |event| matches!(event, egui::Event::Paste(text) if text == &clipboard.text),
-        )?;
-        input.events.remove(index);
-        Some(())
+        if let Some(index) = input.events.iter().position(|event| {
+            matches!(event, egui::Event::Paste(text) if clipboard_text_matches(text, &clipboard.text))
+        }) {
+            input.events.remove(index);
+            return Some(());
+        }
+        None
     });
     pasted?;
     Some(Action::TransferPages {
         pages: clipboard.pages,
-        parent: Some(parent),
+        parent,
         position,
         replace_block,
         selected_blocks: Vec::new(),
@@ -143,7 +186,10 @@ pub fn drop_target(
         ui.id().with(("page-transfer-drop", parent, position)),
         egui::Sense::hover(),
     );
-    if response.dnd_hover_payload::<PageDragPayload>().is_some() {
+    if let Some(payload) = response.dnd_hover_payload::<PageDragPayload>() {
+        if parent.is_some_and(|p| payload.pages.contains(&p)) {
+            return;
+        }
         ui.painter().rect_stroke(
             rect.shrink(1.0),
             4.0,

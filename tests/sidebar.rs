@@ -350,3 +350,185 @@ fn sidebar_clicking_outside_clears_selection() {
     assert!(sidebar.selected_pages.is_empty());
     assert_eq!(sidebar.anchor_page, None);
 }
+
+#[test]
+fn sidebar_copy_cut_and_paste_pages_via_shortcuts() {
+    use noteon::worker::Action;
+
+    let context = egui::Context::default();
+    noteon::ui::theme::configure(&context);
+    noteon::ui::mobile::set_mobile_mode(&context, false);
+    let mut sidebar = Sidebar::default();
+    sidebar.set_pages(test_pages());
+
+    // Select Page 1 and Page 2 and copy them
+    sidebar.selected_pages.insert(1);
+    sidebar.selected_pages.insert(2);
+    sidebar.anchor_page = Some(1);
+    let (_, output) = render_sidebar(&context, &mut sidebar, vec![Event::Copy], Modifiers::NONE);
+    let copied = output
+        .platform_output
+        .commands
+        .iter()
+        .find_map(|cmd| match cmd {
+            egui::OutputCommand::CopyText(text) => Some(text.clone()),
+            _ => None,
+        })
+        .expect("copying selected sidebar pages must populate clipboard text");
+    assert!(!noteon::ui::page_transfer::is_cut(&context, 1));
+
+    // Select Page 3 and paste with Windows CRLF line endings
+    sidebar.select_single(3);
+    let crlf_pasted = copied.replace('\n', "\r\n");
+    let intents = frame_sidebar(
+        &context,
+        &mut sidebar,
+        vec![Event::Paste(crlf_pasted)],
+        Modifiers::NONE,
+    );
+    assert!(intents.iter().any(|intent| matches!(
+        intent,
+        Intent::Action(Action::TransferPages {
+            pages,
+            parent: Some(3),
+            copy: true,
+            ..
+        }) if pages == &[1, 2]
+    )));
+
+    // Cut Page 4 and paste into Page 5
+    sidebar.select_single(4);
+    let (_, output) = render_sidebar(&context, &mut sidebar, vec![Event::Cut], Modifiers::NONE);
+    let cut_text = output
+        .platform_output
+        .commands
+        .iter()
+        .find_map(|cmd| match cmd {
+            egui::OutputCommand::CopyText(text) => Some(text.clone()),
+            _ => None,
+        })
+        .expect("cutting a sidebar page must populate clipboard text");
+    assert!(noteon::ui::page_transfer::is_cut(&context, 4));
+
+    sidebar.select_single(5);
+    let intents = frame_sidebar(
+        &context,
+        &mut sidebar,
+        vec![Event::Paste(cut_text)],
+        Modifiers::NONE,
+    );
+    assert!(intents.iter().any(|intent| matches!(
+        intent,
+        Intent::Action(Action::TransferPages {
+            pages,
+            parent: Some(5),
+            copy: false,
+            ..
+        }) if pages == &[4]
+    )));
+}
+
+#[test]
+fn sidebar_drag_reorders_siblings_at_edges_and_nests_in_center() {
+    use egui::PointerButton;
+    use noteon::worker::Action;
+
+    let context = egui::Context::default();
+    noteon::ui::theme::configure(&context);
+    noteon::ui::mobile::set_mobile_mode(&context, false);
+    let mut sidebar = Sidebar::default();
+    let mut pages = test_pages();
+    pages[4].parent_id = Some(4);
+    sidebar.set_pages(pages);
+
+    let (_, output) = render_sidebar(&context, &mut sidebar, Vec::new(), Modifiers::NONE);
+    let page1 = page_position(&output, "Page 1");
+    let page2 = page_position(&output, "Page 2");
+    let workspace = page_position(&output, "WORKSPACE");
+
+    let drag_drop = |context: &egui::Context,
+                     sidebar: &mut Sidebar,
+                     from: egui::Pos2,
+                     to: egui::Pos2| {
+        render_sidebar(context, sidebar, vec![Event::PointerMoved(from)], Modifiers::NONE);
+        render_sidebar(
+            context,
+            sidebar,
+            vec![Event::PointerButton {
+                pos: from,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            }],
+            Modifiers::NONE,
+        );
+        render_sidebar(context, sidebar, vec![Event::PointerMoved(to)], Modifiers::NONE);
+        frame_sidebar(
+            context,
+            sidebar,
+            vec![Event::PointerButton {
+                pos: to,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            }],
+            Modifiers::NONE,
+        )
+    };
+
+    // Dropping on center of Page 2 nests Page 1 inside Page 2
+    let intents = drag_drop(&context, &mut sidebar, page1, page2);
+    assert!(intents.iter().any(|intent| matches!(
+        intent,
+        Intent::Action(Action::TransferPages {
+            pages,
+            parent: Some(2),
+            copy: false,
+            ..
+        }) if pages == &[1]
+    )));
+
+    // Dropping near bottom edge of Page 2 reorders Page 1 after Page 2
+    let page2_bottom = egui::pos2(page2.x, page2.y + 11.0);
+    let intents = drag_drop(&context, &mut sidebar, page1, page2_bottom);
+    assert!(intents.iter().any(|intent| matches!(
+        intent,
+        Intent::Action(Action::ReorderPage {
+            source: 1,
+            target: 2,
+            after: true,
+        })
+    )));
+
+    // Dropping a subpage onto WORKSPACE moves it to top level
+    egui::DragAndDrop::set_payload(
+        &context,
+        noteon::ui::page_transfer::PageDragPayload { pages: vec![5] },
+    );
+    render_sidebar(
+        &context,
+        &mut sidebar,
+        vec![Event::PointerMoved(workspace)],
+        Modifiers::NONE,
+    );
+    let intents = frame_sidebar(
+        &context,
+        &mut sidebar,
+        vec![Event::PointerButton {
+            pos: workspace,
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        }],
+        Modifiers::NONE,
+    );
+    assert!(intents.iter().any(|intent| matches!(
+        intent,
+        Intent::Action(Action::TransferPages {
+            pages,
+            parent: None,
+            copy: false,
+            ..
+        }) if pages == &[5]
+    )));
+}

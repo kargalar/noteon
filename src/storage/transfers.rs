@@ -265,7 +265,14 @@ impl Repository {
                     params![parent, source],
                 )?;
                 if let Some(old_parent) = old_parent {
-                    remove_page_block(&transaction, old_parent, source, &title)?;
+                    let removed_pos = remove_page_block(&transaction, old_parent, source, &title)?;
+                    if Some(old_parent) == parent
+                        && position != usize::MAX
+                        && let Some(old_pos) = removed_pos
+                        && old_pos < position
+                    {
+                        position = position.saturating_sub(1);
+                    }
                 }
                 source
             };
@@ -337,25 +344,45 @@ fn remove_page_block(
     parent: PageId,
     page: PageId,
     title: &str,
-) -> Result<()> {
-    transaction.execute(
-        "DELETE FROM blocks WHERE page_id=?1 AND kind='page_link' AND content=?2",
+) -> Result<Option<usize>> {
+    let existing_pos = transaction
+        .query_row(
+            "SELECT position FROM blocks WHERE page_id=?1 AND kind IN ('page_link','database') AND content=?2 ORDER BY position LIMIT 1",
+            params![parent, page.to_string()],
+            |row| read_usize(row, 0),
+        )
+        .optional()?;
+    let removed = transaction.execute(
+        "DELETE FROM blocks WHERE page_id=?1 AND kind IN ('page_link','database') AND content=?2",
         params![parent, page.to_string()],
     )?;
-    // Old workspaces use title links. Remove only unambiguous links.
-    let marker = format!(
-        "↗ {}",
-        if title.trim().is_empty() {
-            "Untitled"
-        } else {
-            title.trim()
-        }
-    );
-    transaction.execute(
-        "DELETE FROM blocks WHERE page_id=?1 AND kind='text' AND content=?2 AND NOT EXISTS(SELECT 1 FROM pages WHERE parent_id=?1 AND title=?3 AND id!=?4)",
-        params![parent, marker, title, page],
-    )?;
-    normalize_page_blocks(transaction, parent)
+    let removed_pos = if removed > 0 {
+        existing_pos
+    } else {
+        // Old workspaces use title links. Remove one matching link for the moved page.
+        let marker = format!(
+            "↗ {}",
+            if title.trim().is_empty() {
+                "Untitled"
+            } else {
+                title.trim()
+            }
+        );
+        let text_pos = transaction
+            .query_row(
+                "SELECT position FROM blocks WHERE page_id=?1 AND kind='text' AND trim(content)=?2 ORDER BY position LIMIT 1",
+                params![parent, marker],
+                |row| read_usize(row, 0),
+            )
+            .optional()?;
+        let deleted = transaction.execute(
+            "DELETE FROM blocks WHERE id=(SELECT id FROM blocks WHERE page_id=?1 AND kind='text' AND trim(content)=?2 ORDER BY position LIMIT 1)",
+            params![parent, marker],
+        )?;
+        if deleted > 0 { text_pos } else { None }
+    };
+    normalize_page_blocks(transaction, parent)?;
+    Ok(removed_pos)
 }
 
 fn clone_page_tree(

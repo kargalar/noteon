@@ -585,7 +585,7 @@ impl Assistant {
             effort: settings.effort,
             api_base_url: settings.api_base_url,
             api_key: settings.api_key,
-            context: context.clone(),
+            context: Some(context.clone()),
         });
         self.running = Some(RunningChat { chat, turn, handle });
     }
@@ -1125,7 +1125,10 @@ mod tests {
         let reloaded = Assistant::load(directory.path());
         assert_eq!(reloaded.settings.provider, AssistantProvider::OpenAiApi);
         assert_eq!(reloaded.settings.model, "gpt-6.1-terra");
-        assert_eq!(reloaded.settings.api_base_url, "https://openrouter.ai/api/v1");
+        assert_eq!(
+            reloaded.settings.api_base_url,
+            "https://openrouter.ai/api/v1"
+        );
         assert_eq!(reloaded.settings.api_key, "sk-or-test");
         assert_eq!(reloaded.settings.api_model, "openai/gpt-4o-mini");
         assert!(!reloaded.settings.requires_api_key());

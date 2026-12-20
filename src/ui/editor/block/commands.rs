@@ -165,8 +165,11 @@ pub(super) fn handle_enter(
     if !focused {
         return false;
     }
-    let is_code = block.kind == BlockKind::Code;
-    let enter_triggered = if is_code {
+    let multiline_block = matches!(
+        block.kind,
+        BlockKind::Code | BlockKind::Bullet | BlockKind::Numbered
+    );
+    let enter_triggered = if multiline_block {
         ui.input_mut(|input| {
             input.consume_key(Modifiers::SHIFT, Key::Enter)
                 || input.consume_key(Modifiers::CTRL, Key::Enter)
@@ -207,7 +210,7 @@ pub(super) fn handle_enter(
     block.content = prefix;
     block.text_styles = prefix_styles;
     let next_kind = match block.kind {
-        BlockKind::Todo | BlockKind::Bullet | BlockKind::Numbered => block.kind,
+        BlockKind::Todo => block.kind,
         _ => BlockKind::Text,
     };
     // The parent persists the edited prefix before dispatching structural commands.

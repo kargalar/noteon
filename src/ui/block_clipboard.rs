@@ -49,9 +49,13 @@ pub fn take_paste(
         .ctx()
         .data(|data| data.get_temp::<BlockClipboard>(clipboard_id()))?;
     ui.input_mut(|input| {
-        let index = input.events.iter().position(
-            |event| matches!(event, egui::Event::Paste(text) if text == &clipboard.text),
-        )?;
+        let index = input.events.iter().position(|event| {
+            matches!(
+                event,
+                egui::Event::Paste(text)
+                    if text == &clipboard.text || text.replace("\r\n", "\n") == clipboard.text
+            )
+        })?;
         input.events.remove(index);
         Some(())
     })?;

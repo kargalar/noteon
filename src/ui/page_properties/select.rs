@@ -8,8 +8,90 @@ use crate::worker::Action;
 use super::appearance::{
     option_base_color, option_pill_colors, resolve_option_color, show_color_palette_grid,
 };
-use super::drafts::{clear_draft, read_draft, save_draft};
 use super::set_value;
+
+pub struct OptionSearchState {
+    pub query: String,
+    pub enter_pressed: bool,
+    pub escape_pressed: bool,
+    pub response: egui::Response,
+}
+
+pub fn show_option_search_input(
+    ui: &mut Ui,
+    state_id: egui::Id,
+    width: f32,
+) -> OptionSearchState {
+    let query_id = state_id.with("query");
+    let focused_id = state_id.with("auto-focused");
+    let mut query = ui
+        .ctx()
+        .data(|d| d.get_temp::<String>(query_id))
+        .unwrap_or_default();
+    let already_focused = ui
+        .ctx()
+        .data(|d| d.get_temp::<bool>(focused_id))
+        .unwrap_or(false);
+
+    let response = ui.add(
+        egui::TextEdit::singleline(&mut query)
+            .id(state_id.with("input"))
+            .hint_text("Search or create…")
+            .desired_width(width),
+    );
+    if !already_focused {
+        response.request_focus();
+        ui.ctx().data_mut(|d| d.insert_temp(focused_id, true));
+    }
+    if response.changed() {
+        ui.ctx().data_mut(|d| d.insert_temp(query_id, query.clone()));
+    }
+    let enter_pressed = response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+    let escape_pressed = response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape));
+
+    OptionSearchState {
+        query,
+        enter_pressed,
+        escape_pressed,
+        response,
+    }
+}
+
+pub fn reset_option_search_state(ctx: &egui::Context, state_id: egui::Id) {
+    ctx.data_mut(|d| {
+        d.remove::<String>(state_id.with("query"));
+        d.remove::<bool>(state_id.with("auto-focused"));
+    });
+}
+
+pub fn clear_option_search_query(ctx: &egui::Context, state_id: egui::Id) {
+    ctx.data_mut(|d| {
+        d.remove::<String>(state_id.with("query"));
+    });
+}
+
+pub fn filter_options<'a>(
+    options: &'a [PropertyOption],
+    query: &str,
+) -> (Vec<&'a PropertyOption>, Option<&'a PropertyOption>) {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return (options.iter().collect(), None);
+    }
+    let query_lower = trimmed.to_lowercase();
+    let mut matching = Vec::new();
+    let mut exact = None;
+    for option in options {
+        let name_lower = option.name.to_lowercase();
+        if name_lower == query_lower && exact.is_none() {
+            exact = Some(option);
+        }
+        if name_lower.contains(&query_lower) {
+            matching.push(option);
+        }
+    }
+    (matching, exact)
+}
 
 pub(super) fn show_single_option_editor(
     ui: &mut Ui,
@@ -33,6 +115,7 @@ pub(super) fn show_single_option_editor(
     } else {
         property.value.clone()
     };
+    let search_id = ui.id().with(("page-prop-single-search", page, property.id));
 
     ui.scope(|ui| {
         ui.spacing_mut().button_padding = vec2(8.0, 3.0);
@@ -43,27 +126,75 @@ pub(super) fn show_single_option_editor(
         } else {
             Stroke::new(1.0_f32, pill_border)
         };
-        ui.persistent_menu_button(
+        let menu_resp = ui.persistent_menu_button(
             RichText::new(display_label)
                 .font(FontId::proportional(12.5))
                 .color(pill_text),
             |ui| {
                 let mobile = crate::ui::mobile::is_mobile(ui.ctx());
-                ui.set_min_width(if mobile {
+                let min_w = if mobile {
                     (ui.ctx().screen_rect().width() - 48.0).clamp(190.0, 270.0)
                 } else {
                     215.0
-                });
-                if !is_empty
+                };
+                ui.set_min_width(min_w);
+
+                let search = show_option_search_input(ui, search_id, (min_w - 16.0).max(120.0));
+                if search.escape_pressed {
+                    reset_option_search_state(ui.ctx(), search_id);
+                    ui.close_menu();
+                    return;
+                }
+                let trimmed = search.query.trim();
+                let (matching, exact) = filter_options(&property.options, trimmed);
+
+                let create_and_select = |intents: &mut Vec<Intent>, name: String| {
+                    let mut opts = property.options.clone();
+                    if !opts.iter().any(|o| o.name == name) {
+                        opts.push(PropertyOption::new(&name));
+                        intents.push(Intent::Action(Action::SetPagePropertyOptions {
+                            page,
+                            property: property.id,
+                            options: opts,
+                        }));
+                    }
+                    set_value(intents, page, property.id, name);
+                };
+
+                if search.enter_pressed && !trimmed.is_empty() {
+                    if let Some(target) = exact.or_else(|| matching.first().copied()) {
+                        set_value(intents, page, property.id, target.name.clone());
+                    } else {
+                        create_and_select(intents, trimmed.to_owned());
+                    }
+                    reset_option_search_state(ui.ctx(), search_id);
+                    ui.close_menu();
+                    return;
+                }
+
+                ui.add_space(2.0);
+                if trimmed.is_empty()
+                    && !is_empty
                     && ui
                         .selectable_label(false, RichText::new("—  Clear").color(palette.muted))
                         .clicked()
                 {
                     set_value(intents, page, property.id, String::new());
+                    reset_option_search_state(ui.ctx(), search_id);
                     ui.close_menu();
                 }
-                for (idx, option) in property.options.iter().enumerate() {
-                    ui.push_id(("single-opt-item", idx), |ui| {
+
+                if property.options.is_empty() && trimmed.is_empty() {
+                    ui.label(
+                        RichText::new("No options yet. Type to create one.")
+                            .small()
+                            .italics()
+                            .color(palette.muted),
+                    );
+                }
+
+                for (idx, option) in matching.iter().enumerate() {
+                    ui.push_id(("single-opt-item", idx, &option.name), |ui| {
                         let selected = property.value == option.name;
                         let opt_color = resolve_option_color(option.color.as_deref());
                         let (_, _, opt_text_col) =
@@ -109,6 +240,7 @@ pub(super) fn show_single_option_editor(
                                 .clicked()
                             {
                                 set_value(intents, page, property.id, option.name.clone());
+                                reset_option_search_state(ui.ctx(), search_id);
                                 ui.close_menu();
                             }
 
@@ -145,35 +277,29 @@ pub(super) fn show_single_option_editor(
                         });
                     });
                 }
-                ui.separator();
-                let quick_id = ("page-prop-quick-opt", page, property.id);
-                let mut new_opt = read_draft(ui, quick_id, "");
-                ui.horizontal(|ui| {
-                    let resp = ui.add(
-                        egui::TextEdit::singleline(&mut new_opt)
-                            .hint_text("Create option…")
-                            .desired_width(140.0),
-                    );
-                    save_draft(ui, quick_id, &new_opt, resp.changed());
-                    let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                    if (enter || ui.small_button("+").clicked()) && !new_opt.trim().is_empty() {
-                        let trimmed = new_opt.trim().to_owned();
-                        let mut opts = property.options.clone();
-                        if !opts.iter().any(|o| o.name == trimmed) {
-                            opts.push(PropertyOption::new(&trimmed));
-                            intents.push(Intent::Action(Action::SetPagePropertyOptions {
-                                page,
-                                property: property.id,
-                                options: opts,
-                            }));
-                        }
-                        set_value(intents, page, property.id, trimmed);
-                        clear_draft(ui, quick_id);
+
+                if !trimmed.is_empty() && exact.is_none() {
+                    if !matching.is_empty() {
+                        ui.separator();
+                    }
+                    if ui
+                        .selectable_label(
+                            false,
+                            RichText::new(format!("+ Create \"{trimmed}\""))
+                                .color(palette.accent),
+                        )
+                        .clicked()
+                    {
+                        create_and_select(intents, trimmed.to_owned());
+                        reset_option_search_state(ui.ctx(), search_id);
                         ui.close_menu();
                     }
-                });
+                }
             },
         );
+        if menu_resp.inner.is_none() {
+            reset_option_search_state(ui.ctx(), search_id);
+        }
     });
 }
 
@@ -192,6 +318,7 @@ pub(super) fn show_multi_option_editor(
         .filter(|item| !item.is_empty())
         .map(str::to_owned)
         .collect();
+    let search_id = ui.id().with(("page-prop-multi-search", page, property.id));
 
     ui.horizontal_wrapped(|ui| {
         ui.set_max_width(available_width);
@@ -248,30 +375,78 @@ pub(super) fn show_multi_option_editor(
             ui.style_mut().visuals.widgets.inactive.bg_fill = Color32::TRANSPARENT;
             ui.style_mut().visuals.widgets.inactive.bg_stroke = Stroke::NONE;
             ui.spacing_mut().button_padding = vec2(6.0, 2.0);
-            ui.persistent_menu_button(
+            let menu_resp = ui.persistent_menu_button(
                 RichText::new(trigger_label)
                     .font(FontId::proportional(12.0))
                     .color(palette.muted),
                 |ui| {
-                    ui.set_min_width(230.0);
-                    if !selected.is_empty()
+                    let min_w = 230.0;
+                    ui.set_min_width(min_w);
+
+                    let search = show_option_search_input(ui, search_id, (min_w - 16.0).max(120.0));
+                    if search.escape_pressed {
+                        reset_option_search_state(ui.ctx(), search_id);
+                        ui.close_menu();
+                        return;
+                    }
+                    let trimmed = search.query.trim();
+                    let (matching, exact) = filter_options(&property.options, trimmed);
+
+                    let create_and_add = |intents: &mut Vec<Intent>, name: String| {
+                        let mut opts = property.options.clone();
+                        if !opts.iter().any(|o| o.name == name) {
+                            opts.push(PropertyOption::new(&name));
+                            intents.push(Intent::Action(Action::SetPagePropertyOptions {
+                                page,
+                                property: property.id,
+                                options: opts,
+                            }));
+                        }
+                        let mut updated = selected.clone();
+                        if !updated.contains(&name) {
+                            updated.push(name);
+                        }
+                        set_value(intents, page, property.id, updated.join("|"));
+                    };
+
+                    if search.enter_pressed && !trimmed.is_empty() {
+                        if let Some(target) = exact.or_else(|| matching.first().copied()) {
+                            let mut updated = selected.clone();
+                            if updated.contains(&target.name) {
+                                updated.retain(|value| value != &target.name);
+                            } else {
+                                updated.push(target.name.clone());
+                            }
+                            set_value(intents, page, property.id, updated.join("|"));
+                        } else {
+                            create_and_add(intents, trimmed.to_owned());
+                        }
+                        clear_option_search_query(ui.ctx(), search_id);
+                        search.response.request_focus();
+                        return;
+                    }
+
+                    ui.add_space(2.0);
+                    if trimmed.is_empty()
+                        && !selected.is_empty()
                         && ui
                             .button(RichText::new("Clear all").small().color(palette.muted))
                             .clicked()
                     {
                         set_value(intents, page, property.id, String::new());
+                        reset_option_search_state(ui.ctx(), search_id);
                         ui.close_menu();
                     }
-                    if property.options.is_empty() {
+                    if property.options.is_empty() && trimmed.is_empty() {
                         ui.label(
-                            RichText::new("No options yet. Create one below.")
+                            RichText::new("No options yet. Type to create one.")
                                 .small()
                                 .italics()
                                 .color(palette.muted),
                         );
                     }
-                    for (idx, option) in property.options.iter().enumerate() {
-                        ui.push_id(("multi-opt-item", idx), |ui| {
+                    for (idx, option) in matching.iter().enumerate() {
+                        ui.push_id(("multi-opt-item", idx, &option.name), |ui| {
                             let mut checked = selected.contains(&option.name);
                             let opt_color = resolve_option_color(option.color.as_deref());
                             let dot_color =
@@ -350,39 +525,28 @@ pub(super) fn show_multi_option_editor(
                             });
                         });
                     }
-                    ui.separator();
-                    let quick_id = ("page-prop-multi-quick-opt", page, property.id);
-                    let mut new_opt = read_draft(ui, quick_id, "");
-                    ui.horizontal(|ui| {
-                        let resp = ui.add(
-                            egui::TextEdit::singleline(&mut new_opt)
-                                .hint_text("Create option…")
-                                .desired_width(160.0),
-                        );
-                        save_draft(ui, quick_id, &new_opt, resp.changed());
-                        let enter =
-                            resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                        if (enter || ui.small_button("+").clicked()) && !new_opt.trim().is_empty() {
-                            let trimmed = new_opt.trim().to_owned();
-                            let mut opts = property.options.clone();
-                            if !opts.iter().any(|o| o.name == trimmed) {
-                                opts.push(PropertyOption::new(&trimmed));
-                                intents.push(Intent::Action(Action::SetPagePropertyOptions {
-                                    page,
-                                    property: property.id,
-                                    options: opts,
-                                }));
-                            }
-                            let mut updated = selected.clone();
-                            if !updated.contains(&trimmed) {
-                                updated.push(trimmed);
-                            }
-                            set_value(intents, page, property.id, updated.join("|"));
-                            clear_draft(ui, quick_id);
+                    if !trimmed.is_empty() && exact.is_none() {
+                        if !matching.is_empty() {
+                            ui.separator();
                         }
-                    });
+                        if ui
+                            .selectable_label(
+                                false,
+                                RichText::new(format!("+ Create \"{trimmed}\""))
+                                    .color(palette.accent),
+                            )
+                            .clicked()
+                        {
+                            create_and_add(intents, trimmed.to_owned());
+                            clear_option_search_query(ui.ctx(), search_id);
+                            search.response.request_focus();
+                        }
+                    }
                 },
             );
+            if menu_resp.inner.is_none() {
+                reset_option_search_state(ui.ctx(), search_id);
+            }
         });
     });
 }

@@ -28,18 +28,32 @@ fn window_class(workspace: &Path) -> Vec<u16> {
 pub struct Instance(HANDLE);
 
 impl Instance {
+    #[allow(dead_code)]
     pub fn acquire(workspace: &Path) -> windows::core::Result<Option<Self>> {
+        Self::acquire_with_wait(workspace, std::time::Duration::ZERO)
+    }
+
+    pub fn acquire_with_wait(
+        workspace: &Path,
+        wait: std::time::Duration,
+    ) -> windows::core::Result<Option<Self>> {
         let name: Vec<_> = "Local\\"
             .encode_utf16()
             .chain(window_class(workspace))
             .collect();
-        unsafe {
-            let mutex = Self(CreateMutexW(None, false, PCWSTR(name.as_ptr()))?);
-            if GetLastError() == ERROR_ALREADY_EXISTS {
-                Ok(None)
-            } else {
-                Ok(Some(mutex))
+        let deadline = std::time::Instant::now() + wait;
+        loop {
+            unsafe {
+                let mutex = CreateMutexW(None, false, PCWSTR(name.as_ptr()))?;
+                if GetLastError() != ERROR_ALREADY_EXISTS {
+                    return Ok(Some(Self(mutex)));
+                }
+                let _ = CloseHandle(mutex);
             }
+            if std::time::Instant::now() >= deadline {
+                return Ok(None);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
         }
     }
 }

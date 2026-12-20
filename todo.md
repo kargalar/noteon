@@ -9,5 +9,3 @@
 
 
 
-
-notion artist ve todoapp windows da arkadayken bile çok fazla ram tüketiyorlar bence bunun sebebi ne daha iyi bir yolu yok mu.

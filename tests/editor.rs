@@ -2530,3 +2530,183 @@ fn page_find_keeps_text_shortcuts_and_closes_on_escape() {
     );
     assert!(!editor.find.open);
 }
+
+#[test]
+fn bullet_and_numbered_lists_keep_enter_in_one_block_and_render_per_line_markers() {
+    use noteon::worker::Action;
+
+    for kind in [BlockKind::Bullet, BlockKind::Numbered] {
+        let context = egui::Context::default();
+        let mut editor = editor("First", 1);
+        editor.document.as_mut().unwrap().outline[0].kind = kind;
+        editor.cache.blocks.get_mut(&0).unwrap().kind = kind;
+        frame(&context, &mut editor, Vec::new(), Modifiers::NONE);
+
+        let id = egui::Id::new(("block", 1_i64));
+        context.memory_mut(|memory| memory.request_focus(id));
+        let mut state = egui::text_edit::TextEditState::load(&context, id).unwrap();
+        state
+            .cursor
+            .set_char_range(Some(egui::text::CCursorRange::one(
+                egui::text::CCursor::new(5),
+            )));
+        state.store(&context, id);
+
+        let intents = frame(&context, &mut editor, vec![enter(Modifiers::NONE)], Modifiers::NONE);
+        assert!(
+            !intents
+                .iter()
+                .any(|intent| matches!(intent, Intent::Action(Action::InsertBlock { .. }))),
+            "plain Enter in {kind:?} should stay in the same block"
+        );
+        assert_eq!(editor.cache.blocks[&0].content, "First\n");
+
+        let intents = frame(
+            &context,
+            &mut editor,
+            vec![Event::Text("Second".into())],
+            Modifiers::NONE,
+        );
+        assert!(
+            !intents
+                .iter()
+                .any(|intent| matches!(intent, Intent::Action(Action::InsertBlock { .. })))
+        );
+        assert_eq!(editor.cache.blocks[&0].content, "First\nSecond");
+
+        let (_, output) = frame_with_output(
+            &context,
+            &mut editor,
+            Vec::new(),
+            Modifiers::NONE,
+            egui::vec2(1280.0, 860.0),
+        );
+        if kind == BlockKind::Bullet {
+            let bullets = output
+                .shapes
+                .iter()
+                .filter(|shape| matches!(&shape.shape, egui::Shape::Circle(circle) if (circle.radius - 2.5).abs() < 0.01))
+                .count();
+            assert_eq!(bullets, 2, "expected one bullet per logical line");
+        } else {
+            let labels: Vec<_> = output
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text)
+                        if matches!(text.galley.text(), "1." | "2.") =>
+                    {
+                        Some(text.galley.text().to_owned())
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(labels, vec!["1.", "2."]);
+        }
+
+        // Enter on a trailing empty line exits the list into a new Text block.
+        let intents = frame(&context, &mut editor, vec![enter(Modifiers::NONE)], Modifiers::NONE);
+        assert!(
+            !intents
+                .iter()
+                .any(|intent| matches!(intent, Intent::Action(Action::InsertBlock { .. })))
+        );
+        assert_eq!(editor.cache.blocks[&0].content, "First\nSecond\n");
+        let intents = frame(&context, &mut editor, vec![enter(Modifiers::NONE)], Modifiers::NONE);
+        assert_eq!(editor.cache.blocks[&0].content, "First\nSecond");
+        assert!(intents.iter().any(|intent| matches!(
+            intent,
+            Intent::Action(Action::InsertBlock {
+                position: 1,
+                kind: BlockKind::Text,
+                content,
+                ..
+            }) if content.is_empty()
+        )));
+    }
+}
+
+#[test]
+fn empty_list_block_enter_converts_back_to_text_and_shift_enter_exits_list() {
+    use noteon::worker::Action;
+
+    let context = egui::Context::default();
+    let mut editor = editor("", 1);
+    editor.document.as_mut().unwrap().outline[0].kind = BlockKind::Bullet;
+    editor.cache.blocks.get_mut(&0).unwrap().kind = BlockKind::Bullet;
+    frame(&context, &mut editor, Vec::new(), Modifiers::NONE);
+    let id = egui::Id::new(("block", 1_i64));
+    context.memory_mut(|memory| memory.request_focus(id));
+    let intents = frame(&context, &mut editor, vec![enter(Modifiers::NONE)], Modifiers::NONE);
+    assert_eq!(editor.cache.blocks[&0].kind, BlockKind::Text);
+    assert!(
+        !intents
+            .iter()
+            .any(|intent| matches!(intent, Intent::Action(Action::InsertBlock { .. })))
+    );
+
+    editor.document.as_mut().unwrap().outline[0].kind = BlockKind::Numbered;
+    editor.cache.blocks.get_mut(&0).unwrap().kind = BlockKind::Numbered;
+    editor.cache.blocks.get_mut(&0).unwrap().content = "One".into();
+    frame(&context, &mut editor, Vec::new(), Modifiers::NONE);
+    context.memory_mut(|memory| memory.request_focus(id));
+    let mut state = egui::text_edit::TextEditState::load(&context, id).unwrap();
+    state
+        .cursor
+        .set_char_range(Some(egui::text::CCursorRange::one(
+            egui::text::CCursor::new(3),
+        )));
+    state.store(&context, id);
+    let intents = frame(
+        &context,
+        &mut editor,
+        vec![enter(Modifiers::SHIFT)],
+        Modifiers::SHIFT,
+    );
+    assert!(intents.iter().any(|intent| matches!(
+        intent,
+        Intent::Action(Action::InsertBlock {
+            position: 1,
+            kind: BlockKind::Text,
+            content,
+            ..
+        }) if content.is_empty()
+    )));
+}
+
+#[test]
+fn markdown_merges_consecutive_list_items_into_single_block() {
+    let blocks = noteon::domain::markdown::parse_blocks(
+        "- Alpha\n- Beta\n\n- Gamma\n\n1. One\n2. Two\n3. Three",
+    );
+    assert_eq!(
+        blocks,
+        vec![
+            (BlockKind::Bullet, "Alpha\nBeta".into(), false),
+            (BlockKind::Bullet, "Gamma".into(), false),
+            (BlockKind::Numbered, "One\nTwo\nThree".into(), false),
+        ]
+    );
+    let mut bullet = Block {
+        id: 1,
+        page_id: 1,
+        position: 0,
+        kind: BlockKind::Bullet,
+        content: "Alpha\nBeta".into(),
+        text_styles: Vec::new(),
+        checked: false,
+        column_group: None,
+        column_index: 0,
+        media_width: 1.0,
+    };
+    assert_eq!(
+        noteon::domain::markdown::render_block(&bullet, 0),
+        "- Alpha\n- Beta\n\n"
+    );
+    bullet.kind = BlockKind::Numbered;
+    bullet.content = "One\nTwo".into();
+    assert_eq!(
+        noteon::domain::markdown::render_block(&bullet, 1),
+        "1. One\n2. Two\n\n"
+    );
+}

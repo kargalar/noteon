@@ -340,6 +340,10 @@ pub enum Request {
         revision: u64,
         query: String,
     },
+    PreviewPageHistory {
+        page: PageId,
+        entry_id: u64,
+    },
     Save {
         id: u64,
         batch: SaveBatch,
@@ -415,6 +419,14 @@ pub enum Event {
         generation: u64,
         revision: u64,
         matches: Vec<PageFindMatch>,
+    },
+    PageHistoryPreview {
+        page: PageId,
+        entry_id: u64,
+        description: String,
+        timestamp: i64,
+        snapshot: crate::domain::model::PageSnapshot,
+        current: crate::domain::model::PageSnapshot,
     },
     Saved {
         id: u64,

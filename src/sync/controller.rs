@@ -111,7 +111,7 @@ impl Controller {
         let runtime = Runtime {
             jobs: jobs_tx,
             status: status.clone(),
-            context,
+            context: Some(context),
             running: running.clone(),
             background: None,
         };
@@ -133,7 +133,9 @@ impl Controller {
 
     #[cfg(windows)]
     pub fn has_background_peer(workspace: &Path) -> Result<bool> {
-        let directory = workspace.parent().ok_or(crate::error::Error::DataDirectory)?;
+        let directory = workspace
+            .parent()
+            .ok_or(crate::error::Error::DataDirectory)?;
         if !directory.join("sync-device.sqlite").is_file() {
             return Ok(false);
         }
@@ -149,7 +151,7 @@ impl Controller {
         let runtime = Runtime {
             jobs,
             status: status.clone(),
-            context: egui::Context::default(),
+            context: None,
             running: running.clone(),
             background: Some((workspace.clone(), 0)),
         };
@@ -302,12 +304,18 @@ impl Drop for Controller {
 struct Runtime {
     jobs: mpsc::Sender<ApplyJob>,
     status: SharedStatus,
-    context: egui::Context,
+    context: Option<egui::Context>,
     running: Arc<AtomicBool>,
     background: Option<(PathBuf, i64)>,
 }
 
 impl Runtime {
+    fn request_repaint(&self) {
+        if let Some(context) = &self.context {
+            context.request_repaint();
+        }
+    }
+
     fn can_sync(&self) -> bool {
         if !self.running.load(Ordering::Acquire) {
             return false;
@@ -332,7 +340,7 @@ impl Runtime {
         if !crate::platform::android::is_active() {
             return;
         }
-        self.context.request_repaint();
+        self.request_repaint();
     }
 
     fn message(&self, message: impl Into<String>, connected: bool) {
@@ -352,7 +360,7 @@ impl Runtime {
         if !crate::platform::android::is_active() {
             return;
         }
-        self.context.request_repaint();
+        self.request_repaint();
     }
 
     fn apply(&self, update: Update) -> Result<Applied> {
@@ -390,7 +398,7 @@ impl Runtime {
         #[cfg(not(target_os = "android"))]
         let should_repaint = true;
         if should_repaint {
-            self.context.request_repaint();
+            self.request_repaint();
         }
         receiver
             .recv_timeout(timeout)
@@ -406,7 +414,11 @@ pub(crate) fn run_background_mobile(workspace: &Path, token: i64) -> Result<()> 
     if !crate::platform::android::background_sync_allowed(token) || !workspace.is_file() {
         return Ok(());
     }
-    let device = Device::open(workspace.parent().ok_or(crate::error::Error::DataDirectory)?)?;
+    let device = Device::open(
+        workspace
+            .parent()
+            .ok_or(crate::error::Error::DataDirectory)?,
+    )?;
     let Some(mut hub) = device.hub()? else {
         return Ok(());
     };
@@ -415,7 +427,7 @@ pub(crate) fn run_background_mobile(workspace: &Path, token: i64) -> Result<()> 
     let runtime = Runtime {
         jobs,
         status: Arc::new(Mutex::new(Status::default())),
-        context: egui::Context::default(),
+        context: None,
         running: Arc::new(AtomicBool::new(true)),
         background: Some((workspace.to_path_buf(), token)),
     };
@@ -870,14 +882,14 @@ fn host_loop(
         if foreground {
             let updated_peers = guard(&server.device).peers()?;
             if peers != updated_peers {
-            peers = updated_peers;
-            let permissions = guard(&server.device).assistant_peers()?;
-            server.runtime.status(|status| {
-                status.peers = peers.clone();
-                status.assistant_peers = permissions;
-            });
-            set_marks(&server.runtime, &guard(&server.store), false)?;
-            next_pending_update = Instant::now();
+                peers = updated_peers;
+                let permissions = guard(&server.device).assistant_peers()?;
+                server.runtime.status(|status| {
+                    status.peers = peers.clone();
+                    status.assistant_peers = permissions;
+                });
+                set_marks(&server.runtime, &guard(&server.store), false)?;
+                next_pending_update = Instant::now();
             }
         }
         {
@@ -896,7 +908,8 @@ fn host_loop(
                 );
             }
         }
-        if foreground && Instant::now() >= next_pending_update
+        if foreground
+            && Instant::now() >= next_pending_update
             && let Ok(store) = server.store.try_lock()
         {
             let ids: Vec<_> = peers.iter().map(|(id, _)| id.as_str()).collect();
@@ -1529,7 +1542,10 @@ fn update_mobile_status(runtime: &Runtime, store: &SyncStore, hub: Option<&Hub>)
     let (known, shared) = match hub {
         Some(hub) => (
             store.known_pages(&hub.id)?.into_iter().collect(),
-            store.local_pages(&store.mobile_scope(&hub.id)?)?.into_iter().collect(),
+            store
+                .local_pages(&store.mobile_scope(&hub.id)?)?
+                .into_iter()
+                .collect(),
         ),
         None => (HashSet::new(), HashSet::new()),
     };
@@ -1707,7 +1723,11 @@ fn sync_session(
         state_hash: saved_state_hash.clone(),
         scope_hash: saved_scope_hash.clone(),
     })?;
-    let timeout = if runtime.background.is_some() { 20 } else { 120 };
+    let timeout = if runtime.background.is_some() {
+        20
+    } else {
+        120
+    };
     channel.set_read_timeout(Some(Duration::from_secs(timeout)))?;
     let manifest = channel.receive()?;
     channel.reset_read_timeout()?;
@@ -1977,10 +1997,10 @@ fn sync_session(
             drop(status);
             #[cfg(target_os = "android")]
             if crate::platform::android::is_active() {
-                runtime.context.request_repaint();
+                runtime.request_repaint();
             }
             #[cfg(not(target_os = "android"))]
-            runtime.context.request_repaint();
+            runtime.request_repaint();
         }
     }
     Ok((totals.changed, totals.issue))
@@ -2318,7 +2338,7 @@ mod tests {
         Runtime {
             jobs,
             status: Arc::new(Mutex::new(Status::default())),
-            context: egui::Context::default(),
+            context: None,
             running: Arc::new(AtomicBool::new(true)),
             background: None,
         }

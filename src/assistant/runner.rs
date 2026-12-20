@@ -46,7 +46,7 @@ pub struct RunRequest {
     pub effort: String,
     pub api_base_url: String,
     pub api_key: String,
-    pub context: egui::Context,
+    pub context: Option<egui::Context>,
 }
 
 pub struct RunHandle {
@@ -76,8 +76,14 @@ impl Drop for RunHandle {
     }
 }
 
+fn repaint(context: Option<&egui::Context>) {
+    if let Some(context) = context {
+        context.request_repaint();
+    }
+}
+
 pub(crate) fn start_remote_task(
-    context: egui::Context,
+    context: Option<egui::Context>,
     task: impl FnOnce(&Sender<RunEvent>, &AtomicBool) -> Result<()> + Send + 'static,
 ) -> RunHandle {
     start_task(context, move |sender, _, cancellation| {
@@ -86,7 +92,7 @@ pub(crate) fn start_remote_task(
 }
 
 fn start_task(
-    context: egui::Context,
+    context: Option<egui::Context>,
     task: impl FnOnce(&Sender<RunEvent>, &Arc<Mutex<Option<Child>>>, &AtomicBool) -> Result<()>
     + Send
     + 'static,
@@ -106,12 +112,12 @@ fn start_task(
                 let _ = sender.send(RunEvent::Finished(
                     result.map_err(|error| error.to_string()),
                 ));
-                context.request_repaint();
+                repaint(context.as_ref());
             }
         });
     if let Err(error) = builder {
         let _ = sender.send(RunEvent::Finished(Err(error.to_string())));
-        context.request_repaint();
+        repaint(context.as_ref());
     }
     RunHandle {
         events,
@@ -162,7 +168,7 @@ fn run(
     if relay.is_none() {
         let snapshot = create_snapshot(&request.data_directory)?;
         let _ = sender.send(RunEvent::SnapshotReady(snapshot));
-        request.context.request_repaint();
+        repaint(request.context.as_ref());
     }
     if cancellation.load(Ordering::Acquire) {
         return Err(Error::Invalid("Codex stopped.".into()));
@@ -196,11 +202,11 @@ fn run(
         }
         return Err(error.into());
     }
-    let outcome = read_events(stdout, sender, &request.context);
+    let outcome = read_events(stdout, sender, request.context.as_ref());
     let status = wait_for_exit(shared)?;
     if let Some(quota) = outcome.thread_id.as_deref().and_then(consume_thread_quota) {
         let _ = sender.send(RunEvent::Quota(quota));
-        request.context.request_repaint();
+        repaint(request.context.as_ref());
     }
     match (outcome.failure, status) {
         (Some(message), _) => Err(Error::Invalid(message)),
@@ -438,7 +444,7 @@ struct StreamOutcome {
 fn read_events(
     stdout: impl std::io::Read,
     sender: &Sender<RunEvent>,
-    context: &egui::Context,
+    context: Option<&egui::Context>,
 ) -> StreamOutcome {
     let mut outcome = StreamOutcome {
         failure: None,
@@ -461,7 +467,7 @@ fn read_events(
         }
         if let Some(run_event) = translate_event(&event) {
             let _ = sender.send(run_event);
-            context.request_repaint();
+            repaint(context);
         }
     }
     outcome

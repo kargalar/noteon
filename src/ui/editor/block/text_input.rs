@@ -42,6 +42,9 @@ pub(super) fn show_text(
     } = options;
     let mut changed = false;
     let mut focused = false;
+    let is_list = matches!(block.kind, BlockKind::Bullet | BlockKind::Numbered);
+    let outer_painter = ui.painter().clone();
+    let mut list_marker_ys: Vec<f32> = Vec::new();
     let hint = if block.kind == BlockKind::Text {
         RichText::new("")
     } else {
@@ -125,6 +128,68 @@ pub(super) fn show_text(
                                 page: block.page_id,
                                 block: block.id,
                             }));
+                            changed = true;
+                            return;
+                        }
+                    }
+
+                    if (was_focused || focus) && is_list {
+                        let cursor_at_end = was_empty
+                            || egui::text_edit::TextEditState::load(ui.ctx(), editor_id)
+                                .and_then(|state| state.cursor.char_range())
+                                .is_some_and(|range| {
+                                    range.primary.index == range.secondary.index
+                                        && range.primary.index == block.content.chars().count()
+                                });
+                        let empty_trailing_item =
+                            block.content.ends_with('\n') && cursor_at_end;
+                        if (was_empty || empty_trailing_item)
+                            && ui.input_mut(|input| {
+                                let has_enter = input.events.iter().any(|event| matches!(
+                                    event,
+                                    egui::Event::Key {
+                                        key: Key::Enter,
+                                        pressed: true,
+                                        modifiers,
+                                        ..
+                                    } if modifiers.is_none()
+                                ));
+                                if has_enter {
+                                    input.consume_key(Modifiers::NONE, Key::Enter);
+                                    input.events.retain(|event| !matches!(
+                                        event,
+                                        egui::Event::Key {
+                                            key: Key::Enter,
+                                            pressed: true,
+                                            modifiers,
+                                            ..
+                                        } if modifiers.is_none()
+                                    ));
+                                }
+                                has_enter
+                            })
+                        {
+                            if was_empty {
+                                block.kind = BlockKind::Text;
+                                block.text_styles.clear();
+                                ui.ctx().memory_mut(|m| m.request_focus(editor_id));
+                            } else {
+                                block.content.pop();
+                                let new_len = block.content.chars().count();
+                                for style in &mut block.text_styles {
+                                    style.start = style.start.min(new_len);
+                                    style.end = style.end.min(new_len);
+                                }
+                                block.text_styles.retain(|style| style.start < style.end);
+                                intents.push(Intent::Action(Action::InsertBlock {
+                                    column_anchor: block.column_group.map(|_| block.id),
+                                    page: block.page_id,
+                                    position: block.position + 1,
+                                    kind: BlockKind::Text,
+                                    content: String::new(),
+                                    text_styles: Vec::new(),
+                                }));
+                            }
                             changed = true;
                             return;
                         }
@@ -214,7 +279,7 @@ pub(super) fn show_text(
                         .margin(egui::Margin::ZERO)
                         .desired_rows(1)
                         .desired_width(text_rect.width())
-                        .return_key(if block.kind == BlockKind::Code {
+                        .return_key(if matches!(block.kind, BlockKind::Code | BlockKind::Bullet | BlockKind::Numbered) {
                             KeyboardShortcut::new(Modifiers::NONE, Key::Enter)
                         } else {
                             KeyboardShortcut::new(Modifiers::SHIFT, Key::Enter)
@@ -222,6 +287,18 @@ pub(super) fn show_text(
                         .lock_focus(true)
                         .show(ui);
                     update_multi_click_selection(ui, &mut output);
+                    if is_list {
+                        let rows = &output.galley.rows;
+                        if rows.is_empty() {
+                            list_marker_ys.push(text_rect.top() + 12.0);
+                        } else {
+                            for (row_idx, row) in rows.iter().enumerate() {
+                                if row_idx == 0 || rows[row_idx - 1].ends_with_newline {
+                                    list_marker_ys.push(output.galley_pos.y + row.rect.center().y);
+                                }
+                            }
+                        }
+                    }
                     if output.response.changed()
                         && let Some(previous_content) = previous_content.as_deref()
                     {
@@ -670,7 +747,7 @@ pub(super) fn show_text(
                         block.content.clear();
                         block.text_styles.clear();
                     }
-                    let ime_flags = if block.kind == BlockKind::Code {
+                    let ime_flags = if matches!(block.kind, BlockKind::Code | BlockKind::Bullet | BlockKind::Numbered) {
                         crate::platform::ime::EDITOR_FLAG_MULTILINE
                     } else {
                         crate::platform::ime::DEFAULT_EDITOR_FLAGS
@@ -684,5 +761,29 @@ pub(super) fn show_text(
                 });
         },
     );
+    if is_list {
+        let marker_x = text_rect.left() - super::text_indent(block.kind) + 12.0;
+        if list_marker_ys.is_empty() {
+            list_marker_ys.push(text_rect.top() + 12.0);
+        }
+        for (idx, y) in list_marker_ys.into_iter().enumerate() {
+            let center = egui::pos2(marker_x, y);
+            match block.kind {
+                BlockKind::Bullet => {
+                    outer_painter.circle_filled(center, 2.5, palette.text);
+                }
+                BlockKind::Numbered => {
+                    outer_painter.text(
+                        center,
+                        egui::Align2::CENTER_CENTER,
+                        format!("{}.", idx + 1),
+                        egui::FontId::proportional(12.0),
+                        palette.muted,
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
     changed
 }

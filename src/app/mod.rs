@@ -97,6 +97,7 @@ pub struct NoteonApp {
     help_open: bool,
     page_dialog: Option<PageId>,
     pending_dialog: Option<PageId>,
+    history_preview: Option<crate::ui::history_preview::HistoryPreviewState>,
     error: Option<String>,
     notice: Option<(String, Instant)>,
     closing: bool,
@@ -189,6 +190,7 @@ impl NoteonApp {
             help_open: false,
             page_dialog: None,
             pending_dialog: None,
+            history_preview: None,
             error,
             notice: None,
             closing: false,
@@ -414,7 +416,10 @@ impl eframe::App for NoteonApp {
         #[cfg(target_os = "android")]
         {
             crate::platform::android::set_background_idle(
-                self.ready && !self.busy && !self.closing && self.saves.is_idle()
+                self.ready
+                    && !self.busy
+                    && !self.closing
+                    && self.saves.is_idle()
                     && self.pending_gallery_columns.is_empty()
                     && !self.assistant.is_running()
                     && !self.assistant.has_queued()

@@ -18,8 +18,12 @@ pub use appearance::{
     PRESET_OPTION_COLORS, option_base_color, option_pill_colors, paint_property_icon,
     property_icon, resolve_option_color, show_color_palette_grid,
 };
-pub use date::{format_iso_date_pretty, show_date_picker_popup};
+pub use date::{format_iso_date_pretty, reset_date_picker_state, show_date_picker_popup};
 pub use property_menu::{show_add_property_panel, show_property_edit_panel};
+pub use select::{
+    OptionSearchState, clear_option_search_query, filter_options, reset_option_search_state,
+    show_option_search_input,
+};
 pub use type_picker::{
     default_name_for_kind, show_property_type_picker, show_property_type_selector_button,
     type_label,
@@ -522,26 +526,18 @@ fn show_mobile_properties_sheet(
                     ui.set_max_width(content_width);
 
                     // Top drag handle bar (swipe down to dismiss)
-                    let drag_sum_id =
-                        egui::Id::new(("page-properties-sheet-drag", page, scope_id));
+                    let drag_sum_id = egui::Id::new(("page-properties-sheet-drag", page, scope_id));
                     let (handle_rect, handle_resp) =
                         ui.allocate_exact_size(vec2(content_width, 16.0), egui::Sense::drag());
-                    let pill_rect = egui::Rect::from_center_size(
-                        handle_rect.center(),
-                        vec2(38.0, 4.0),
-                    );
-                    ui.painter().rect_filled(
-                        pill_rect,
-                        2.0,
-                        palette.muted.linear_multiply(0.45),
-                    );
+                    let pill_rect =
+                        egui::Rect::from_center_size(handle_rect.center(), vec2(38.0, 4.0));
+                    ui.painter()
+                        .rect_filled(pill_rect, 2.0, palette.muted.linear_multiply(0.45));
                     if handle_resp.drag_started() {
                         ctx.data_mut(|d| d.insert_temp(drag_sum_id, 0.0_f32));
                     }
                     if handle_resp.dragged() {
-                        let sum = ctx
-                            .data(|d| d.get_temp::<f32>(drag_sum_id))
-                            .unwrap_or(0.0)
+                        let sum = ctx.data(|d| d.get_temp::<f32>(drag_sum_id)).unwrap_or(0.0)
                             + handle_resp.drag_delta().y;
                         ctx.data_mut(|d| d.insert_temp(drag_sum_id, sum));
                         if sum > 56.0 {
@@ -549,9 +545,7 @@ fn show_mobile_properties_sheet(
                         }
                     }
                     if handle_resp.drag_stopped() {
-                        let sum = ctx
-                            .data(|d| d.get_temp::<f32>(drag_sum_id))
-                            .unwrap_or(0.0);
+                        let sum = ctx.data(|d| d.get_temp::<f32>(drag_sum_id)).unwrap_or(0.0);
                         ctx.data_mut(|d| d.remove::<f32>(drag_sum_id));
                         if sum > 36.0 {
                             close_sheet = true;
@@ -571,25 +565,22 @@ fn show_mobile_properties_sheet(
                                 .strong()
                                 .color(palette.muted),
                         );
-                        ui.with_layout(
-                            egui::Layout::right_to_left(egui::Align::Center),
-                            |ui| {
-                                let close_btn = ui
-                                    .add(
-                                        egui::Button::new(
-                                            RichText::new("✕")
-                                                .font(FontId::proportional(15.0))
-                                                .color(palette.muted),
-                                        )
-                                        .frame(false)
-                                        .min_size(vec2(36.0, 36.0)),
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let close_btn = ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("✕")
+                                            .font(FontId::proportional(15.0))
+                                            .color(palette.muted),
                                     )
-                                    .on_hover_text("Kapat");
-                                if close_btn.clicked() {
-                                    close_sheet = true;
-                                }
-                            },
-                        );
+                                    .frame(false)
+                                    .min_size(vec2(36.0, 36.0)),
+                                )
+                                .on_hover_text("Kapat");
+                            if close_btn.clicked() {
+                                close_sheet = true;
+                            }
+                        });
                     });
 
                     let divider_y = ui.cursor().min.y;

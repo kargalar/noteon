@@ -191,11 +191,21 @@ pub fn show(
                 rect.min + vec2(HANDLE_WIDTH, 4.0),
                 rect.max - vec2(4.0, 4.0),
             );
+            let mobile = crate::ui::mobile::is_mobile(ui.ctx());
             let response = ui.interact(
                 body,
                 block_widget_id("page-reference", block.id, widget_scope),
-                Sense::click(),
+                if mobile {
+                    Sense::click()
+                } else {
+                    Sense::click_and_drag()
+                },
             );
+            if !mobile {
+                response.dnd_set_drag_payload(crate::ui::page_transfer::PageDragPayload {
+                    pages: vec![page_id],
+                });
+            }
             if response.hovered() {
                 ui.painter().rect_filled(body, 4.0, palette.hover);
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -208,15 +218,20 @@ pub fn show(
                 .map(|page| crate::ui::page_icon_text(&page.icon))
                 .filter(|icon| !icon.is_empty())
                 .unwrap_or("↗");
+            let text_color = if crate::ui::page_transfer::is_cut(ui.ctx(), page_id) {
+                palette.muted
+            } else {
+                palette.text
+            };
             let galley = ui.painter().layout(
                 format!("{icon}  {title}"),
                 FontId::proportional(15.0),
-                palette.text,
+                text_color,
                 (body.width() - 16.0).max(1.0),
             );
             ui.painter()
                 .with_clip_rect(body.intersect(ui.clip_rect()))
-                .galley(body.min + vec2(8.0, 8.0), galley, palette.text);
+                .galley(body.min + vec2(8.0, 8.0), galley, text_color);
             if response.clicked() || response.middle_clicked() {
                 intents.push(if response.middle_clicked() {
                     Intent::OpenInTab(page_id)
@@ -231,6 +246,29 @@ pub fn show(
                 }
                 if ui.button("Open in new tab").clicked() {
                     intents.push(Intent::OpenInTab(page_id));
+                    ui.close_menu();
+                }
+                ui.separator();
+                if ui.button("Copy page  Ctrl+C").clicked() {
+                    crate::ui::page_transfer::copy_pages(
+                        ui.ctx(),
+                        vec![page_id],
+                        &[title.to_owned()],
+                        false,
+                    );
+                    ui.close_menu();
+                }
+                if ui.button("Cut page  Ctrl+X").clicked() {
+                    crate::ui::page_transfer::copy_pages(
+                        ui.ctx(),
+                        vec![page_id],
+                        &[title.to_owned()],
+                        true,
+                    );
+                    ui.close_menu();
+                }
+                if ui.button("Move to top level").clicked() {
+                    intents.push(Intent::Action(Action::MovePage(page_id, None)));
                     ui.close_menu();
                 }
             });
@@ -839,17 +877,8 @@ fn show_decoration(ui: &mut Ui, body: Rect, block: &mut Block, palette: Palette)
                 changed = true;
             }
         }
-        BlockKind::Bullet => {
-            ui.painter().circle_filled(marker_center, 2.5, palette.text);
-        }
-        BlockKind::Numbered => {
-            ui.painter().text(
-                marker_center,
-                Align2::CENTER_CENTER,
-                format!("{}.", block.position + 1),
-                FontId::proportional(12.0),
-                palette.muted,
-            );
+        BlockKind::Bullet | BlockKind::Numbered => {
+            // Rendered per logical line inside text_input::show_text using the laid-out galley.
         }
         BlockKind::Callout => {
             ui.painter().text(

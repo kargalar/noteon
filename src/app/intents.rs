@@ -30,6 +30,9 @@ impl NoteonApp {
         if crate::ui::editor::media::close_fullscreen() {
             return true;
         }
+        if self.history_preview.take().is_some() {
+            return true;
+        }
         if self.page_dialog.take().is_some() {
             self.pending_dialog = None;
             return true;
@@ -638,6 +641,9 @@ impl NoteonApp {
                 Intent::Forward => self.navigate(1),
                 Intent::Undo => self.action(Action::Undo),
                 Intent::Redo => self.action(Action::Redo),
+                Intent::PreviewPageHistory { page, entry_id } => {
+                    let _ = self.send(Request::PreviewPageHistory { page, entry_id });
+                }
             }
         }
     }

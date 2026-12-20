@@ -143,7 +143,9 @@ pub fn report_focused_text(ctx: &egui::Context, id: egui::Id, text: &str, flags:
 }
 
 fn take_focused_text_report(ctx: &egui::Context) -> Option<FocusedTextReport> {
-    ctx.data_mut(|data| data.remove_temp::<FocusedTextReport>(egui::Id::new(FOCUSED_TEXT_REPORT_KEY)))
+    ctx.data_mut(|data| {
+        data.remove_temp::<FocusedTextReport>(egui::Id::new(FOCUSED_TEXT_REPORT_KEY))
+    })
 }
 
 fn push_key_press_release(events: &mut Vec<egui::Event>, key: egui::Key) {
@@ -171,17 +173,21 @@ fn apply_selection_to_state(
     let sel_end = sel_end.min(text_char_len);
     if sel_start == sel_end {
         if sel_start > 0 {
-            state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
-                egui::text::CCursor::new(sel_start - 1),
-                egui::text::CCursor::new(sel_start),
-            )));
+            state
+                .cursor
+                .set_char_range(Some(egui::text::CCursorRange::two(
+                    egui::text::CCursor::new(sel_start - 1),
+                    egui::text::CCursor::new(sel_start),
+                )));
             state.clone().store(ctx, focused_id);
             push_key_press_release(&mut input.events, egui::Key::ArrowRight);
         } else if text_char_len > 0 {
-            state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
-                egui::text::CCursor::new(0),
-                egui::text::CCursor::new(1),
-            )));
+            state
+                .cursor
+                .set_char_range(Some(egui::text::CCursorRange::two(
+                    egui::text::CCursor::new(0),
+                    egui::text::CCursor::new(1),
+                )));
             state.clone().store(ctx, focused_id);
             push_key_press_release(&mut input.events, egui::Key::ArrowLeft);
         } else {
@@ -241,7 +247,8 @@ impl ImeBridgeState {
         if let Some((target, sel_start, sel_end)) = self.pending_selection.take()
             && target == focused_u64
         {
-            let mut state = egui::text_edit::TextEditState::load(ctx, focused_id).unwrap_or_default();
+            let mut state =
+                egui::text_edit::TextEditState::load(ctx, focused_id).unwrap_or_default();
             apply_selection_to_state(
                 ctx,
                 focused_id,
@@ -275,10 +282,12 @@ impl ImeBridgeState {
                         egui::text_edit::TextEditState::load(ctx, focused_id).unwrap_or_default();
 
                     if diff.start_char < diff.old_end_char || !diff.replacement.is_empty() {
-                        state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
-                            egui::text::CCursor::new(diff.start_char),
-                            egui::text::CCursor::new(diff.old_end_char),
-                        )));
+                        state
+                            .cursor
+                            .set_char_range(Some(egui::text::CCursorRange::two(
+                                egui::text::CCursor::new(diff.start_char),
+                                egui::text::CCursor::new(diff.old_end_char),
+                            )));
                         state.store(ctx, focused_id);
 
                         if !diff.replacement.is_empty() {
@@ -527,7 +536,14 @@ mod tests {
         let mut text = "merhba".to_owned();
 
         ctx.memory_mut(|m| m.request_focus(field_id));
-        let cmd = run_text_frame(&ctx, &mut bridge, field_id, &mut text, DEFAULT_EDITOR_FLAGS, vec![]);
+        let cmd = run_text_frame(
+            &ctx,
+            &mut bridge,
+            field_id,
+            &mut text,
+            DEFAULT_EDITOR_FLAGS,
+            vec![],
+        );
         let cmd = cmd.expect("initial focus should sync to Java");
         assert_eq!(cmd.widget_id, widget_id);
         assert_eq!(cmd.text, "merhba");
@@ -540,7 +556,14 @@ mod tests {
             sel_start_utf16: 8,
             sel_end_utf16: 8,
         });
-        let cmd = run_text_frame(&ctx, &mut bridge, field_id, &mut text, DEFAULT_EDITOR_FLAGS, vec![]);
+        let cmd = run_text_frame(
+            &ctx,
+            &mut bridge,
+            field_id,
+            &mut text,
+            DEFAULT_EDITOR_FLAGS,
+            vec![],
+        );
         assert_eq!(text, "merhaba ");
         // State matches what Java sent, so no echo command is emitted.
         assert!(cmd.is_none());
@@ -555,7 +578,14 @@ mod tests {
         let mut text = "selam dunya nasılsın".to_owned();
 
         ctx.memory_mut(|m| m.request_focus(field_id));
-        run_text_frame(&ctx, &mut bridge, field_id, &mut text, DEFAULT_EDITOR_FLAGS, vec![]);
+        run_text_frame(
+            &ctx,
+            &mut bridge,
+            field_id,
+            &mut text,
+            DEFAULT_EDITOR_FLAGS,
+            vec![],
+        );
 
         // Autocorrect changes "dunya" -> "dünya" and places cursor at char 11 ("selam dünya| nasılsın").
         let corrected = "selam dünya nasılsın";
@@ -567,7 +597,14 @@ mod tests {
             sel_start_utf16: cursor_utf16,
             sel_end_utf16: cursor_utf16,
         });
-        run_text_frame(&ctx, &mut bridge, field_id, &mut text, DEFAULT_EDITOR_FLAGS, vec![]);
+        run_text_frame(
+            &ctx,
+            &mut bridge,
+            field_id,
+            &mut text,
+            DEFAULT_EDITOR_FLAGS,
+            vec![],
+        );
         assert_eq!(text, corrected);
 
         let range = egui::text_edit::TextEditState::load(&ctx, field_id)
@@ -588,7 +625,14 @@ mod tests {
         let mut text = "merhaba 🌍 dünya".to_owned();
 
         ctx.memory_mut(|m| m.request_focus(field_id));
-        run_text_frame(&ctx, &mut bridge, field_id, &mut text, DEFAULT_EDITOR_FLAGS, vec![]);
+        run_text_frame(
+            &ctx,
+            &mut bridge,
+            field_id,
+            &mut text,
+            DEFAULT_EDITOR_FLAGS,
+            vec![],
+        );
 
         // Slide left onto char 8 (right before 🌍) -> char 10 (right after space), then char 0.
         for (rev, target_char) in [(1, 8usize), (2, 10), (3, 0), (4, 15)] {
@@ -600,7 +644,14 @@ mod tests {
                 sel_start_utf16: utf16,
                 sel_end_utf16: utf16,
             });
-            let cmd = run_text_frame(&ctx, &mut bridge, field_id, &mut text, DEFAULT_EDITOR_FLAGS, vec![]);
+            let cmd = run_text_frame(
+                &ctx,
+                &mut bridge,
+                field_id,
+                &mut text,
+                DEFAULT_EDITOR_FLAGS,
+                vec![],
+            );
             assert!(cmd.is_none());
             let range = egui::text_edit::TextEditState::load(&ctx, field_id)
                 .unwrap()
@@ -620,7 +671,14 @@ mod tests {
         let mut text = "merhaba".to_owned();
 
         ctx.memory_mut(|m| m.request_focus(field_id));
-        run_text_frame(&ctx, &mut bridge, field_id, &mut text, DEFAULT_EDITOR_FLAGS, vec![]);
+        run_text_frame(
+            &ctx,
+            &mut bridge,
+            field_id,
+            &mut text,
+            DEFAULT_EDITOR_FLAGS,
+            vec![],
+        );
 
         for expected_pos in [6usize, 5, 6] {
             let key = if expected_pos == 6 && bridge.synced_sel_chars.0 == 5 {
@@ -642,8 +700,15 @@ mod tests {
                 repeat: false,
                 modifiers: Modifiers::NONE,
             });
-            let cmd = run_text_frame(&ctx, &mut bridge, field_id, &mut text, DEFAULT_EDITOR_FLAGS, vec![])
-                .expect("arrow movement must sync updated selection back to Java");
+            let cmd = run_text_frame(
+                &ctx,
+                &mut bridge,
+                field_id,
+                &mut text,
+                DEFAULT_EDITOR_FLAGS,
+                vec![],
+            )
+            .expect("arrow movement must sync updated selection back to Java");
             assert_eq!(cmd.sel_start_utf16, expected_pos);
             assert_eq!(cmd.sel_end_utf16, expected_pos);
         }
@@ -686,7 +751,14 @@ mod tests {
 
         // Now focus the widget and verify stale widget ID and older revision are ignored.
         ctx.memory_mut(|m| m.request_focus(field_id));
-        run_text_frame(&ctx, &mut bridge, field_id, &mut text, DEFAULT_EDITOR_FLAGS, vec![]);
+        run_text_frame(
+            &ctx,
+            &mut bridge,
+            field_id,
+            &mut text,
+            DEFAULT_EDITOR_FLAGS,
+            vec![],
+        );
 
         bridge.push_sync(ImeSyncUpdate {
             widget_id: widget_id + 999,
@@ -702,7 +774,14 @@ mod tests {
             sel_start_utf16: 6,
             sel_end_utf16: 6,
         });
-        run_text_frame(&ctx, &mut bridge, field_id, &mut text, DEFAULT_EDITOR_FLAGS, vec![]);
+        run_text_frame(
+            &ctx,
+            &mut bridge,
+            field_id,
+            &mut text,
+            DEFAULT_EDITOR_FLAGS,
+            vec![],
+        );
         assert_eq!(text, "hello!");
 
         bridge.push_sync(ImeSyncUpdate {
@@ -712,7 +791,14 @@ mod tests {
             sel_start_utf16: 5,
             sel_end_utf16: 5,
         });
-        run_text_frame(&ctx, &mut bridge, field_id, &mut text, DEFAULT_EDITOR_FLAGS, vec![]);
+        run_text_frame(
+            &ctx,
+            &mut bridge,
+            field_id,
+            &mut text,
+            DEFAULT_EDITOR_FLAGS,
+            vec![],
+        );
         assert_eq!(text, "hello!");
     }
 
@@ -724,7 +810,14 @@ mod tests {
         let mut text = String::new();
 
         ctx.memory_mut(|m| m.request_focus(field_id));
-        run_text_frame(&ctx, &mut bridge, field_id, &mut text, DEFAULT_EDITOR_FLAGS, vec![]);
+        run_text_frame(
+            &ctx,
+            &mut bridge,
+            field_id,
+            &mut text,
+            DEFAULT_EDITOR_FLAGS,
+            vec![],
+        );
 
         bridge.push_event(Event::Key {
             key: Key::Backspace,

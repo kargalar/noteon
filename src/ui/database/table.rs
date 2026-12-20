@@ -1197,6 +1197,29 @@ pub(super) fn show_table(
                                             ui.close_menu();
                                         }
                                     }
+                                    if crate::ui::page_transfer::has_clipboard(ui.ctx()) {
+                                        let count = crate::ui::page_transfer::clipboard_page_count(
+                                            ui.ctx(),
+                                        );
+                                        let label = if count == 1 {
+                                            "Paste page  Ctrl+V".to_owned()
+                                        } else {
+                                            format!("Paste {count} pages  Ctrl+V")
+                                        };
+                                        if ui.button(label).clicked() {
+                                            if let Some(action) =
+                                                crate::ui::page_transfer::paste_action(
+                                                    ui.ctx(),
+                                                    Some(data.page_id),
+                                                    None,
+                                                    None,
+                                                )
+                                            {
+                                                intents.push(Intent::Action(action));
+                                            }
+                                            ui.close_menu();
+                                        }
+                                    }
                                     ui.separator();
                                     if selected_rows.contains(&row.page.id)
                                         && selected_rows.len() > 1

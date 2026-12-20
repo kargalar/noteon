@@ -501,7 +501,27 @@ pub(super) fn perform_action(
             None
         }
         Action::MovePage(id, parent) => {
-            repository.move_page(id, parent)?;
+            let mut affected: HashSet<_> = repository
+                .page(id)?
+                .parent_id
+                .into_iter()
+                .collect();
+            affected.extend(parent);
+            affected.insert(id);
+            repository.transfer_pages(&[id], parent, None, None, false)?;
+            let mut update = PageTransferUpdate {
+                moved_pages: vec![id],
+                databases: Vec::new(),
+                documents: Vec::new(),
+            };
+            for affected_id in affected {
+                if repository.page(affected_id)?.is_database {
+                    update.databases.push(affected_id);
+                } else {
+                    update.documents.push(repository.document(affected_id)?);
+                }
+            }
+            page_transfer = Some(Box::new(update));
             None
         }
         Action::ReorderPage {

@@ -234,11 +234,7 @@ impl Editor {
     }
 
     fn apply_vertical_navigation(&mut self, ui: &Ui, page: PageId, widget_scope: Option<u64>) {
-        let navigation_id = egui::Id::new((
-            "block-vertical-navigation",
-            page,
-            widget_scope,
-        ));
+        let navigation_id = egui::Id::new(("block-vertical-navigation", page, widget_scope));
         let navigation = ui
             .ctx()
             .data_mut(|data| data.remove_temp::<(usize, i8)>(navigation_id));
@@ -799,26 +795,30 @@ impl Editor {
                     );
                     if is_selected || is_mobile_drag_source {
                         let highlight_rect = block_rect.shrink2(vec2(1.0, 1.0));
-                        ui.painter().rect_filled(
+                        ui.painter().rect_stroke(
                             highlight_rect,
                             6.0,
-                            Color32::from_rgba_unmultiplied(
-                                palette.accent.r(),
-                                palette.accent.g(),
-                                palette.accent.b(),
-                                34,
+                            Stroke::new(
+                                3.0_f32,
+                                Color32::from_rgba_unmultiplied(
+                                    palette.accent.r(),
+                                    palette.accent.g(),
+                                    palette.accent.b(),
+                                    55,
+                                ),
                             ),
+                            egui::StrokeKind::Middle,
                         );
                         ui.painter().rect_stroke(
                             highlight_rect,
                             6.0,
                             Stroke::new(
-                                1.0_f32,
+                                1.5_f32,
                                 Color32::from_rgba_unmultiplied(
                                     palette.accent.r(),
                                     palette.accent.g(),
                                     palette.accent.b(),
-                                    120,
+                                    210,
                                 ),
                             ),
                             egui::StrokeKind::Inside,
@@ -1309,6 +1309,7 @@ impl Editor {
             generation,
             widget_scope,
             palette,
+            databases.sidebar,
             &visible_handles,
             &visible_blocks,
             intents,
@@ -1325,6 +1326,7 @@ impl Editor {
         generation: u64,
         widget_scope: Option<u64>,
         palette: Palette,
+        sidebar: Option<&crate::ui::sidebar::Sidebar>,
         visible_handles: &[(BlockId, Rect)],
         visible_blocks: &[(BlockId, Rect, usize)],
         intents: &mut Vec<Intent>,
@@ -1655,12 +1657,44 @@ impl Editor {
                     text_styles: Vec::new(),
                 }));
             }
-            if do_cut {
-                self.copy_selected_blocks(ui.ctx());
-                intents.push(Intent::Action(Action::DeleteBlocks {
-                    page: page_id,
-                    blocks: ordered_ids.clone(),
-                }));
+            if do_cut && !self.copy_selected_blocks(ui.ctx(), sidebar, true) {
+                let deletable: Vec<BlockId> = if let Some(sidebar) = sidebar {
+                    let mut used = std::collections::HashSet::new();
+                    ordered_ids
+                        .iter()
+                        .copied()
+                        .filter(|id| {
+                            let Some(block) = self.document.as_ref().and_then(|doc| {
+                                doc.outline
+                                    .iter()
+                                    .position(|stub| stub.id == *id)
+                                    .and_then(|pos| self.cache.blocks.get(&pos))
+                            }) else {
+                                return true;
+                            };
+                            if block.kind == BlockKind::Text
+                                && block.content.trim_start().starts_with('↗')
+                                && let Some(child_id) = sidebar.find_direct_child_by_title(
+                                    page_id,
+                                    &block.content,
+                                    &used,
+                                )
+                            {
+                                used.insert(child_id);
+                                return false;
+                            }
+                            true
+                        })
+                        .collect()
+                } else {
+                    ordered_ids.clone()
+                };
+                if !deletable.is_empty() {
+                    intents.push(Intent::Action(Action::DeleteBlocks {
+                        page: page_id,
+                        blocks: deletable,
+                    }));
+                }
             }
             if do_duplicate {
                 intents.push(Intent::Action(Action::DuplicateBlocks {
@@ -1669,7 +1703,7 @@ impl Editor {
                 }));
             }
             if do_copy {
-                self.copy_selected_blocks(ui.ctx());
+                self.copy_selected_blocks(ui.ctx(), sidebar, false);
             }
             if clear_selection {
                 self.selected_blocks.clear();
@@ -1678,7 +1712,7 @@ impl Editor {
         }
 
         if self.bulk_menu_pos.is_some() && !self.selected_blocks.is_empty() {
-            self.show_bulk_context_menu(ui, bulk_menu_id, page_id, palette, intents);
+            self.show_bulk_context_menu(ui, bulk_menu_id, page_id, palette, sidebar, intents);
         }
     }
 
@@ -1823,9 +1857,14 @@ impl Editor {
             .collect()
     }
 
-    fn copy_selected_blocks(&self, context: &egui::Context) {
+    fn copy_selected_blocks(
+        &self,
+        context: &egui::Context,
+        sidebar: Option<&crate::ui::sidebar::Sidebar>,
+        cut: bool,
+    ) -> bool {
         let Some(document) = &self.document else {
-            return;
+            return false;
         };
         let mut blocks = Vec::new();
         for (position, stub) in document.outline.iter().enumerate() {
@@ -1835,7 +1874,54 @@ impl Editor {
                 blocks.push(block.clone());
             }
         }
+        if blocks.is_empty() {
+            return false;
+        }
+        if let Some(sidebar) = sidebar {
+            let mut used = std::collections::HashSet::new();
+            let mut page_ids = Vec::with_capacity(blocks.len());
+            let mut titles = Vec::with_capacity(blocks.len());
+            let mut all_subpages = true;
+            for block in &mut blocks {
+                let resolved = if block.kind == BlockKind::PageLink {
+                    block
+                        .content
+                        .parse::<PageId>()
+                        .ok()
+                        .filter(|id| {
+                            !used.contains(id)
+                                && sidebar
+                                    .page(*id)
+                                    .is_some_and(|page| page.trashed_by.is_none())
+                        })
+                } else if block.kind == BlockKind::Text
+                    && block.content.trim_start().starts_with('↗')
+                {
+                    sidebar.find_direct_child_by_title(document.page.id, &block.content, &used)
+                } else {
+                    None
+                };
+                if let Some(child_id) = resolved
+                    && let Some(page) = sidebar.page(child_id)
+                {
+                    used.insert(child_id);
+                    page_ids.push(child_id);
+                    titles.push(page.display_title().to_string());
+                    if block.kind == BlockKind::Text {
+                        block.kind = BlockKind::PageLink;
+                        block.content = child_id.to_string();
+                    }
+                } else {
+                    all_subpages = false;
+                }
+            }
+            if all_subpages && !page_ids.is_empty() {
+                crate::ui::page_transfer::copy_pages(context, page_ids, &titles, cut);
+                return true;
+            }
+        }
         crate::ui::block_clipboard::copy(context, blocks);
+        false
     }
 
     fn show_bulk_context_menu(
@@ -1844,6 +1930,7 @@ impl Editor {
         menu_id: egui::Id,
         page_id: PageId,
         palette: Palette,
+        sidebar: Option<&crate::ui::sidebar::Sidebar>,
         intents: &mut Vec<Intent>,
     ) {
         let Some(anchor_pos) = self.bulk_menu_pos else {
@@ -2108,7 +2195,7 @@ impl Editor {
                         close_menu = true;
                     }
                     if ui.button(crate::ui::text::COPY_BLOCKS).clicked() {
-                        self.copy_selected_blocks(ui.ctx());
+                        self.copy_selected_blocks(ui.ctx(), sidebar, false);
                         close_menu = true;
                     }
                     ui.separator();

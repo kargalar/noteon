@@ -280,7 +280,8 @@ impl ToolHost {
 
     fn move_page(&mut self, args: &Value) -> Result<Value> {
         let id = req_i64(args, "page_id")?;
-        self.repository.move_page(id, opt_i64(args, "parent_id"))?;
+        self.repository
+            .transfer_pages(&[id], opt_i64(args, "parent_id"), None, None, false)?;
         Ok(json!({ "ok": true }))
     }
 
@@ -870,8 +871,10 @@ mod tests {
         let page = created["page_id"].as_i64().unwrap();
         let read = host.call("read_page", &json!({ "page_id": page })).unwrap();
         let blocks = read["blocks"].as_array().unwrap();
-        assert_eq!(blocks.len(), 3);
+        assert_eq!(blocks.len(), 2);
         assert_eq!(blocks[0]["kind"], "h1");
+        assert_eq!(blocks[1]["kind"], "bullet");
+        assert_eq!(blocks[1]["content"], "bir\niki");
         let block_id = blocks[1]["id"].as_i64().unwrap();
         host.call(
             "update_blocks",
